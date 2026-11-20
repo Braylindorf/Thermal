@@ -8,6 +8,11 @@ enum Theme {
     static let cardRadius: CGFloat = 10
     static let innerRadius: CGFloat = 7
     static let cardPadding: CGFloat = 12
+    /// The panel's own corner: a card's corner plus the gap around it, so the two nest.
+    static let panelRadius: CGFloat = cardRadius + outerPadding
+    /// The band that holds either the range bar or the speed slider, so a fan card keeps its
+    /// height when a preset switches it between Auto and Custom.
+    static let speedBandHeight: CGFloat = 20
 }
 
 /// A quiet rounded module, like the ones in Control Center. Stronger under Increase Contrast.

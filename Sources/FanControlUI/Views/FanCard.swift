@@ -34,7 +34,6 @@ struct FansSection: View {
 struct FanCard: View {
     let model: AppModel
     let fan: FanReading
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var mode: FanMode { model.mode(for: fan.index) }
     private var applied: Int? { model.appliedRPM(for: fan.index) }
@@ -58,9 +57,6 @@ struct FanCard: View {
                 Text(Format.rpm(fan.currentRPM))
                     .font(.system(.title2, design: .rounded).weight(.semibold))
                     .monospacedDigit()
-                    .contentTransition(reduceMotion ? .identity : .numericText(value: fan.currentRPM))
-                    // Roll the digits for real changes (ramping), not for every bit of jitter.
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: Int(fan.currentRPM / 100))
                 Text("rpm").font(.callout).foregroundStyle(.secondary)
                 Spacer(minLength: 8)
                 statusText
@@ -159,6 +155,7 @@ struct RangeBar: View {
                 }
             }
             .frame(height: 6)
+            .frame(height: Theme.speedBandHeight)
             HStack {
                 Text("Min \(Format.rpm(fan.minRPM))")
                 Spacer()
@@ -199,6 +196,7 @@ struct SpeedControl: View {
                 }
             )
             .controlSize(.small)
+            .frame(height: Theme.speedBandHeight)
             // While too warm, only full speed is accepted, so there is nothing to drag to.
             .disabled(model.failsafeActive)
             .help(model.failsafeActive ? "Lower speeds return once your Mac cools below \(model.resumeTemperatureText)." : "")

@@ -10,7 +10,7 @@ import PackageDescription
 //   FanControlHelper Thin root daemon executable around FanHelperCore.
 //   HelperClient     App-side XPC client + helper install/uninstall.
 //   TemperatureKit   Temperature sensor discovery and naming on top of SMCReading.
-//   FanControlUI     SwiftUI menu bar interface + app model. Depends only on the contract.
+//   FanControlUI     Menu bar status item, glass panel with SwiftUI content, app model. Depends only on the contract.
 //   FanControlDemo   Runs the UI against simulated hardware (no SMC, no helper).
 //   MacFanControl    The real app executable: wires live services into FanControlUI.
 //   smcprobe         Read-only SMC diagnostic CLI.

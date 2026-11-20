@@ -1,14 +1,16 @@
 import AppKit
-import SwiftUI
 import FanControlCore
 
 /// Entry point used by the real executable (`MacFanControl`) and by `FanControlDemo`.
 public enum FanControlApp {
-    /// Starts the menu bar app: a MenuBarExtra panel, no Dock icon, no main window.
+    /// Starts the menu bar app: a status item with a glass panel, no Dock icon, no main window.
     @MainActor
     public static func run(services: AppServices, isDemo: Bool) -> Never {
         AppRuntime.model = makeModel(services: services, isDemo: isDemo)
-        MenuBarRootApp.main()
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate // weak, so keep the delegate alive for the whole run
+        withExtendedLifetime(delegate) { app.run() }
         exit(0)
     }
 
@@ -32,24 +34,11 @@ enum AppRuntime {
     static var model: AppModel!
 }
 
-struct MenuBarRootApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    private let model: AppModel = AppRuntime.model
-
-    var body: some Scene {
-        MenuBarExtra {
-            PanelView(model: model)
-        } label: {
-            MenuBarLabel(model: model)
-        }
-        .menuBarExtraStyle(.window)
-    }
-}
-
 /// Owns the app-level lifecycle: accessory activation, sleep/wake, and handing fans back on quit.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var observers: [NSObjectProtocol] = []
     private var isTerminating = false
+    private var statusItem: StatusItemController?
 
     @MainActor private var model: AppModel { AppRuntime.model }
 
@@ -59,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        MainActor.assumeIsolated { statusItem = StatusItemController(model: model) }
         let center = NSWorkspace.shared.notificationCenter
         observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in await AppRuntime.model.systemWillSleep() }

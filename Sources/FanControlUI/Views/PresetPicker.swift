@@ -7,33 +7,17 @@ struct PresetPicker: View {
 
     var body: some View {
         let active = model.activePreset
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                ForEach(FanPreset.allCases) { preset in
-                    PresetButton(
-                        preset: preset,
-                        isActive: active == preset,
-                        disabledReason: model.unavailableReason(for: preset)
-                    ) {
-                        model.applyPreset(preset)
-                    }
+        HStack(spacing: 8) {
+            ForEach(FanPreset.allCases) { preset in
+                PresetButton(
+                    preset: preset,
+                    isActive: active == preset,
+                    disabledReason: model.unavailableReason(for: preset)
+                ) {
+                    model.applyPreset(preset)
                 }
             }
-            Text(caption(active))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .contentTransition(.opacity)
-                .accessibilityHidden(true)
         }
-    }
-
-    private func caption(_ active: FanPreset?) -> String {
-        if model.failsafeActive && active != .fullBlast {
-            return "Too warm for Silent or custom speeds. Auto and Full Blast still work"
-        }
-        if let active { return active.explanation }
-        return "Custom speeds"
     }
 }
 
@@ -74,19 +58,21 @@ struct PresetButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
         let increased = contrast == .increased
+        // The active preset is a solid accent tile with a white glyph, like an active
+        // Control Center module, so it reads clearly on the glass behind it.
         configuration.label
-            .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+            .foregroundStyle(isActive ? Color.white : Color.primary)
             .background {
                 shape.fill(
                     isActive
-                        ? Color.accentColor.opacity(increased ? 0.26 : 0.16)
+                        ? Color.accentColor.opacity(configuration.isPressed ? 0.85 : 1)
                         : Color.primary.opacity(configuration.isPressed ? 0.12 : (increased ? 0.09 : 0.05))
                 )
             }
             .overlay {
                 shape.strokeBorder(
-                    isActive ? Color.accentColor.opacity(increased ? 1 : 0.6) : Color.primary.opacity(increased ? 0.4 : 0.06),
-                    lineWidth: isActive ? 1.5 : (increased ? 1 : 0.5)
+                    isActive ? Color.clear : Color.primary.opacity(increased ? 0.4 : 0.06),
+                    lineWidth: increased ? 1 : 0.5
                 )
             }
             .opacity(isEnabled ? 1 : 0.4)
