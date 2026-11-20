@@ -1,474 +1,389 @@
 #!/usr/bin/env swift
 import CoreGraphics
+import CoreText
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-// Generates Support/AppIcon.icns for Mac Fan Control using CoreGraphics only.
-// Works from any current working directory and with spaces in paths.
-//
-// Usage:
-//   swift scripts/make-icon.swift [--output <path/to/AppIcon.icns>] [--keep-pngs <dir>]
+// Regenerate the app icon, its pre-Liquid Glass fallback, and the standalone logos.
+// swift scripts/make-icon.swift [--keep-pngs <directory>] [--output <fallback.icns>]
 
-struct Options {
-    var outputPath: String
-    var keepPNGsDir: String?
-}
+private let grid: CGFloat = 1024
+private let plate: CGFloat = 824
+private let inset = (grid - plate) / 2
+private let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+private let plateColors: [UInt32] = [0x397F6C, 0x153D35]
+private let fanColors: [UInt32] = [0xF0FBF6, 0xAFDBC9]
+private let posix = Locale(identifier: "en_US_POSIX")
 
-func parseOptions() -> Options {
-    let scriptURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-    let projectRoot = scriptURL.deletingLastPathComponent().deletingLastPathComponent()
-    var outputPath = projectRoot.appendingPathComponent("Support/AppIcon.icns").path
-    var keepPNGsDir: String? = nil
+private struct Options {
+    let support: URL
+    var fallback: URL
+    var previews: URL?
 
-    var i = 1
-    let args = CommandLine.arguments
-    while i < args.count {
-        switch args[i] {
-        case "--output":
-            guard i + 1 < args.count else {
-                fputs("error: --output requires a path\n", stderr)
-                exit(2)
+    init() throws {
+        let script = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        support = script.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Support", isDirectory: true)
+        fallback = support.appendingPathComponent("AppIcon.icns")
+
+        var args = CommandLine.arguments.dropFirst().makeIterator()
+        while let flag = args.next() {
+            switch flag {
+            case "--keep-pngs", "--output":
+                guard let path = args.next(), !path.isEmpty, !path.hasPrefix("--") else {
+                    throw GeneratorError("\(flag) requires a path")
+                }
+                if flag == "--keep-pngs" {
+                    previews = URL(fileURLWithPath: path, isDirectory: true)
+                } else {
+                    fallback = URL(fileURLWithPath: path)
+                }
+            default:
+                throw GeneratorError("unknown argument \(flag)")
             }
-            outputPath = args[i + 1]
-            i += 2
-        case "--keep-pngs":
-            guard i + 1 < args.count else {
-                fputs("error: --keep-pngs requires a directory path\n", stderr)
-                exit(2)
-            }
-            keepPNGsDir = args[i + 1]
-            i += 2
-        default:
-            fputs("error: unknown argument: \(args[i])\n", stderr)
-            exit(2)
         }
     }
-    return Options(outputPath: outputPath, keepPNGsDir: keepPNGsDir)
 }
 
-func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0, in space: CGColorSpace) -> CGColor {
-    CGColor(colorSpace: space, components: [r, g, b, a])!
+private struct GeneratorError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
 }
 
-/// Draws a continuous-style macOS rounded rect path in a 1024x1024 coordinate space.
-func roundedPlatePath(rect: CGRect, radius: CGFloat) -> CGPath {
-    CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+private func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+
+private func channels(_ hex: UInt32) -> [CGFloat] {
+    [hex >> 16 & 255, hex >> 8 & 255, hex & 255].map { CGFloat($0) / 255 }
 }
 
-/// Renders the Mac Fan Control app icon at `pixelSize x pixelSize` pixels.
-func renderIcon(pixelSize: Int) -> CGImage {
-    let space = CGColorSpace(name: CGColorSpace.sRGB)!
-    guard let ctx = CGContext(
-        data: nil,
-        width: pixelSize,
-        height: pixelSize,
-        bitsPerComponent: 8,
-        bytesPerRow: 0,
-        space: space,
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    ) else {
-        fatalError("Failed to create CGContext for size \(pixelSize)")
-    }
-
-    ctx.interpolationQuality = .high
-    ctx.setAllowsAntialiasing(true)
-    ctx.setShouldAntialias(true)
-
-    // Normalize drawing into a 1024x1024 coordinate system (origin bottom-left).
-    let scale = CGFloat(pixelSize) / 1024.0
-    ctx.scaleBy(x: scale, y: scale)
-
-    let plateRect = CGRect(x: 100, y: 100, width: 824, height: 824)
-    let plateRadius: CGFloat = 185
-    let platePath = roundedPlatePath(rect: plateRect, radius: plateRadius)
-
-    // 1. Soft exterior drop shadow (standard macOS icon elevation).
-    ctx.saveGState()
-    ctx.setShadow(
-        offset: CGSize(width: 0, height: -18),
-        blur: 32,
-        color: rgba(0.0, 0.0, 0.0, 0.42, in: space)
-    )
-    ctx.addPath(platePath)
-    ctx.setFillColor(rgba(0.11, 0.14, 0.19, 1.0, in: space))
-    ctx.fillPath()
-    ctx.restoreGState()
-
-    // 2. Main metallic space-slate rounded-rect plate.
-    ctx.saveGState()
-    ctx.addPath(platePath)
-    ctx.clip()
-
-    let bgColors = [
-        rgba(0.25, 0.30, 0.38, 1.0, in: space), // top cool slate highlight
-        rgba(0.15, 0.19, 0.25, 1.0, in: space), // mid graphite
-        rgba(0.09, 0.11, 0.16, 1.0, in: space), // deep bottom slate
-    ] as CFArray
-    let bgGradient = CGGradient(colorsSpace: space, colors: bgColors, locations: [0.0, 0.52, 1.0])!
-    ctx.drawLinearGradient(
-        bgGradient,
-        start: CGPoint(x: 512, y: plateRect.maxY),
-        end: CGPoint(x: 512, y: plateRect.minY),
-        options: []
-    )
-
-    // Subtle cool-blue atmospheric glow behind the impeller.
-    let ambientGlowColors = [
-        rgba(0.28, 0.68, 0.98, 0.18, in: space),
-        rgba(0.20, 0.50, 0.85, 0.05, in: space),
-        rgba(0.0, 0.0, 0.0, 0.0, in: space),
-    ] as CFArray
-    let ambientGlow = CGGradient(colorsSpace: space, colors: ambientGlowColors, locations: [0.0, 0.55, 1.0])!
-    ctx.drawRadialGradient(
-        ambientGlow,
-        startCenter: CGPoint(x: 512, y: 540),
-        startRadius: 20,
-        endCenter: CGPoint(x: 512, y: 512),
-        endRadius: 430,
-        options: []
-    )
-
-    // Subtle specular sheen along top edge of plate.
-    let sheenRect = CGRect(x: 100, y: 740, width: 824, height: 184)
-    let sheenColors = [
-        rgba(1.0, 1.0, 1.0, 0.11, in: space),
-        rgba(1.0, 1.0, 1.0, 0.0, in: space),
-    ] as CFArray
-    let sheenGrad = CGGradient(colorsSpace: space, colors: sheenColors, locations: [0.0, 1.0])!
-    ctx.drawLinearGradient(
-        sheenGrad,
-        start: CGPoint(x: 512, y: sheenRect.maxY),
-        end: CGPoint(x: 512, y: sheenRect.minY),
-        options: []
-    )
-    ctx.restoreGState()
-
-    // Crisp inner rim highlight on plate.
-    ctx.saveGState()
-    let innerRimRect = plateRect.insetBy(dx: 3, dy: 3)
-    ctx.addPath(roundedPlatePath(rect: innerRimRect, radius: plateRadius - 3))
-    ctx.setLineWidth(4.5)
-    ctx.setStrokeColor(rgba(1.0, 1.0, 1.0, 0.15, in: space))
-    ctx.strokePath()
-    ctx.restoreGState()
-
-    let center = CGPoint(x: 512, y: 512)
-
-    // 3. Outer machined circular bezel ring around the fan shroud.
-    let bezelOuterRadius: CGFloat = 322
-    let cavityRadius: CGFloat = 294
-
-    ctx.saveGState()
-    let bezelPath = CGMutablePath()
-    bezelPath.addArc(center: center, radius: bezelOuterRadius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-    ctx.addPath(bezelPath)
-    ctx.clip()
-
-    let bezelColors = [
-        rgba(0.46, 0.53, 0.63, 0.85, in: space),
-        rgba(0.20, 0.25, 0.33, 0.90, in: space),
-        rgba(0.36, 0.43, 0.54, 0.75, in: space),
-    ] as CFArray
-    let bezelGrad = CGGradient(colorsSpace: space, colors: bezelColors, locations: [0.0, 0.5, 1.0])!
-    ctx.drawLinearGradient(
-        bezelGrad,
-        start: CGPoint(x: 512, y: center.y + bezelOuterRadius),
-        end: CGPoint(x: 512, y: center.y - bezelOuterRadius),
-        options: []
-    )
-    ctx.restoreGState()
-
-    // 4. Deep recessed circular fan cavity.
-    ctx.saveGState()
-    let cavityPath = CGMutablePath()
-    cavityPath.addArc(center: center, radius: cavityRadius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-    ctx.addPath(cavityPath)
-    ctx.clip()
-
-    let cavityColors = [
-        rgba(0.11, 0.14, 0.20, 1.0, in: space),
-        rgba(0.06, 0.08, 0.12, 1.0, in: space),
-    ] as CFArray
-    let cavityGrad = CGGradient(colorsSpace: space, colors: cavityColors, locations: [0.0, 1.0])!
-    ctx.drawRadialGradient(
-        cavityGrad,
-        startCenter: CGPoint(x: 512, y: 500),
-        startRadius: 30,
-        endCenter: center,
-        endRadius: cavityRadius,
-        options: []
-    )
-
-    // Subtle concentric machined airflow ring inside cavity.
-    ctx.setStrokeColor(rgba(0.45, 0.78, 1.0, 0.14, in: space))
-    ctx.setLineWidth(4.0)
-    ctx.addArc(center: center, radius: cavityRadius - 10, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-    ctx.strokePath()
-    ctx.restoreGState()
-
-    // 5. Sculpted 7-blade swept turbine impeller.
-    let bladeCount = 7
-    let innerR: CGFloat = 78
-    let outerR: CGFloat = 266
-
-    // Build a single aerodynamic swept blade path anchored at the origin.
-    func makeBladePath() -> CGPath {
-        let p = CGMutablePath()
-        let rootAngle1: CGFloat = -0.22
-        let rootAngle2: CGFloat = 0.28
-        let tipAngle1: CGFloat = 0.24
-        let tipAngle2: CGFloat = 0.84
-
-        let r1 = CGPoint(x: cos(rootAngle1) * innerR, y: sin(rootAngle1) * innerR)
-        let t1 = CGPoint(x: cos(tipAngle1) * (outerR - 4), y: sin(tipAngle1) * (outerR - 4))
-        let t2 = CGPoint(x: cos(tipAngle2) * (outerR - 6), y: sin(tipAngle2) * (outerR - 6))
-        let r2 = CGPoint(x: cos(rootAngle2) * innerR, y: sin(rootAngle2) * innerR)
-
-        p.move(to: r1)
-        // Leading edge (sweeps smoothly forward)
-        p.addCurve(
-            to: t1,
-            control1: CGPoint(x: cos(-0.08) * 145, y: sin(-0.08) * 145),
-            control2: CGPoint(x: cos(0.06) * 230, y: sin(0.06) * 230)
-        )
-        // Smooth curved outer tip arc along impeller rim
-        p.addCurve(
-            to: t2,
-            control1: CGPoint(x: cos(0.42) * (outerR + 8), y: sin(0.42) * (outerR + 8)),
-            control2: CGPoint(x: cos(0.66) * (outerR + 6), y: sin(0.66) * (outerR + 6))
-        )
-        // Trailing edge (sweeps smoothly back to hub)
-        p.addCurve(
-            to: r2,
-            control1: CGPoint(x: cos(0.68) * 215, y: sin(0.68) * 215),
-            control2: CGPoint(x: cos(0.45) * 145, y: sin(0.45) * 145)
-        )
-        p.closeSubpath()
-        return p
-    }
-
-    let singleBlade = makeBladePath()
-
-    // Soft blade drop shadow into the recessed cavity.
-    ctx.saveGState()
-    ctx.translateBy(x: center.x, y: center.y)
-    ctx.setShadow(
-        offset: CGSize(width: 0, height: -10),
-        blur: 18,
-        color: rgba(0.0, 0.0, 0.0, 0.65, in: space)
-    )
-    for i in 0..<bladeCount {
-        ctx.saveGState()
-        let angle = CGFloat(i) * (2.0 * .pi / CGFloat(bladeCount)) + 0.18
-        ctx.rotate(by: angle)
-        ctx.addPath(singleBlade)
-        ctx.setFillColor(rgba(0.75, 0.82, 0.90, 1.0, in: space))
-        ctx.fillPath()
-        ctx.restoreGState()
-    }
-    ctx.restoreGState()
-
-    // Shaded metallic blades with cool-silver-to-ice-blue gradient.
-    let bladeColors = [
-        rgba(0.95, 0.97, 1.00, 1.0, in: space), // bright machined aluminum tip
-        rgba(0.76, 0.84, 0.93, 1.0, in: space), // mid brushed silver
-        rgba(0.49, 0.59, 0.72, 1.0, in: space), // shaded root
-    ] as CFArray
-    let bladeGrad = CGGradient(colorsSpace: space, colors: bladeColors, locations: [0.0, 0.55, 1.0])!
-
-    ctx.saveGState()
-    ctx.translateBy(x: center.x, y: center.y)
-    for i in 0..<bladeCount {
-        ctx.saveGState()
-        let angle = CGFloat(i) * (2.0 * .pi / CGFloat(bladeCount)) + 0.18
-        ctx.rotate(by: angle)
-
-        ctx.saveGState()
-        ctx.addPath(singleBlade)
-        ctx.clip()
-        ctx.drawLinearGradient(
-            bladeGrad,
-            start: CGPoint(x: 110, y: 240),
-            end: CGPoint(x: 90, y: -15),
-            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-        )
-        ctx.restoreGState()
-
-        // Crisp subtle leading-edge specular stroke.
-        ctx.addPath(singleBlade)
-        ctx.setLineWidth(2.5)
-        ctx.setStrokeColor(rgba(1.0, 1.0, 1.0, 0.35, in: space))
-        ctx.strokePath()
-
-        ctx.restoreGState()
-    }
-    ctx.restoreGState()
-
-    // 6. Machined center hub.
-    let hubOuterRadius: CGFloat = 94
-    let hubInnerRadius: CGFloat = 68
-
-    ctx.saveGState()
-    ctx.setShadow(
-        offset: CGSize(width: 0, height: -6),
-        blur: 14,
-        color: rgba(0.0, 0.0, 0.0, 0.55, in: space)
-    )
-    ctx.addArc(center: center, radius: hubOuterRadius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-    ctx.setFillColor(rgba(0.24, 0.29, 0.37, 1.0, in: space))
-    ctx.fillPath()
-    ctx.restoreGState()
-
-    // Outer silver hub collar.
-    ctx.saveGState()
-    let hubOuterPath = CGMutablePath()
-    hubOuterPath.addArc(center: center, radius: hubOuterRadius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-    ctx.addPath(hubOuterPath)
-    ctx.clip()
-    let collarColors = [
-        rgba(0.92, 0.95, 0.99, 1.0, in: space),
-        rgba(0.62, 0.70, 0.80, 1.0, in: space),
-        rgba(0.38, 0.45, 0.55, 1.0, in: space),
-    ] as CFArray
-    let collarGrad = CGGradient(colorsSpace: space, colors: collarColors, locations: [0.0, 0.55, 1.0])!
-    ctx.drawLinearGradient(
-        collarGrad,
-        start: CGPoint(x: 512, y: center.y + hubOuterRadius),
-        end: CGPoint(x: 512, y: center.y - hubOuterRadius),
-        options: []
-    )
-    ctx.restoreGState()
-
-    // Dark anodized hub cap.
-    ctx.saveGState()
-    let hubInnerPath = CGMutablePath()
-    hubInnerPath.addArc(center: center, radius: hubInnerRadius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-    ctx.addPath(hubInnerPath)
-    ctx.clip()
-    let capColors = [
-        rgba(0.26, 0.32, 0.42, 1.0, in: space),
-        rgba(0.11, 0.14, 0.20, 1.0, in: space),
-    ] as CFArray
-    let capGrad = CGGradient(colorsSpace: space, colors: capColors, locations: [0.0, 1.0])!
-    ctx.drawLinearGradient(
-        capGrad,
-        start: CGPoint(x: 512, y: center.y + hubInnerRadius),
-        end: CGPoint(x: 512, y: center.y - hubInnerRadius),
-        options: []
-    )
-    ctx.restoreGState()
-
-    // Cool sky-blue precision center accent ring & core dot (evokes active cooling).
-    ctx.saveGState()
-    ctx.addArc(center: center, radius: 34, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-    ctx.setLineWidth(7.5)
-    ctx.setStrokeColor(rgba(0.32, 0.76, 1.0, 0.90, in: space))
-    ctx.strokePath()
-
-    let dotPath = CGMutablePath()
-    dotPath.addArc(center: center, radius: 14, startAngle: 0, endAngle: .pi * 2, clockwise: false)
-    ctx.addPath(dotPath)
-    ctx.clip()
-    let dotColors = [
-        rgba(0.62, 0.90, 1.0, 1.0, in: space),
-        rgba(0.18, 0.58, 0.98, 1.0, in: space),
-    ] as CFArray
-    let dotGrad = CGGradient(colorsSpace: space, colors: dotColors, locations: [0.0, 1.0])!
-    ctx.drawRadialGradient(
-        dotGrad,
-        startCenter: CGPoint(x: 508, y: 517),
-        startRadius: 0,
-        endCenter: center,
-        endRadius: 15,
-        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-    )
-    ctx.restoreGState()
-
-    guard let image = ctx.makeImage() else {
-        fatalError("Failed to create CGImage for size \(pixelSize)")
-    }
-    return image
+private func color(_ hex: UInt32, alpha: CGFloat = 1) -> CGColor {
+    CGColor(colorSpace: sRGB, components: channels(hex) + [alpha])!
 }
 
-func writePNG(_ image: CGImage, to url: URL) throws {
-    guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
-        throw NSError(domain: "make-icon", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot create PNG destination at \(url.path)"])
+private func composerColor(_ hex: UInt32) -> String {
+    let components = (channels(hex) + [1]).map { String(format: "%.5f", locale: posix, Double($0)) }
+    return "extended-srgb:" + components.joined(separator: ",")
+}
+
+private func gradient(_ context: CGContext, _ colors: [UInt32], from start: CGPoint, to end: CGPoint) {
+    let fill = CGGradient(colorsSpace: sRGB, colors: colors.map { color($0) } as CFArray, locations: nil)!
+    context.drawLinearGradient(fill, start: start, end: end,
+                               options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+}
+
+// One continuous outline. Each swept blade leads into the next through the same
+// rounded valley, leaving three open channels visible at menu-sized scales.
+private func fanOutline() -> CGPath {
+    let outline = CGMutablePath()
+    let bladeRoot = point(-53, -66)
+    let center = point(512, 520)
+    func rotation(_ blade: Int) -> CGAffineTransform {
+        CGAffineTransform(translationX: center.x, y: center.y)
+            .rotated(by: (.pi / 18) + CGFloat(blade) * (2 * .pi / 3))
     }
-    CGImageDestinationAddImage(dest, image, nil)
-    guard CGImageDestinationFinalize(dest) else {
-        throw NSError(domain: "make-icon", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to write PNG at \(url.path)"])
+
+    outline.move(to: bladeRoot.applying(rotation(0)))
+    for blade in 0..<3 {
+        let transform = rotation(blade)
+        func curve(_ end: CGPoint, _ first: CGPoint, _ second: CGPoint) {
+            outline.addCurve(to: end.applying(transform),
+                             control1: first.applying(transform), control2: second.applying(transform))
+        }
+
+        curve(point(-135, -187), point(-57, -102), point(-106, -140))
+        curve(point(-71, -306), point(-172, -247), point(-134, -289))
+        curve(point(120, -278), point(-8, -326), point(85, -317))
+        curve(point(79, -132), point(158, -235), point(109, -174))
+        let next = rotation((blade + 1) % 3)
+        outline.addCurve(to: bladeRoot.applying(next),
+                         control1: point(46, -86).applying(transform),
+                         control2: point(-49, -30).applying(next))
+    }
+    outline.closeSubpath()
+    return outline
+}
+
+private let fan = fanOutline()
+
+// Match the inset and continuous shoulders of the sibling ICNS. Icon Composer
+// applies the native mask to its own full-bleed background at render time.
+private func fallbackPlate() -> CGPath {
+    let path = CGMutablePath()
+    let shoulder = point(650, inset)
+    path.move(to: shoulder)
+    for quarter in 0..<4 {
+        let transform = CGAffineTransform(translationX: grid / 2, y: grid / 2)
+            .rotated(by: CGFloat(quarter) * .pi / 2).translatedBy(x: -grid / 2, y: -grid / 2)
+        path.addLine(to: shoulder.applying(transform))
+        path.addCurve(to: point(grid - inset, 374).applying(transform),
+                      control1: point(846, inset).applying(transform),
+                      control2: point(grid - inset, 178).applying(transform))
+    }
+    path.closeSubpath()
+    return path
+}
+
+private func raster(_ size: CGSize, scale: CGFloat, draw: (CGContext) -> Void) -> CGImage {
+    let width = Int((size.width * scale).rounded(.up))
+    let height = Int((size.height * scale).rounded(.up))
+    let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                            bytesPerRow: width * 4, space: sRGB,
+                            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
+                                CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.translateBy(x: 0, y: CGFloat(height))
+    context.scaleBy(x: scale, y: -scale)
+    draw(context)
+    return context.makeImage()!
+}
+
+private func appIcon(at pixels: Int, layered: Bool = false) -> CGImage {
+    let scale = CGFloat(pixels) / grid
+    return raster(CGSize(width: grid, height: grid), scale: scale) { context in
+        if layered {
+            // Icon Composer maps the square artwork onto the inset macOS plate.
+            context.translateBy(x: grid / 2, y: grid / 2)
+            context.scaleBy(x: grid / plate, y: grid / plate)
+            context.translateBy(x: -grid / 2, y: -grid / 2)
+        } else {
+            context.saveGState()
+            context.addPath(fallbackPlate())
+            context.clip()
+            gradient(context, plateColors, from: point(512, inset), to: point(512, grid - inset))
+
+            if pixels >= 64 {
+                context.saveGState()
+                context.setShadow(offset: CGSize(width: 0, height: -9 * scale),
+                                  blur: 18 * scale, color: color(0x071F18, alpha: 0.32))
+                context.setFillColor(color(fanColors[1]))
+                context.addPath(fan)
+                context.fillPath()
+                context.restoreGState()
+            }
+        }
+
+        context.addPath(fan)
+        context.clip()
+        let bounds = fan.boundingBoxOfPath
+        gradient(context, fanColors, from: point(bounds.midX, bounds.minY),
+                 to: point(bounds.midX, bounds.maxY))
+        if !layered { context.restoreGState() }
     }
 }
 
-let options = parseOptions()
-let fileManager = FileManager.default
-let outputURL = URL(fileURLWithPath: options.outputPath).standardizedFileURL
+private func pngData(_ image: CGImage) throws -> Data {
+    let data = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+        throw GeneratorError("can't create a PNG destination")
+    }
+    CGImageDestinationAddImage(destination, image, nil)
+    guard CGImageDestinationFinalize(destination) else {
+        throw GeneratorError("can't encode a PNG")
+    }
+    return data as Data
+}
 
-// Required iconutil entries for a complete macOS .icns file.
-let iconSpecs: [(filename: String, pixels: Int)] = [
-    ("icon_16x16.png", 16),
-    ("icon_16x16@2x.png", 32),
-    ("icon_32x32.png", 32),
-    ("icon_32x32@2x.png", 64),
-    ("icon_128x128.png", 128),
-    ("icon_128x128@2x.png", 256),
-    ("icon_256x256.png", 256),
-    ("icon_256x256@2x.png", 512),
-    ("icon_512x512.png", 512),
-    ("icon_512x512@2x.png", 1024),
-]
+private func writePNG(_ image: CGImage, to url: URL) throws {
+    try pngData(image).write(to: url, options: .atomic)
+}
 
-let tempBase = fileManager.temporaryDirectory.appendingPathComponent("MacFanControl-icon-\(UUID().uuidString)")
-let iconsetURL = tempBase.appendingPathComponent("AppIcon.iconset")
+// The 1x 16 and 32 point slots use four premultiplied ARGB planes. Writing
+// their samples directly avoids the bright fringe iconutil adds at these sizes.
+private func smallIconData(_ image: CGImage) throws -> Data {
+    guard let pixels = image.dataProvider?.data as Data?,
+          pixels.count == image.width * image.height * 4 else {
+        throw GeneratorError("can't read small icon pixels")
+    }
+    var payload = Data("ARGB".utf8)
+    for channel in [3, 0, 1, 2] {
+        let plane = stride(from: channel, to: pixels.count, by: 4).map { pixels[$0] }
+        // A control byte below 128 encodes a literal run of length byte + 1.
+        for start in stride(from: 0, to: plane.count, by: 128) {
+            let end = min(start + 128, plane.count)
+            payload.append(UInt8(end - start - 1))
+            payload.append(contentsOf: plane[start..<end])
+        }
+    }
+    return payload
+}
+
+private func iconChunk(_ type: String, payload: Data) -> Data {
+    var chunk = Data(type.utf8)
+    var length = UInt32(payload.count + 8).bigEndian
+    withUnsafeBytes(of: &length) { chunk.append(contentsOf: $0) }
+    chunk.append(payload)
+    return chunk
+}
+
+private func makeFallback(options: Options) throws {
+    // Five standard point sizes with 1x and 2x renditions. The small 1x
+    // renditions use ARGB and the rest use PNG.
+    let representations = [
+        ("ic04", 16), ("ic11", 32), ("ic05", 32), ("ic12", 64),
+        ("ic07", 128), ("ic13", 256), ("ic08", 256), ("ic14", 512),
+        ("ic09", 512), ("ic10", 1024),
+    ]
+    let sizes = Set(representations.map { $0.1 }).sorted()
+    let images = Dictionary(uniqueKeysWithValues: sizes.map { ($0, appIcon(at: $0)) })
+    let pngs = try images.mapValues(pngData)
+    var payload = Data()
+    for (type, pixels) in representations {
+        let bytes = type == "ic04" || type == "ic05" ? try smallIconData(images[pixels]!) : pngs[pixels]!
+        payload.append(iconChunk(type, payload: bytes))
+    }
+
+    let files = FileManager.default
+    try files.createDirectory(at: options.fallback.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try iconChunk("icns", payload: payload).write(to: options.fallback, options: .atomic)
+
+    if let previews = options.previews {
+        try files.createDirectory(at: previews, withIntermediateDirectories: true)
+        for (pixels, bytes) in pngs {
+            try bytes.write(to: previews.appendingPathComponent("icon-\(pixels).png"), options: .atomic)
+        }
+    }
+}
+
+private func makeComposerIcon(in support: URL) throws {
+    let composer = support.appendingPathComponent("AppIcon.icon", isDirectory: true)
+    let assets = composer.appendingPathComponent("Assets", isDirectory: true)
+    try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+    try writePNG(appIcon(at: Int(grid), layered: true), to: assets.appendingPathComponent("Fan.png"))
+
+    let definition = """
+    {
+      "fill": {
+        "linear-gradient": ["\(composerColor(plateColors[0]))", "\(composerColor(plateColors[1]))"]
+      },
+      "groups": [
+        {
+          "name": "Fan",
+          "layers": [
+            {"name": "Fan", "image-name": "Fan.png", "position": {"scale": 1, "translation-in-points": [0, 0]}}
+          ],
+          "shadow": {"kind": "neutral", "opacity": 0.30},
+          "specular": true,
+          "translucency": {"enabled": false, "value": 0}
+        }
+      ],
+      "supported-platforms": {"squares": ["macOS"]}
+    }
+
+    """
+    try definition.write(to: composer.appendingPathComponent("icon.json"), atomically: true, encoding: .utf8)
+}
+
+private func fitted(_ path: CGPath, in rect: CGRect) -> CGPath {
+    let bounds = path.boundingBoxOfPath
+    let scale = min(rect.width / bounds.width, rect.height / bounds.height)
+    var transform = CGAffineTransform(translationX: rect.midX, y: rect.midY)
+        .scaledBy(x: scale, y: scale).translatedBy(x: -bounds.midX, y: -bounds.midY)
+    return path.copy(using: &transform)!
+}
+
+private let appName = "Mac Fan Control"
+
+private func wordmarkOutline() throws -> CGPath {
+    let font = CTFontCreateWithName("HelveticaNeue-Medium" as CFString, 54, nil)
+    let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: appName, attributes: [fontKey: font]))
+    let outline = CGMutablePath()
+    for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+        let count = CTRunGetGlyphCount(run)
+        var glyphs = [CGGlyph](repeating: 0, count: count)
+        var positions = [CGPoint](repeating: .zero, count: count)
+        CTRunGetGlyphs(run, CFRange(location: 0, length: count), &glyphs)
+        CTRunGetPositions(run, CFRange(location: 0, length: count), &positions)
+        for (glyph, position) in zip(glyphs, positions) {
+            // Spaces have no outline. Core Text's positions retain their advance and kerning.
+            var transform = CGAffineTransform(translationX: position.x, y: -position.y).scaledBy(x: 1, y: -1)
+            if let path = CTFontCreatePathForGlyph(font, glyph, &transform) {
+                outline.addPath(path)
+            }
+        }
+    }
+    guard !outline.isEmpty else { throw GeneratorError("can't outline the wordmark") }
+    return outline
+}
+
+private func svgPath(_ path: CGPath) -> String {
+    var commands: [String] = []
+    func coordinates(_ point: CGPoint) -> String {
+        String(format: "%.2f %.2f", locale: posix, Double(point.x), Double(point.y))
+    }
+    path.applyWithBlock { pointer in
+        let element = pointer.pointee
+        let points = element.points
+        switch element.type {
+        case .moveToPoint: commands.append("M " + coordinates(points[0]))
+        case .addLineToPoint: commands.append("L " + coordinates(points[0]))
+        case .addQuadCurveToPoint: commands.append("Q " + (0..<2).map { coordinates(points[$0]) }.joined(separator: " "))
+        case .addCurveToPoint: commands.append("C " + (0..<3).map { coordinates(points[$0]) }.joined(separator: " "))
+        case .closeSubpath: commands.append("Z")
+        @unknown default: fatalError("Unsupported path element")
+        }
+    }
+    return commands.joined(separator: " ")
+}
+
+private func makeLogos(in support: URL) throws {
+    let logos = support.appendingPathComponent("Logo", isDirectory: true)
+    try FileManager.default.createDirectory(at: logos, withIntermediateDirectories: true)
+
+    let standalone = fitted(fan, in: CGRect(x: 22, y: 22, width: 212, height: 212))
+    let lockup = fitted(fan, in: CGRect(x: 16, y: 16, width: 88, height: 88))
+    let wordmark = try wordmarkOutline()
+    let textBounds = wordmark.boundingBoxOfPath
+    let placedText = fitted(wordmark, in: CGRect(x: 128, y: 60 - textBounds.height / 2,
+                                                 width: textBounds.width, height: textBounds.height))
+    let designs: [(name: String, width: Int, height: Int, mark: CGPath, text: CGPath?)] = [
+        ("mark", 256, 256, standalone, nil),
+        ("lockup", Int(ceil(128 + textBounds.width + 20)), 120, lockup, placedText),
+    ]
+    let palettes: [(surface: String, mark: UInt32, text: UInt32)] = [
+        ("light", 0x24594C, 0x162D27),
+        ("dark", 0xC3EBDD, 0xF1FAF6),
+    ]
+
+    for design in designs {
+        for palette in palettes {
+            let name = "\(design.name)-on-\(palette.surface)"
+            func svgElement(_ path: CGPath, fill: UInt32) -> String {
+                "  <path fill=\"#\(String(format: "%06X", fill))\" d=\"\(svgPath(path))\"/>\n"
+            }
+            let svg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="\(design.width)" height="\(design.height)" viewBox="0 0 \(design.width) \(design.height)" role="img" aria-labelledby="title">
+              <title id="title">\(appName)</title>
+            \(svgElement(design.mark, fill: palette.mark))\(design.text.map { svgElement($0, fill: palette.text) } ?? "")</svg>
+
+            """
+            try svg.write(to: logos.appendingPathComponent(name + ".svg"), atomically: true, encoding: .utf8)
+
+            let size = CGSize(width: design.width, height: design.height)
+            let png = raster(size, scale: 2) { context in
+                context.setFillColor(color(palette.mark))
+                context.addPath(design.mark)
+                context.fillPath()
+                if let text = design.text {
+                    context.setFillColor(color(palette.text))
+                    context.addPath(text)
+                    context.fillPath()
+                }
+            }
+            try writePNG(png, to: logos.appendingPathComponent(name + ".png"))
+        }
+    }
+}
 
 do {
-    try fileManager.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
-    defer {
-        try? fileManager.removeItem(at: tempBase)
-    }
-
-    var renderedCache: [Int: CGImage] = [:]
-    for spec in iconSpecs {
-        let image = renderedCache[spec.pixels] ?? {
-            let img = renderIcon(pixelSize: spec.pixels)
-            renderedCache[spec.pixels] = img
-            return img
-        }()
-        try writePNG(image, to: iconsetURL.appendingPathComponent(spec.filename))
-    }
-
-    if let keepDir = options.keepPNGsDir {
-        let keepURL = URL(fileURLWithPath: keepDir).standardizedFileURL
-        try fileManager.createDirectory(at: keepURL, withIntermediateDirectories: true)
-        for spec in iconSpecs {
-            let src = iconsetURL.appendingPathComponent(spec.filename)
-            let dst = keepURL.appendingPathComponent(spec.filename)
-            if fileManager.fileExists(atPath: dst.path) {
-                try fileManager.removeItem(at: dst)
-            }
-            try fileManager.copyItem(at: src, to: dst)
-        }
-    }
-
-    try fileManager.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-    process.arguments = ["-c", "icns", iconsetURL.path, "-o", outputURL.path]
-    let errPipe = Pipe()
-    process.standardError = errPipe
-    try process.run()
-    process.waitUntilExit()
-
-    guard process.terminationStatus == 0 else {
-        let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        fputs("error: iconutil failed (\(process.terminationStatus)): \(errText)\n", stderr)
-        exit(1)
-    }
-
-    print("Generated \(outputURL.path)")
+    let options = try Options()
+    try makeFallback(options: options)
+    try makeComposerIcon(in: options.support)
+    try makeLogos(in: options.support)
+    print("Wrote \(options.fallback.path), Support/AppIcon.icon, and Support/Logo")
 } catch {
-    fputs("error: \(error.localizedDescription)\n", stderr)
+    let message = "make-icon: \(error.localizedDescription)\n"
+    FileHandle.standardError.write(Data(message.utf8))
     exit(1)
 }

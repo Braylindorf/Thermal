@@ -1,0 +1,17 @@
+{
+  "fill": {
+    "linear-gradient": ["extended-srgb:0.22353,0.49804,0.42353,1.00000", "extended-srgb:0.08235,0.23922,0.20784,1.00000"]
+  },
+  "groups": [
+    {
+      "name": "Fan",
+      "layers": [
+        {"name": "Fan", "image-name": "Fan.png", "position": {"scale": 1, "translation-in-points": [0, 0]}}
+      ],
+      "shadow": {"kind": "neutral", "opacity": 0.30},
+      "specular": true,
+      "translucency": {"enabled": false, "value": 0}
+    }
+  ],
+  "supported-platforms": {"squares": ["macOS"]}
+}

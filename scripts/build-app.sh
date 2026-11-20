@@ -4,10 +4,11 @@ set -euo pipefail
 # Builds release binaries (unless prebuilt binaries are provided) and assembles
 # and ad-hoc signs `build/Mac Fan Control.app`.
 #
-# Only writes inside `<project>/build/` and the SwiftPM scratch path.
+# Only writes inside the output directory and the SwiftPM scratch path.
 #
 # Usage:
 #   scripts/build-app.sh
+#   scripts/build-app.sh --output-dir build/icon-test
 #   SCRATCH_PATH=.build-custom scripts/build-app.sh
 #   scripts/build-app.sh --from-binaries /path/to/bin/dir
 #   scripts/build-app.sh --app-binary /path/to/MacFanControl --helper-binary /path/to/FanControlHelper
@@ -31,6 +32,7 @@ SCRATCH_PATH="${SCRATCH_PATH:-"${PROJECT_ROOT}/.build-release"}"
 BINARIES_DIR="${BINARIES_DIR:-}"
 APP_BINARY="${APP_BINARY:-}"
 HELPER_BINARY="${HELPER_BINARY:-}"
+BUILD_DIR="${PROJECT_ROOT}/build"
 
 die() {
     printf 'error: %s\n' "$*" >&2
@@ -42,6 +44,7 @@ usage() {
 Usage: build-app.sh [options]
 
 Options:
+  --output-dir <dir>       Destination for the app bundle (default: <project>/build)
   --scratch-path <dir>     SwiftPM scratch path (default: <project>/.build-release)
   --from-binaries <dir>    Assemble from already-built binaries in <dir>
   --app-binary <path>      Path to prebuilt MacFanControl binary
@@ -52,6 +55,11 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --output-dir)
+            [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "--output-dir requires a directory"
+            BUILD_DIR="$2"
+            shift 2
+            ;;
         --scratch-path)
             [[ $# -ge 2 ]] || die "--scratch-path requires an argument"
             SCRATCH_PATH="$2"
@@ -84,9 +92,11 @@ done
 
 INFO_PLIST_SRC="${PROJECT_ROOT}/Support/Info.plist"
 ICON_SRC="${PROJECT_ROOT}/Support/AppIcon.icns"
+COMPOSER_SRC="${PROJECT_ROOT}/Support/AppIcon.icon"
 
 [[ -f "${INFO_PLIST_SRC}" ]] || die "missing ${INFO_PLIST_SRC}"
 [[ -f "${ICON_SRC}" ]] || die "missing ${ICON_SRC} (run scripts/make-icon.swift to generate it)"
+[[ -f "${COMPOSER_SRC}/icon.json" ]] || die "missing ${COMPOSER_SRC} (run scripts/make-icon.swift to generate it)"
 
 plutil -lint "${INFO_PLIST_SRC}" >/dev/null || die "invalid plist: ${INFO_PLIST_SRC}"
 
@@ -117,7 +127,8 @@ fi
 [[ -f "${APP_BINARY}" && -x "${APP_BINARY}" ]] || die "app executable not found or not executable: ${APP_BINARY}"
 [[ -f "${HELPER_BINARY}" && -x "${HELPER_BINARY}" ]] || die "helper executable not found or not executable: ${HELPER_BINARY}"
 
-BUILD_DIR="${PROJECT_ROOT}/build"
+mkdir -p -- "${BUILD_DIR}"
+BUILD_DIR="$(cd -- "${BUILD_DIR}" && pwd -P)"
 APP_BUNDLE="${BUILD_DIR}/${APP_DISPLAY_NAME}.app"
 STAGING_BUNDLE="${BUILD_DIR}/.${APP_DISPLAY_NAME}.app.staging.$$"
 
@@ -126,7 +137,6 @@ cleanup_staging() {
 }
 trap cleanup_staging EXIT
 
-mkdir -p "${BUILD_DIR}"
 rm -rf "${STAGING_BUNDLE}"
 
 mkdir -p "${STAGING_BUNDLE}/Contents/MacOS" "${STAGING_BUNDLE}/Contents/Resources"
@@ -136,6 +146,22 @@ cp -p "${HELPER_BINARY}" "${STAGING_BUNDLE}/Contents/MacOS/${HELPER_EXECUTABLE}"
 chmod 755 "${STAGING_BUNDLE}/Contents/MacOS/${APP_EXECUTABLE}" "${STAGING_BUNDLE}/Contents/MacOS/${HELPER_EXECUTABLE}"
 
 cp -p "${INFO_PLIST_SRC}" "${STAGING_BUNDLE}/Contents/Info.plist"
+
+MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${INFO_PLIST_SRC}")"
+ICON_PLIST="${STAGING_BUNDLE}/Contents/icon-partial.plist"
+xcrun actool --compile "${STAGING_BUNDLE}/Contents/Resources" \
+    --platform macosx --minimum-deployment-target "${MIN_OS}" --app-icon AppIcon \
+    --output-partial-info-plist "${ICON_PLIST}" --output-format human-readable-text \
+    "${COMPOSER_SRC}"
+[[ -s "${STAGING_BUNDLE}/Contents/Resources/Assets.car" ]] || die "actool did not produce Assets.car"
+for icon_key in CFBundleIconName CFBundleIconFile; do
+    compiled_value="$(/usr/libexec/PlistBuddy -c "Print :${icon_key}" "${ICON_PLIST}")"
+    bundle_value="$(/usr/libexec/PlistBuddy -c "Print :${icon_key}" "${INFO_PLIST_SRC}")"
+    [[ "${compiled_value}" == "${bundle_value}" ]] || die "actool and Info.plist disagree on ${icon_key}"
+done
+rm "${ICON_PLIST}"
+
+# Preserve the hand-rendered small sizes in the standalone pre-Liquid Glass icon.
 cp -p "${ICON_SRC}" "${STAGING_BUNDLE}/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "${STAGING_BUNDLE}/Contents/PkgInfo"
 
@@ -146,7 +172,7 @@ printf 'Ad-hoc signing %s...\n' "${APP_DISPLAY_NAME}.app"
 codesign --force --sign - --identifier "${HELPER_IDENTIFIER}" --timestamp=none "${STAGING_BUNDLE}/Contents/MacOS/${HELPER_EXECUTABLE}"
 codesign --force --sign - --timestamp=none "${STAGING_BUNDLE}"
 
-# Replace any existing bundle cleanly inside build/.
+# Replace any existing bundle in the output directory.
 rm -rf "${APP_BUNDLE}"
 mv "${STAGING_BUNDLE}" "${APP_BUNDLE}"
 

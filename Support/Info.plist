@@ -10,6 +10,8 @@
 	<string>MacFanControl</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.braylin.MacFanControl</string>
 	<key>CFBundleInfoDictionaryVersion</key>
