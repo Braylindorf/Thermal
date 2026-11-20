@@ -1,0 +1,186 @@
+import Foundation
+import FanControlCore
+
+// Callers serialize transactions on this hardware interface. SMCConnection
+// separately serializes individual IOKit read and write requests.
+package final class SMCFanHardware {
+    private let reader: any SMCReading
+    private let readRegister: (String) throws -> SMCValue?
+    private let writeRegister: (SMCValue, [UInt8]) throws -> Void
+    private let pause: (TimeInterval) -> Void
+    private var temperatureKeys: [String]?
+
+    init(reader: any SMCReading, readRegister: @escaping (String) throws -> SMCValue?,
+         writeRegister: @escaping (SMCValue, [UInt8]) throws -> Void,
+         pause: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) {
+        self.reader = reader
+        self.readRegister = readRegister
+        self.writeRegister = writeRegister
+        self.pause = pause
+    }
+
+    package func count() throws -> Int { try fanCount(reader) }
+
+    package func ratedRange(_ index: Int) throws -> (min: Double, max: Double) {
+        try (requiredNumber(reader, "F\(index)Mn"), requiredNumber(reader, "F\(index)Mx"))
+    }
+
+    package func manualTarget(_ index: Int) throws -> Int? {
+        let mode = try mode(index)
+        if Self.automatic(mode) { return nil }
+        let target = try requiredNumber(reader, "F\(index)Tg")
+        guard let rpm = Int(exactly: target) else {
+            throw FanControlError.hardwareUnavailable("Fan \(index + 1) has an unreadable manual target.")
+        }
+        return rpm
+    }
+
+    package func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws {
+        try validateIndex(index)
+        let range = try ratedRange(index)
+        guard range.min.isFinite, range.max.isFinite, range.min >= 0, range.max > range.min,
+              range.max <= FanSafetyLimits.implausibleMaxRPM,
+              Double(rpm) >= range.min, Double(rpm) <= range.max else {
+            throw FanControlError.rejected("Fan \(index + 1)'s rated range changed or is unusable.")
+        }
+
+        let mode = try mode(index)
+        let targetKey = "F\(index)Tg"
+        guard let target = try readRegister(targetKey),
+              let bytes = Self.encode(rpm, for: target) else {
+            throw FanControlError.hardwareUnavailable("Missing or unsupported SMC target register \(targetKey).")
+        }
+        try checkSafety()
+        if mode.bytes[0] != 1 {
+            try enterManual(mode, checkSafety: checkSafety)
+        }
+
+        try checkSafety()
+        // Check again after an unlock delay. Encode once, and never send a
+        // target outside the latest bounds even if firmware changed them.
+        let latest = try ratedRange(index)
+        guard latest.min >= 0, latest.max > latest.min, latest.max <= FanSafetyLimits.implausibleMaxRPM,
+              Double(rpm) >= latest.min, Double(rpm) <= latest.max else {
+            throw FanControlError.rejected("Fan \(index + 1)'s rated range changed or is unusable.")
+        }
+        do {
+            try writeRegister(target, bytes)
+        } catch SMCIOError.firmware(0x87) {
+            // Some firmware reports a size mismatch despite applying the
+            // target. Only the exact readback below can establish success.
+        }
+        for attempt in 0...10 {
+            try checkSafety()
+            if try manualTarget(index) == rpm { return }
+            if attempt < 10 { pause(0.05) }
+        }
+        throw FanControlError.rejected("The SMC did not confirm fan \(index + 1)'s manual target.")
+    }
+
+    package func setAuto(_ index: Int) throws -> Bool {
+        try validateIndex(index)
+        let original = try mode(index)
+        if Self.automatic(original) { return false }
+        try writeRegister(original, [0])
+        for attempt in 0...5 {
+            if try Self.automatic(mode(index)) { return true }
+            if attempt < 5 { pause(0.05) }
+        }
+        throw FanControlError.rejected("The SMC did not confirm automatic mode for fan \(index + 1).")
+    }
+
+    package func clearUnlock() throws -> Bool {
+        guard let original = try unlockRegister(), original.bytes[0] != 0 else { return false }
+        try writeRegister(original, [0])
+        guard try unlockRegister()?.bytes == [0] else {
+            throw FanControlError.rejected("The SMC did not confirm that fan test mode was cleared.")
+        }
+        return true
+    }
+
+    package func hottestCelsius() -> Double? {
+        if temperatureKeys == nil {
+            let keys = reader.allKeys().filter { $0.utf8.count == 4 && $0.hasPrefix("T") }
+            if !keys.isEmpty { temperatureKeys = Array(Set(keys)) }
+        }
+        return temperatureKeys?.compactMap { key -> Double? in
+            guard let value = reader.readValue(key), ["flt ", "sp78"].contains(value.dataType),
+                  let temperature = value.doubleValue, temperature > 0 else { return nil }
+            // Any positive high reading is conservatively treated as hot.
+            return temperature
+        }.max()
+    }
+
+    private func validateIndex(_ index: Int) throws {
+        guard try (0..<count()).contains(index) else {
+            throw FanControlError.rejected("Invalid fan index \(index).")
+        }
+    }
+
+    private func mode(_ index: Int) throws -> SMCValue {
+        let upper = "F\(index)Md"
+        let lower = "F\(index)md"
+        guard let register = try readRegister(upper) ?? readRegister(lower),
+              Self.isByte(register), [0, 1, 2, 3].contains(register.bytes[0]) else {
+            throw FanControlError.hardwareUnavailable("Missing or unsupported SMC mode register \(upper)/\(lower).")
+        }
+        return register
+    }
+
+    private func unlockRegister() throws -> SMCValue? {
+        guard let register = try readRegister("Ftst") else { return nil }
+        guard Self.isByte(register), register.bytes[0] <= 1 else {
+            throw FanControlError.hardwareUnavailable("Unsupported SMC fan test register Ftst.")
+        }
+        return register
+    }
+
+    private func enterManual(_ mode: SMCValue, checkSafety: () throws -> Void) throws {
+        do {
+            try writeRegister(mode, [1])
+            return
+        } catch SMCIOError.firmware(0x82) {
+            guard let unlock = try unlockRegister() else {
+                throw FanControlError.rejected("The SMC blocked manual mode and exposes no Ftst unlock register.")
+            }
+            if unlock.bytes[0] == 0 { try writeRegister(unlock, [1]) }
+        }
+        // Documented on some M3/M4 firmware. Cap the wait and check
+        // cancellation and thermal safety while the system is yielding.
+        for _ in 0..<65 {
+            pause(0.10)
+            try checkSafety()
+            do {
+                try writeRegister(mode, [1])
+                return
+            } catch SMCIOError.firmware(0x82) {
+                continue
+            }
+        }
+        throw FanControlError.rejected("The SMC did not yield manual fan control in time.")
+    }
+
+    private static func automatic(_ mode: SMCValue) -> Bool {
+        mode.bytes[0] == 0 || mode.bytes[0] == 3
+    }
+
+    private static func isByte(_ value: SMCValue) -> Bool {
+        ["ui8 ", "flag"].contains(value.dataType) && value.bytes.count == 1
+    }
+
+    static func encode(_ rpm: Int, for register: SMCValue) -> [UInt8]? {
+        guard rpm >= 0 else { return nil }
+        switch (register.dataType, register.bytes.count) {
+        case ("flt ", 4):
+            guard let float = Float(exactly: rpm) else { return nil }
+            let bits = float.bitPattern
+            return (0..<4).map { UInt8(truncatingIfNeeded: bits >> (8 * $0)) }
+        case ("fpe2", 2):
+            guard rpm <= Int(UInt16.max) / 4 else { return nil }
+            let fixed = UInt16(rpm * 4)
+            return [UInt8(fixed >> 8), UInt8(truncatingIfNeeded: fixed)]
+        default:
+            return nil
+        }
+    }
+}

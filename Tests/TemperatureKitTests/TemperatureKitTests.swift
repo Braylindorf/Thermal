@@ -1,0 +1,431 @@
+import FanControlCore
+import Foundation
+import XCTest
+@testable import TemperatureKit
+
+// MARK: - Fake SMC Reader
+
+private final class FakeSMCReader: SMCReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var keys: [String]
+    private var values: [String: SMCValue]
+    private var _allKeysCallCount = 0
+    private var _readCounts: [String: Int] = [:]
+
+    init(keys: [String] = [], values: [String: SMCValue] = [:]) {
+        self.keys = keys
+        self.values = values
+    }
+
+    var allKeysCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _allKeysCallCount
+    }
+
+    func readCount(for key: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _readCounts[key, default: 0]
+    }
+
+    func setValue(_ value: SMCValue?, for key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        values[key] = value
+    }
+
+    func setKeys(_ newKeys: [String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        keys = newKeys
+    }
+
+    func allKeys() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        _allKeysCallCount += 1
+        return keys
+    }
+
+    func readValue(_ key: String) -> SMCValue? {
+        lock.lock()
+        defer { lock.unlock() }
+        _readCounts[key, default: 0] += 1
+        return values[key]
+    }
+}
+
+private func fltValue(_ key: String, _ celsius: Float) -> SMCValue {
+    let bits = celsius.bitPattern
+    let bytes: [UInt8] = [
+        UInt8(bits & 0xFF),
+        UInt8((bits >> 8) & 0xFF),
+        UInt8((bits >> 16) & 0xFF),
+        UInt8((bits >> 24) & 0xFF),
+    ]
+    return SMCValue(key: key, dataType: "flt ", bytes: bytes)
+}
+
+private func sp78Value(_ key: String, _ celsius: Double) -> SMCValue {
+    let scaled = Int16((celsius * 256.0).rounded())
+    let raw = UInt16(bitPattern: scaled)
+    return SMCValue(key: key, dataType: "sp78", bytes: [UInt8(raw >> 8), UInt8(raw & 0xFF)])
+}
+
+// MARK: - Tests
+
+final class TemperatureKitTests: XCTestCase {
+
+    // MARK: Platform Detection
+
+    func testPlatformDetectionFromBrandStrings() {
+        XCTAssertEqual(HardwarePlatform.detect(brandString: "Apple M1", isARM64: true), .m1)
+        XCTAssertEqual(HardwarePlatform.detect(brandString: "Apple M1 Pro", isARM64: true), .m1Pro)
+        XCTAssertEqual(HardwarePlatform.detect(brandString: "Apple M1 Max", isARM64: true), .m1Max)
+        XCTAssertEqual(HardwarePlatform.detect(brandString: "Apple M1 Ultra", isARM64: true), .m1Ultra)
+        XCTAssertEqual(HardwarePlatform.detect(brandString: "Apple M2 Pro", isARM64: true), .m2Pro)
+        XCTAssertEqual(HardwarePlatform.detect(brandString: "Apple M3 Max", isARM64: true), .m3Max)
+        XCTAssertEqual(HardwarePlatform.detect(brandString: "Apple M4", isARM64: true), .m4)
+        XCTAssertEqual(HardwarePlatform.detect(brandString: "Apple M4 Pro", isARM64: true), .m4Pro)
+        XCTAssertEqual(HardwarePlatform.detect(brandString: "Apple M5 Max", isARM64: true), .m5Max)
+        XCTAssertEqual(
+            HardwarePlatform.detect(brandString: "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz", isARM64: false),
+            .intel
+        )
+        XCTAssertEqual(HardwarePlatform.detect(brandString: "Apple M9 Future", isARM64: true), .unknownAppleSilicon)
+    }
+
+    // MARK: Discovery Filter
+
+    func testDiscoveryFiltersNonTemperatureKeysTypesAndImplausibleValues() {
+        let reader = FakeSMCReader(
+            keys: [
+                "F0Ac", // fan key (non-T)
+                "V000", // voltage key (non-T)
+                "T1",   // wrong length
+                "Tp01", // valid flt
+                "TC0P", // valid sp78
+                "TG0B", // unsupported type (ioft)
+                "TC0L", // non-temperature numeric type (ui16 filter coeff)
+                "TFLG", // flag type
+                "TH1a", // 0.0 C (dead)
+                "TNEG", // negative
+                "THOT", // absurdly high (> 125 C)
+                "TNAN", // NaN
+                "TINF", // +Infinity
+                "TMIS", // unreadable (nil)
+                "Tp01", // duplicate key
+            ],
+            values: [
+                "F0Ac": fltValue("F0Ac", 45.0),
+                "V000": fltValue("V000", 12.0),
+                "T1": fltValue("T1", 40.0),
+                "Tp01": fltValue("Tp01", 55.5),
+                "TC0P": sp78Value("TC0P", 48.25),
+                "TG0B": SMCValue(key: "TG0B", dataType: "ioft", bytes: [0, 0, 0x23, 0, 0, 0, 0, 0]),
+                "TC0L": SMCValue(key: "TC0L", dataType: "ui16", bytes: [0x00, 0x28]),
+                "TFLG": SMCValue(key: "TFLG", dataType: "flag", bytes: [1]),
+                "TH1a": fltValue("TH1a", 0.0),
+                "TNEG": fltValue("TNEG", -12.5),
+                "THOT": fltValue("THOT", 129.0),
+                "TNAN": fltValue("TNAN", .nan),
+                "TINF": fltValue("TINF", .infinity),
+            ]
+        )
+
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro)
+        let readings = monitor.readTemperatures()
+
+        XCTAssertEqual(readings.map(\.id), ["Tp01", "TC0P"])
+        XCTAssertEqual(readings[0].name, "Performance Core 1")
+        XCTAssertEqual(readings[0].group, .cpu)
+        XCTAssertTrue(readings[0].isWellKnown)
+        XCTAssertEqual(readings[0].celsius, 55.5, accuracy: 0.01)
+
+        // TC0P is unknown on M1 Pro -> neutral name containing key, group .other, isWellKnown = false
+        XCTAssertEqual(readings[1].name, "Sensor (TC0P)")
+        XCTAssertEqual(readings[1].group, .other)
+        XCTAssertFalse(readings[1].isWellKnown)
+        XCTAssertEqual(readings[1].celsius, 48.25, accuracy: 0.01)
+
+        // Non-T keys should never even be read from SMC.
+        XCTAssertEqual(reader.readCount(for: "F0Ac"), 0)
+        XCTAssertEqual(reader.readCount(for: "V000"), 0)
+    }
+
+    // MARK: Platform-Specific Naming & Disambiguation
+
+    func testPlatformDisambiguatesSharedKeys() {
+        let sharedKeys = ["Tp09", "Tp0P", "Te05", "Te0S", "Tg0L", "Tg0j", "Tg0G", "Tg1U", "TB0T", "TH0x", "Ts0P"]
+        var values: [String: SMCValue] = [:]
+        for key in sharedKeys {
+            values[key] = fltValue(key, 42.0)
+        }
+
+        // M1 Pro
+        let m1Map = Dictionary(
+            uniqueKeysWithValues: SMCTemperatureMonitor(
+                reader: FakeSMCReader(keys: sharedKeys, values: values),
+                platform: .m1Pro
+            ).readTemperatures().map { ($0.id, $0) }
+        )
+        XCTAssertEqual(m1Map["Tp09"]?.name, "Efficiency Core 1")
+        XCTAssertEqual(m1Map["Tp09"]?.group, .cpu)
+        XCTAssertEqual(m1Map["Tp0P"]?.name, "Performance Core 6")
+        XCTAssertEqual(m1Map["Tp0P"]?.group, .cpu)
+        XCTAssertEqual(m1Map["Tg0L"]?.name, "GPU 3")
+        XCTAssertEqual(m1Map["TB0T"]?.name, "Battery")
+        XCTAssertEqual(m1Map["TB0T"]?.group, .battery)
+        XCTAssertEqual(m1Map["TH0x"]?.name, "SSD")
+        XCTAssertEqual(m1Map["TH0x"]?.group, .storage)
+        XCTAssertEqual(m1Map["Ts0P"]?.name, "Palm Rest Left")
+        XCTAssertEqual(m1Map["Ts0P"]?.isWellKnown, true)
+
+        // M2: Tp09 is Performance Core 3, Tg0j is GPU 2
+        let m2Map = Dictionary(
+            uniqueKeysWithValues: SMCTemperatureMonitor(
+                reader: FakeSMCReader(keys: sharedKeys, values: values),
+                platform: .m2Pro
+            ).readTemperatures().map { ($0.id, $0) }
+        )
+        XCTAssertEqual(m2Map["Tp09"]?.name, "Performance Core 3")
+        XCTAssertEqual(m2Map["Tg0j"]?.name, "GPU 2")
+        XCTAssertEqual(m2Map["Tp0P"]?.isWellKnown, false)
+
+        // M3: Te05 = E-Core 1, Te0S = E-Core 4
+        let m3Map = Dictionary(
+            uniqueKeysWithValues: SMCTemperatureMonitor(
+                reader: FakeSMCReader(keys: sharedKeys, values: values),
+                platform: .m3Max
+            ).readTemperatures().map { ($0.id, $0) }
+        )
+        XCTAssertEqual(m3Map["Te05"]?.name, "Efficiency Core 1")
+        XCTAssertEqual(m3Map["Te0S"]?.name, "Efficiency Core 4")
+
+        // M4 base vs M4 Pro: Te0S = E-Core 2, Tg0L = GPU 4, Tg0j = GPU 7, Tg0G vs Tg1U = GPU 1
+        let m4BaseMap = Dictionary(
+            uniqueKeysWithValues: SMCTemperatureMonitor(
+                reader: FakeSMCReader(keys: sharedKeys, values: values),
+                platform: .m4
+            ).readTemperatures().map { ($0.id, $0) }
+        )
+        XCTAssertEqual(m4BaseMap["Te0S"]?.name, "Efficiency Core 2")
+        XCTAssertEqual(m4BaseMap["Tg0L"]?.name, "GPU 4")
+        XCTAssertEqual(m4BaseMap["Tg0j"]?.name, "GPU 7")
+        XCTAssertEqual(m4BaseMap["Tg0G"]?.name, "GPU 1")
+        XCTAssertEqual(m4BaseMap["Tg1U"]?.isWellKnown, false)
+
+        let m4ProMap = Dictionary(
+            uniqueKeysWithValues: SMCTemperatureMonitor(
+                reader: FakeSMCReader(keys: sharedKeys, values: values),
+                platform: .m4Pro
+            ).readTemperatures().map { ($0.id, $0) }
+        )
+        XCTAssertEqual(m4ProMap["Tg1U"]?.name, "GPU 1")
+        XCTAssertEqual(m4ProMap["Tg0G"]?.isWellKnown, false)
+
+        // Intel: Tp0P is Powerboard (.power), NOT a CPU core!
+        let intelKeys = ["Tp0P", "TC0D", "TC0C", "TC1C", "TG0D", "TM0P", "TH0A", "TB0T", "TA0P", "Ts0P"]
+        var intelValues: [String: SMCValue] = [:]
+        for key in intelKeys {
+            intelValues[key] = sp78Value(key, 44.5)
+        }
+        let intelMap = Dictionary(
+            uniqueKeysWithValues: SMCTemperatureMonitor(
+                reader: FakeSMCReader(keys: intelKeys, values: intelValues),
+                platform: .intel
+            ).readTemperatures().map { ($0.id, $0) }
+        )
+        XCTAssertEqual(intelMap["Tp0P"]?.name, "Powerboard")
+        XCTAssertEqual(intelMap["Tp0P"]?.group, .power)
+        XCTAssertEqual(intelMap["TC0D"]?.name, "CPU Diode")
+        XCTAssertEqual(intelMap["TC0C"]?.name, "CPU Core 1")
+        XCTAssertEqual(intelMap["TC1C"]?.name, "CPU Core 2")
+        XCTAssertEqual(intelMap["TG0D"]?.group, .gpu)
+        XCTAssertEqual(intelMap["TM0P"]?.group, .memory)
+        XCTAssertEqual(intelMap["TH0A"]?.group, .storage)
+        XCTAssertEqual(intelMap["TB0T"]?.group, .battery)
+        XCTAssertEqual(intelMap["TA0P"]?.group, .airflow)
+        XCTAssertEqual(intelMap["Ts0P"]?.name, "Palm Rest Left")
+    }
+
+    // MARK: Stable Ordering (Group Order + Natural Name Sort)
+
+    func testOrderingMatchesSensorGroupAllCasesAndNaturalNameSort() {
+        // Deliberately scrambled key order including multi-digit natural sort (Core 10 vs Core 2).
+        let keys = [
+            "TZZZ", // .other (unknown)
+            "Ts0P", // .other (Palm Rest Left)
+            "TaRF", // .airflow (Airflow Right)
+            "TaLP", // .airflow (Airflow Left)
+            "TPSP", // .power (Power Supply)
+            "TB0T", // .battery (Battery)
+            "TH0x", // .storage (SSD)
+            "Tm06", // .memory (Memory 2)
+            "Tm02", // .memory (Memory 1)
+            "Tg0D", // .gpu (GPU 2)
+            "Tg05", // .gpu (GPU 1)
+            "Tp25", // .cpu (Performance Core 10 on M1 Ultra)
+            "Tp05", // .cpu (Performance Core 2)
+            "Tp01", // .cpu (Performance Core 1)
+            "Tp09", // .cpu (Efficiency Core 1)
+        ]
+        var values: [String: SMCValue] = [:]
+        for key in keys {
+            values[key] = fltValue(key, 50.0)
+        }
+
+        let monitor = SMCTemperatureMonitor(
+            reader: FakeSMCReader(keys: keys, values: values),
+            platform: .m1Ultra
+        )
+
+        let first = monitor.readTemperatures()
+        let second = monitor.readTemperatures()
+
+        let expectedIDs = [
+            // .cpu (natural sorted: Efficiency Core 1, Performance Core 1, 2, 10)
+            "Tp09", "Tp01", "Tp05", "Tp25",
+            // .gpu
+            "Tg05", "Tg0D",
+            // .memory
+            "Tm02", "Tm06",
+            // .storage
+            "TH0x",
+            // .battery
+            "TB0T",
+            // .power
+            "TPSP",
+            // .airflow
+            "TaLP", "TaRF",
+            // .other
+            "Ts0P", "TZZZ",
+        ]
+
+        XCTAssertEqual(first.map(\.id), expectedIDs)
+        XCTAssertEqual(second.map(\.id), expectedIDs)
+
+        // Verify groups are monotonically non-decreasing according to SensorGroup.allCases.
+        let groupIndex = Dictionary(uniqueKeysWithValues: SensorGroup.allCases.enumerated().map { ($1, $0) })
+        let ranks = first.map { groupIndex[$0.group]! }
+        XCTAssertEqual(ranks, ranks.sorted())
+    }
+
+    // MARK: Caching & On-Demand Rediscovery
+
+    func testAllKeysCalledOnceAndCachedUntilRediscover() {
+        let reader = FakeSMCReader(
+            keys: ["Tp01", "TH1a", "F0Ac"],
+            values: [
+                "Tp01": fltValue("Tp01", 60.0),
+                "TH1a": fltValue("TH1a", 0.0), // filtered out at discovery
+                "F0Ac": fltValue("F0Ac", 2000.0),
+            ]
+        )
+
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro)
+        XCTAssertEqual(reader.allKeysCallCount, 0)
+
+        let r1 = monitor.readTemperatures()
+        XCTAssertEqual(r1.map(\.id), ["Tp01"])
+        XCTAssertEqual(reader.allKeysCallCount, 1)
+        // First call should NOT double-read Tp01.
+        XCTAssertEqual(reader.readCount(for: "Tp01"), 1)
+        XCTAssertEqual(reader.readCount(for: "TH1a"), 1)
+
+        // Subsequent polls must not re-enumerate allKeys or re-read dead TH1a.
+        reader.setValue(fltValue("Tp01", 65.0), for: "Tp01")
+        let r2 = monitor.readTemperatures()
+        let r3 = monitor.readTemperatures()
+        XCTAssertEqual(r2.first?.celsius ?? 0, 65.0, accuracy: 0.01)
+        XCTAssertEqual(r3.first?.celsius ?? 0, 65.0, accuracy: 0.01)
+        XCTAssertEqual(reader.allKeysCallCount, 1)
+        XCTAssertEqual(reader.readCount(for: "TH1a"), 1)
+        XCTAssertEqual(reader.readCount(for: "Tp01"), 3)
+
+        // Add a new sensor and call rediscover().
+        reader.setKeys(["Tp01", "Tg05"])
+        reader.setValue(fltValue("Tg05", 52.0), for: "Tg05")
+        monitor.rediscover()
+        XCTAssertEqual(reader.allKeysCallCount, 2)
+
+        let r4 = monitor.readTemperatures()
+        XCTAssertEqual(r4.map(\.id), ["Tp01", "Tg05"])
+        XCTAssertEqual(reader.allKeysCallCount, 2)
+    }
+
+    // MARK: Runtime Disappearance & Implausible Readings Dropped
+
+    func testImplausibleReadingsAndDisappearedSensorsDroppedAtReadTime() {
+        let reader = FakeSMCReader(
+            keys: ["Tp01", "Tg05", "TB0T"],
+            values: [
+                "Tp01": fltValue("Tp01", 70.0),
+                "Tg05": fltValue("Tg05", 60.0),
+                "TB0T": fltValue("TB0T", 33.0),
+            ]
+        )
+
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro)
+        XCTAssertEqual(monitor.readTemperatures().map(\.id), ["Tp01", "Tg05", "TB0T"])
+
+        // Sensor disappears (nil), goes to 0, or spikes absurdly high.
+        reader.setValue(nil, for: "Tg05")
+        reader.setValue(fltValue("Tp01", 0.0), for: "Tp01")
+        XCTAssertEqual(monitor.readTemperatures().map(\.id), ["TB0T"])
+
+        reader.setValue(fltValue("Tp01", -5.0), for: "Tp01")
+        reader.setValue(fltValue("TB0T", 250.0), for: "TB0T")
+        XCTAssertEqual(monitor.readTemperatures(), [])
+
+        // Sensors recover on a later poll without needing rediscover().
+        reader.setValue(fltValue("Tp01", 72.5), for: "Tp01")
+        reader.setValue(fltValue("Tg05", 61.0), for: "Tg05")
+        reader.setValue(fltValue("TB0T", 34.0), for: "TB0T")
+        let recovered = monitor.readTemperatures()
+        XCTAssertEqual(recovered.map(\.id), ["Tp01", "Tg05", "TB0T"])
+        XCTAssertEqual(recovered[0].celsius, 72.5, accuracy: 0.01)
+        XCTAssertEqual(reader.allKeysCallCount, 1)
+    }
+
+    // MARK: Empty SMC
+
+    func testEmptySMCReturnsEmptyAndCachesEmptyDiscovery() {
+        let reader = FakeSMCReader(keys: [], values: [:])
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro)
+
+        XCTAssertEqual(monitor.readTemperatures(), [])
+        XCTAssertEqual(monitor.readTemperatures(), [])
+        XCTAssertEqual(reader.allKeysCallCount, 1)
+    }
+
+    // MARK: Thread Safety
+
+    func testConcurrentReadsAreThreadSafeAndDiscoverOnce() {
+        let reader = FakeSMCReader(
+            keys: ["Tp01", "Tg05", "TB0T"],
+            values: [
+                "Tp01": fltValue("Tp01", 68.0),
+                "Tg05": fltValue("Tg05", 54.0),
+                "TB0T": fltValue("TB0T", 32.0),
+            ]
+        )
+
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro)
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "TemperatureKitTests.concurrent", attributes: .concurrent)
+
+        for _ in 0..<32 {
+            group.enter()
+            queue.async {
+                let readings = monitor.readTemperatures()
+                XCTAssertEqual(readings.count, 3)
+                group.leave()
+            }
+        }
+        group.wait()
+
+        XCTAssertEqual(reader.allKeysCallCount, 1)
+    }
+}

@@ -1,0 +1,143 @@
+import Foundation
+
+/// One fan as the hardware reports it right now.
+public struct FanReading: Sendable, Equatable, Identifiable, Codable {
+    /// Zero-based SMC fan index. Also the identity.
+    public let index: Int
+    /// Human name, e.g. "Left Fan", "Right Fan", "Fan".
+    public let name: String
+    /// Measured speed.
+    public let currentRPM: Double
+    /// Hardware-rated minimum (SMC `F<n>Mn`).
+    public let minRPM: Double
+    /// Hardware-rated maximum (SMC `F<n>Mx`). Nothing in this product may request more.
+    public let maxRPM: Double
+    /// Current target if the hardware exposes one.
+    public let targetRPM: Double?
+    /// True when the fan is under manual (forced) control, false when macOS controls it.
+    public let isForced: Bool
+
+    public var id: Int { index }
+
+    public init(
+        index: Int, name: String, currentRPM: Double, minRPM: Double, maxRPM: Double,
+        targetRPM: Double?, isForced: Bool
+    ) {
+        self.index = index
+        self.name = name
+        self.currentRPM = currentRPM
+        self.minRPM = minRPM
+        self.maxRPM = maxRPM
+        self.targetRPM = targetRPM
+        self.isForced = isForced
+    }
+
+    /// True when the rated range is usable for manual control.
+    public var hasValidRange: Bool {
+        minRPM.isFinite && maxRPM.isFinite && minRPM >= 0 && maxRPM > minRPM
+            && maxRPM <= FanSafetyLimits.implausibleMaxRPM
+    }
+
+    /// The requested speed limited to the rated range, or nil when the range is unusable.
+    /// The helper performs its own clamp against values it reads itself; this one is for the UI.
+    public func clampedRPM(_ requested: Double) -> Int? {
+        guard hasValidRange, requested.isFinite else { return nil }
+        return Int(min(max(requested, minRPM), maxRPM).rounded())
+    }
+}
+
+public enum SensorGroup: String, Sendable, Codable, CaseIterable {
+    case cpu, gpu, memory, storage, battery, power, airflow, other
+
+    public var displayName: String {
+        switch self {
+        case .cpu: return "CPU"
+        case .gpu: return "GPU"
+        case .memory: return "Memory"
+        case .storage: return "Storage"
+        case .battery: return "Battery"
+        case .power: return "Power"
+        case .airflow: return "Airflow"
+        case .other: return "Other"
+        }
+    }
+}
+
+/// One temperature sensor reading.
+public struct TemperatureReading: Sendable, Equatable, Identifiable, Codable {
+    /// Stable identifier (the SMC key).
+    public let id: String
+    /// Human name, e.g. "Performance Core 1".
+    public let name: String
+    public let group: SensorGroup
+    public let celsius: Double
+    /// False for sensors with no known friendly name; the UI hides these by default.
+    public let isWellKnown: Bool
+
+    public init(id: String, name: String, group: SensorGroup, celsius: Double, isWellKnown: Bool) {
+        self.id = id
+        self.name = name
+        self.group = group
+        self.celsius = celsius
+        self.isWellKnown = isWellKnown
+    }
+}
+
+/// What the privileged helper reports about itself. Sent over XPC as JSON.
+public struct HelperState: Sendable, Equatable, Codable {
+    public var helperVersion: String
+    public var protocolVersion: Int
+    /// Fans the helper is currently holding in manual mode: fan index -> applied target RPM.
+    public var forcedTargets: [Int: Int]
+    /// True while the helper refuses manual control because the machine is too hot.
+    public var thermalFailsafeActive: Bool
+    /// Hottest temperature the helper saw on its last check, if it has one.
+    public var hottestCelsius: Double?
+    /// Why the helper last returned fans to automatic on its own (failsafe, watchdog), if it did.
+    public var lastAutomaticRevertReason: String?
+
+    public init(
+        helperVersion: String, protocolVersion: Int, forcedTargets: [Int: Int],
+        thermalFailsafeActive: Bool, hottestCelsius: Double?, lastAutomaticRevertReason: String?
+    ) {
+        self.helperVersion = helperVersion
+        self.protocolVersion = protocolVersion
+        self.forcedTargets = forcedTargets
+        self.thermalFailsafeActive = thermalFailsafeActive
+        self.hottestCelsius = hottestCelsius
+        self.lastAutomaticRevertReason = lastAutomaticRevertReason
+    }
+}
+
+/// Whether fan control is available to the app.
+public enum HelperStatus: Sendable, Equatable {
+    /// The helper has never been installed (or was removed).
+    case notInstalled
+    /// A helper is installed but is a different version than this app ships.
+    case needsUpdate(installedVersion: String)
+    /// Installed, reachable and current.
+    case ready(HelperState)
+    /// Installed but not answering.
+    case unreachable(reason: String)
+}
+
+public enum FanControlError: Error, Equatable, LocalizedError {
+    case helperNotInstalled
+    case helperUnreachable(String)
+    /// The helper refused the request (bad index, unusable range, thermal failsafe, ...).
+    case rejected(String)
+    case installCancelled
+    case installFailed(String)
+    case hardwareUnavailable(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .helperNotInstalled: return "Fan control isn't enabled yet."
+        case .helperUnreachable(let why): return "The fan control helper isn't responding. \(why)"
+        case .rejected(let why): return why
+        case .installCancelled: return "Setup was cancelled."
+        case .installFailed(let why): return "Setup failed. \(why)"
+        case .hardwareUnavailable(let why): return "Fan hardware isn't available. \(why)"
+        }
+    }
+}

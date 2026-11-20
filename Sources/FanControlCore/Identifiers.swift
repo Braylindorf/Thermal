@@ -1,0 +1,51 @@
+import Foundation
+
+/// Names and paths shared by the app, the helper and the packaging scripts.
+/// These are the ONLY locations outside the app bundle this product installs to.
+public enum FanControlIdentifiers {
+    /// Bundle identifier of the menu bar app.
+    public static let appBundleID = "dev.braylin.MacFanControl"
+
+    /// launchd label and Mach service name of the privileged helper.
+    public static let helperLabel = "dev.braylin.MacFanControl.helper"
+    public static let helperMachServiceName = helperLabel
+
+    /// Where the helper binary is installed (root:wheel, not user-writable).
+    public static let helperInstallPath = "/Library/PrivilegedHelperTools/\(helperLabel)"
+    /// Where the helper's launchd plist is installed (root:wheel 0644).
+    public static let helperPlistPath = "/Library/LaunchDaemons/\(helperLabel).plist"
+
+    /// File name of the helper executable as built and as bundled in `Contents/MacOS/`.
+    public static let helperExecutableName = "FanControlHelper"
+    /// File name of the app executable as built and as bundled in `Contents/MacOS/`.
+    public static let appExecutableName = "MacFanControl"
+    /// Display name of the bundle: `Mac Fan Control.app`.
+    public static let appDisplayName = "Mac Fan Control"
+
+    /// Version compiled into both the app and the helper. If the installed helper
+    /// reports a different value, the app offers to update it.
+    public static let helperVersion = "1.0.0"
+    /// Bumped only when the XPC interface changes incompatibly.
+    public static let helperProtocolVersion = 1
+}
+
+/// Safety constants. The helper enforces these; the UI only mirrors them.
+public enum FanSafetyLimits {
+    /// While any fan is under manual control, the app must talk to the helper at least
+    /// this often (any call counts). `FanControlService.state()` is the usual heartbeat.
+    public static let heartbeatInterval: TimeInterval = 5
+    /// If the helper hears nothing for this long while a fan is forced, it returns
+    /// every fan to macOS automatic control.
+    public static let watchdogTimeout: TimeInterval = 30
+    /// Hottest-sensor temperature at which the helper stops holding any fan below its
+    /// rated maximum and hands every fan back to macOS. Set just above the ~98 °C that
+    /// macOS itself settles at under sustained load on Apple Silicon, so it only trips
+    /// when a manual setting is cooling worse than macOS would. A fan held at its rated
+    /// maximum is never overridden: nothing cools harder than full speed.
+    public static let thermalFailsafeCelsius: Double = 102
+    /// Temperature the hottest sensor must fall below before speeds under the rated
+    /// maximum are accepted again.
+    public static let thermalResumeCelsius: Double = 85
+    /// A rated maximum above this is treated as a bad reading and manual control is refused.
+    public static let implausibleMaxRPM: Double = 12_000
+}

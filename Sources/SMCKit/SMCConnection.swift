@@ -1,0 +1,165 @@
+import Foundation
+import IOKit
+import FanControlCore
+
+public final class SMCConnection: SMCReading, @unchecked Sendable {
+    private let connection: io_connect_t
+    private let lock = NSLock()
+    private var keyInfoCache: [UInt32: (size: UInt32, dataType: String)] = [:]
+
+    public init() throws {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
+        guard service != IO_OBJECT_NULL else {
+            throw FanControlError.hardwareUnavailable("The AppleSMC service was not found.")
+        }
+        defer { IOObjectRelease(service) }
+
+        var opened: io_connect_t = IO_OBJECT_NULL
+        let result = IOServiceOpen(service, mach_task_self_, 0, &opened)
+        guard result == KERN_SUCCESS, opened != IO_OBJECT_NULL else {
+            throw FanControlError.hardwareUnavailable("AppleSMC could not be opened (\(String(UInt32(bitPattern: result), radix: 16))).")
+        }
+        connection = opened
+    }
+
+    deinit { IOServiceClose(connection) }
+
+    public func readValue(_ key: String) -> SMCValue? {
+        try? readRegister(key)
+    }
+
+    private func readRegister(_ key: String) throws -> SMCValue? {
+        try lock.withLock {
+            guard let code = Self.fourCC(key) else { return nil }
+            do {
+                let info = try keyInfo(code, key)
+                let value = try request(.read, key: code, size: info.size)
+                return SMCValue(key: key, dataType: info.dataType,
+                                bytes: Array(value[Offset.bytes..<(Offset.bytes + Int(info.size))]))
+            } catch SMCIOError.firmware(0x84) {
+                return nil
+            } catch SMCIOError.transport(kIOReturnNotFound) {
+                return nil
+            }
+        }
+    }
+
+    /// A key's size and type never change while the machine is running, so they are
+    /// looked up once. This halves the IOKit calls of every repeated read, which matters
+    /// for an app that polls a few dozen sensors every couple of seconds. Call with the lock held.
+    private func keyInfo(_ code: UInt32, _ key: String) throws -> (size: UInt32, dataType: String) {
+        if let known = keyInfoCache[code] { return known }
+        let info = try request(.keyInfo, key: code)
+        let size = info.word(at: Offset.dataSize)
+        guard (1...32).contains(size) else { throw SMCIOError.invalidSize(key) }
+        let entry = (size: size, dataType: Self.string(info.word(at: Offset.dataType)))
+        keyInfoCache[code] = entry
+        return entry
+    }
+
+    package func fanHardware() -> SMCFanHardware {
+        SMCFanHardware(reader: self, readRegister: readRegister, writeRegister: writeFanRegister)
+    }
+
+    public func allKeys() -> [String] {
+        guard let count = readValue("#KEY")?.doubleValue, (0...65_536).contains(count) else { return [] }
+        return lock.withLock {
+            (0..<Int(count)).compactMap { index in
+                guard let result = try? request(.index, data: UInt32(index)) else { return nil }
+                return Self.string(result.word(at: Offset.key))
+            }
+        }
+    }
+
+    // This raw write is file-private. The register names and supported encodings
+    // are selected by SMCKit's fan operations, never by an XPC client.
+    fileprivate func writeFanRegister(_ register: SMCValue, bytes: [UInt8]) throws {
+        try lock.withLock {
+            guard let code = Self.fourCC(register.key), bytes.count == register.bytes.count,
+                  (1...32).contains(bytes.count) else {
+                throw FanControlError.hardwareUnavailable("Invalid fan register data.")
+            }
+            _ = try request(.write, key: code, size: UInt32(bytes.count), bytes: bytes)
+        }
+    }
+
+    // AppleSMC's 80-byte user-client ABI. Explicit offsets preserve the C
+    // struct's padding independently of Swift layout.
+    private enum Offset {
+        static let key = 0
+        static let dataSize = 28
+        static let dataType = 32
+        static let result = 40
+        static let command = 42
+        static let data32 = 44
+        static let bytes = 48
+        static let packetSize = 80
+    }
+
+    private enum Command: UInt8 {
+        case read = 5, write = 6, index = 8, keyInfo = 9
+    }
+
+    private func request(_ command: Command, key: UInt32 = 0, size: UInt32 = 0, data: UInt32 = 0,
+                         bytes: [UInt8] = []) throws -> [UInt8] {
+        var input = [UInt8](repeating: 0, count: Offset.packetSize)
+        input.setWord(key, at: Offset.key)
+        input.setWord(size, at: Offset.dataSize)
+        input.setWord(data, at: Offset.data32)
+        input[Offset.command] = command.rawValue
+        input.replaceSubrange(Offset.bytes..<(Offset.bytes + bytes.count), with: bytes)
+
+        var output = [UInt8](repeating: 0, count: Offset.packetSize)
+        var outputSize = output.count
+        let result = input.withUnsafeBytes { input in
+            output.withUnsafeMutableBytes { output in
+                IOConnectCallStructMethod(connection, 2, input.baseAddress, input.count, output.baseAddress, &outputSize)
+            }
+        }
+        guard result == KERN_SUCCESS else { throw SMCIOError.transport(result) }
+        guard outputSize == Offset.packetSize else { throw SMCIOError.shortResponse }
+        guard output[Offset.result] == 0 else { throw SMCIOError.firmware(output[Offset.result]) }
+        return output
+    }
+
+    private static func fourCC(_ value: String) -> UInt32? {
+        let bytes = Array(value.utf8)
+        guard bytes.count == 4, bytes.allSatisfy({ (0x20...0x7E).contains($0) }) else { return nil }
+        return bytes.reduce(0) { ($0 << 8) | UInt32($1) }
+    }
+
+    private static func string(_ code: UInt32) -> String {
+        String(decoding: [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: code >> $0) }, as: UTF8.self)
+    }
+}
+
+enum SMCIOError: LocalizedError, Equatable {
+    case transport(kern_return_t)
+    case shortResponse
+    case invalidSize(String)
+    case firmware(UInt8)
+
+    var errorDescription: String? {
+        switch self {
+        case .transport(let code):
+            return "AppleSMC transport error (0x\(String(UInt32(bitPattern: code), radix: 16)))."
+        case .invalidSize(let key):
+            return "Invalid data size for AppleSMC key \(key)."
+        case .shortResponse:
+            return "AppleSMC returned an incomplete response."
+        case .firmware(let code):
+            return "AppleSMC rejected the request (0x\(String(code, radix: 16)))."
+        }
+    }
+}
+
+private extension Array where Element == UInt8 {
+    func word(at offset: Int) -> UInt32 {
+        UInt32(self[offset]) | UInt32(self[offset + 1]) << 8
+            | UInt32(self[offset + 2]) << 16 | UInt32(self[offset + 3]) << 24
+    }
+
+    mutating func setWord(_ word: UInt32, at offset: Int) {
+        for byte in 0..<4 { self[offset + byte] = UInt8(truncatingIfNeeded: word >> (byte * 8)) }
+    }
+}

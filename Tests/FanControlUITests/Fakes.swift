@@ -1,0 +1,210 @@
+import Foundation
+import FanControlCore
+@testable import FanControlUI
+
+// MARK: - Fakes of the three protocols
+
+final class FakeFans: FanMonitoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _fans: [FanReading]
+    var error: FanControlError?
+
+    init(_ fans: [FanReading] = FakeFans.standard) { _fans = fans }
+
+    static let standard: [FanReading] = [
+        FanReading(index: 0, name: "Left Fan", currentRPM: 1500, minRPM: 1200, maxRPM: 5779, targetRPM: nil, isForced: false),
+        FanReading(index: 1, name: "Right Fan", currentRPM: 1600, minRPM: 1200, maxRPM: 6241, targetRPM: nil, isForced: false),
+    ]
+
+    var fans: [FanReading] {
+        get { lock.lock(); defer { lock.unlock() }; return _fans }
+        set { lock.lock(); _fans = newValue; lock.unlock() }
+    }
+
+    func readFans() throws -> [FanReading] {
+        if let error { throw error }
+        return fans
+    }
+}
+
+final class FakeTemperatures: TemperatureMonitoring, @unchecked Sendable {
+    var readings: [TemperatureReading] = [
+        TemperatureReading(id: "Tp01", name: "Performance Core 1", group: .cpu, celsius: 61, isWellKnown: true),
+        TemperatureReading(id: "Tp02", name: "Performance Core 2", group: .cpu, celsius: 66, isWellKnown: true),
+        TemperatureReading(id: "Tg01", name: "GPU Cluster 1", group: .gpu, celsius: 55, isWellKnown: true),
+        TemperatureReading(id: "TB1T", name: "Battery 1", group: .battery, celsius: 31, isWellKnown: true),
+        TemperatureReading(id: "Tx9Z", name: "Tx9Z", group: .other, celsius: 70, isWellKnown: false),
+    ]
+    func readTemperatures() -> [TemperatureReading] { readings }
+}
+
+final class FakeControl: FanControlService, @unchecked Sendable {
+    enum Call: Equatable {
+        case status, install, uninstall, state, setAuto(Int), setTarget(Int, Int), setAllAuto
+    }
+
+    private let lock = NSLock()
+    private var _calls: [Call] = []
+    private var _installed: Bool
+    private var _forced: [Int: Int] = [:]
+    private var _failsafe = false
+    private var _reason: String?
+    private var _statusOverride: HelperStatus?
+    private var _installError: FanControlError?
+    private var _targetError: FanControlError?
+    var ranges: [Int: (Double, Double)] = [0: (1200, 5779), 1: (1200, 6241)]
+    var writeDelayNanoseconds: UInt64 = 1_000_000
+
+    init(installed: Bool = true) { _installed = installed }
+
+    private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
+
+    var calls: [Call] { locked { _calls } }
+    var installed: Bool { get { locked { _installed } } set { locked { _installed = newValue } } }
+    var forced: [Int: Int] { get { locked { _forced } } set { locked { _forced = newValue } } }
+    var failsafe: Bool { get { locked { _failsafe } } set { locked { _failsafe = newValue } } }
+    var reason: String? { get { locked { _reason } } set { locked { _reason = newValue } } }
+    var statusOverride: HelperStatus? { get { locked { _statusOverride } } set { locked { _statusOverride = newValue } } }
+    var installError: FanControlError? { get { locked { _installError } } set { locked { _installError = newValue } } }
+    var targetError: FanControlError? { get { locked { _targetError } } set { locked { _targetError = newValue } } }
+
+    func clearCalls() { locked { _calls = [] } }
+    func count(_ call: Call) -> Int { calls.filter { $0 == call }.count }
+    var stateCallCount: Int { calls.filter { $0 == .state }.count }
+    var targetCalls: [(fan: Int, rpm: Int)] {
+        calls.compactMap { if case .setTarget(let f, let r) = $0 { return (f, r) } else { return nil } }
+    }
+
+    private func record(_ call: Call) { locked { _calls.append(call) } }
+
+    private var currentState: HelperState {
+        locked {
+            HelperState(helperVersion: "1.0.0", protocolVersion: 1, forcedTargets: _forced,
+                        thermalFailsafeActive: _failsafe, hottestCelsius: 70, lastAutomaticRevertReason: _reason)
+        }
+    }
+
+    func status() async -> HelperStatus {
+        record(.status)
+        if let override = statusOverride { return override }
+        return installed ? .ready(currentState) : .notInstalled
+    }
+
+    func install() async throws {
+        record(.install)
+        try? await Task.sleep(nanoseconds: 2_000_000)
+        if let error = installError { throw error }
+        installed = true
+    }
+
+    func uninstall() async throws {
+        record(.uninstall)
+        forced = [:]
+        installed = false
+    }
+
+    func state() async throws -> HelperState {
+        record(.state)
+        guard installed else { throw FanControlError.helperNotInstalled }
+        return currentState
+    }
+
+    func setAuto(fanIndex: Int) async throws {
+        record(.setAuto(fanIndex))
+        try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
+        locked { _forced[fanIndex] = nil }
+    }
+
+    func setTarget(fanIndex: Int, rpm: Int) async throws -> Int {
+        record(.setTarget(fanIndex, rpm))
+        try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
+        if let error = targetError { throw error }
+        let range = ranges[fanIndex] ?? (0, 10_000)
+        let applied = Int(min(max(Double(rpm), range.0), range.1).rounded())
+        // Like the real helper: while too hot, only a fan's rated maximum is accepted.
+        if failsafe && Double(applied) < range.1.rounded(.down) { throw FanControlError.rejected("Too hot") }
+        locked { _forced[fanIndex] = applied }
+        return applied
+    }
+
+    func setAllAuto() async throws {
+        record(.setAllAuto)
+        try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
+        locked { _forced = [:] }
+    }
+
+    /// The helper restarts (or reverts) behind the app's back.
+    func dropControl(reason: String?, failsafe: Bool = false) {
+        locked {
+            _forced = [:]
+            _reason = reason
+            _failsafe = failsafe
+        }
+    }
+}
+
+@MainActor
+final class FakeLoginItem: LoginItemControlling {
+    var state: LoginItemState = .disabled
+    var setCalls: [Bool] = []
+    func currentState() -> LoginItemState { state }
+    func setEnabled(_ enabled: Bool) throws {
+        setCalls.append(enabled)
+        if case .unavailable = state { return }
+        state = enabled ? .enabled : .disabled
+    }
+    func openSystemSettings() {}
+}
+
+/// Thread-safe list of intervals the poll loop asked to sleep for.
+final class SleepRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _intervals: [TimeInterval] = []
+    var intervals: [TimeInterval] { lock.lock(); defer { lock.unlock() }; return _intervals }
+    func record(_ t: TimeInterval) { lock.lock(); _intervals.append(t); lock.unlock() }
+}
+
+// MARK: - Helpers
+
+@MainActor
+struct Harness {
+    let fans = FakeFans()
+    let temperatures = FakeTemperatures()
+    let control: FakeControl
+    let store: InMemoryPreferenceStore
+    let loginItem = FakeLoginItem()
+    let model: AppModel
+
+    init(installed: Bool = true, store: InMemoryPreferenceStore = InMemoryPreferenceStore(),
+         configure: (inout ModelConfiguration) -> Void = { _ in }) {
+        control = FakeControl(installed: installed)
+        self.store = store
+        var config = ModelConfiguration()
+        config.foregroundInterval = 60
+        config.backgroundInterval = 60
+        config.sliderThrottle = 0.05
+        config.messageDuration = 60
+        configure(&config)
+        model = AppModel(
+            services: AppServices(fans: fans, temperatures: temperatures, control: control),
+            store: store, loginItem: loginItem, configuration: config
+        )
+    }
+
+    /// Starts the model without leaving the background loop running.
+    func start() async {
+        await model.start()
+        model.stopPolling()
+        await model.waitUntilIdle()
+    }
+
+    func settle() async {
+        await model.waitUntilIdle()
+    }
+}
+
+func seed(_ store: InMemoryPreferenceStore, settings: AppSettings? = nil, intent: [Int: FanMode]? = nil) {
+    let coder = PreferencesCoder(store: store)
+    if let settings { coder.save(settings) }
+    if let intent { coder.save(intent) }
+}

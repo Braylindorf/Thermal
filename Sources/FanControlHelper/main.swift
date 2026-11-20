@@ -1,0 +1,239 @@
+import Foundation
+import Darwin
+import OSLog
+import SystemConfiguration
+import FanControlCore
+import FanHelperCore
+import SMCKit
+
+private let logger = Logger(subsystem: FanControlIdentifiers.helperLabel, category: "daemon")
+
+private final class StopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+
+    var isSet: Bool { lock.withLock { stopped } }
+    func set() { lock.withLock { stopped = true } }
+}
+
+private func signalSources(_ stop: StopFlag, onStop: @escaping () -> Void) -> [DispatchSourceSignal] {
+    let queue = DispatchQueue(label: FanControlIdentifiers.helperLabel + ".signals")
+    return [SIGTERM, SIGINT].map { number in
+        signal(number, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: number, queue: queue)
+        source.setEventHandler {
+            stop.set()
+            onStop()
+        }
+        source.resume()
+        return source
+    }
+}
+
+private final class Daemon: NSObject, NSXPCListenerDelegate {
+    let queue = DispatchQueue(label: FanControlIdentifiers.helperLabel)
+    private let controller: FanController
+    private let stop: StopFlag
+    private var session: Session?
+
+    init(controller: FanController, stop: StopFlag) {
+        self.controller = controller
+        self.stop = stop
+    }
+
+    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        queue.sync {
+            // NSXPC supplies the peer's effective UID. Admit the active
+            // console user only, and one session at a time. An ad-hoc signature
+            // cannot authenticate an app publisher. Another process owned by that
+            // user could impersonate the app, so the interface always enforces
+            // hardware limits, temperature checks and the watchdog at the helper.
+            let uid = connection.effectiveUserIdentifier
+            guard !stop.isSet, session == nil, Self.isConsoleUser(uid) else { return false }
+
+            let accepted = Session(daemon: self, connection: connection, uid: uid)
+            session = accepted
+            connection.exportedInterface = NSXPCInterface(with: FanHelperXPCProtocol.self)
+            connection.exportedObject = accepted
+            connection.invalidationHandler = { [weak accepted] in accepted?.end() }
+            connection.interruptionHandler = { [weak accepted] in accepted?.end() }
+            connection.resume()
+            return true
+        }
+    }
+
+    private static func isConsoleUser(_ uid: uid_t) -> Bool {
+        var consoleUID = uid_t.max
+        guard uid != 0, SCDynamicStoreCopyConsoleUser(nil, &consoleUID, nil) != nil else { return false }
+        return uid == consoleUID
+    }
+
+    func perform(_ client: Session, _ action: @escaping (FanController, () -> Bool) -> Void) {
+        queue.async {
+            guard self.session === client else { return }
+            guard !self.stop.isSet, !client.ended.isSet, Self.isConsoleUser(client.uid) else {
+                client.end()
+                return
+            }
+            action(self.controller) {
+                self.stop.isSet || client.ended.isSet || !Self.isConsoleUser(client.uid)
+            }
+        }
+    }
+
+    func remove(_ client: Session) {
+        queue.async {
+            guard self.session === client else { return }
+            self.controller.disconnected()
+            self.session = nil
+            client.connection?.invalidate()
+        }
+    }
+
+    func tick() {
+        if let session, !Self.isConsoleUser(session.uid) { session.end() }
+        controller.tick()
+        if controller.canExit && (session == nil || stop.isSet) { exit(EXIT_SUCCESS) }
+    }
+
+    func shutdown() {
+        queue.async {
+            self.controller.shutdown()
+            if self.controller.canExit { exit(EXIT_SUCCESS) }
+        }
+    }
+}
+
+private final class Session: NSObject, FanHelperXPCProtocol {
+    private weak var daemon: Daemon?
+    weak var connection: NSXPCConnection?
+    let ended = StopFlag()
+    let uid: uid_t
+
+    init(daemon: Daemon, connection: NSXPCConnection, uid: uid_t) {
+        self.daemon = daemon
+        self.connection = connection
+        self.uid = uid
+    }
+
+    func end() {
+        ended.set()
+        daemon?.remove(self)
+    }
+
+    func getState(reply: @escaping (Data?) -> Void) {
+        daemon?.perform(self) { controller, _ in
+            reply(try? JSONEncoder().encode(controller.state()))
+        }
+    }
+
+    func setFanAuto(_ fanIndex: Int, reply: @escaping (String?) -> Void) {
+        daemon?.perform(self) { controller, _ in
+            do {
+                try controller.setAuto(fanIndex)
+                reply(nil)
+            } catch { reply(error.localizedDescription) }
+        }
+    }
+
+    func setFanTarget(_ fanIndex: Int, rpm: Int, reply: @escaping (Int, String?) -> Void) {
+        daemon?.perform(self) { controller, cancelled in
+            do { reply(try controller.setTarget(fanIndex, rpm: rpm, cancelled: cancelled), nil) }
+            catch { reply(0, error.localizedDescription) }
+        }
+    }
+
+    func setAllFansAuto(reply: @escaping (String?) -> Void) {
+        daemon?.perform(self) { controller, _ in
+            do {
+                try controller.setAllAuto()
+                reply(nil)
+            } catch { reply(error.localizedDescription) }
+        }
+    }
+}
+
+private func selfTest(controller: FanController, reader: any SMCReading, stop: StopFlag) throws {
+    let monitor = SMCFanMonitor(reader: reader)
+    defer {
+        controller.shutdown()
+        // A transient SMC failure can leave cleanup pending. Keep trying
+        // before exiting so a failed test does not abandon manual control.
+        while !controller.canExit {
+            Thread.sleep(forTimeInterval: 0.5)
+            controller.tick()
+        }
+    }
+
+    let fans = try monitor.readFans()
+    guard !fans.isEmpty else { throw FanControlError.hardwareUnavailable("No fans reported by the SMC.") }
+    for fan in fans {
+        guard !stop.isSet else { throw FanControlError.rejected("Self-test interrupted.") }
+        print("\(fan.name): rated \(fan.minRPM)–\(fan.maxRPM) RPM; actual \(fan.currentRPM); forced=\(fan.isForced)")
+        guard fan.hasValidRange else { throw FanControlError.rejected("Invalid rated range.") }
+        let midpoint = Int(((fan.minRPM + fan.maxRPM) / 2).rounded())
+        let applied = try controller.setTarget(fan.index, rpm: midpoint, cancelled: { stop.isSet })
+        print("Holding \(applied) RPM")
+        for _ in 0..<8 {
+            for _ in 0..<10 {
+                if stop.isSet { throw FanControlError.rejected("Self-test interrupted.") }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            controller.tick()
+            guard controller.state().forcedTargets[fan.index] == applied else {
+                throw FanControlError.rejected("Manual control ended during the self-test.")
+            }
+            let measured = try monitor.readFans().first { $0.index == fan.index }
+            guard let measured else { throw FanControlError.hardwareUnavailable("Fan disappeared during self-test.") }
+            print("  measured \(String(format: "%.0f", measured.currentRPM)) RPM")
+        }
+        try controller.setAllAuto()
+        let automatic = try monitor.readFans().first { $0.index == fan.index }
+        guard automatic?.isForced == false else {
+            throw FanControlError.rejected("The fan did not return to automatic mode.")
+        }
+        print("Automatic mode confirmed.")
+    }
+}
+
+private func run() throws {
+    let arguments = Array(CommandLine.arguments.dropFirst())
+    guard arguments.isEmpty || arguments == ["--selftest"] else {
+        throw FanControlError.rejected("Usage: FanControlHelper [--selftest]")
+    }
+    guard geteuid() == 0 else { throw FanControlError.rejected("FanControlHelper requires root.") }
+
+    let stop = StopFlag()
+    let reader = try SMCConnection()
+    let controller = FanController(hardware: reader.fanHardware())
+    if arguments == ["--selftest"] {
+        let signals = signalSources(stop, onStop: {})
+        try withExtendedLifetime(signals) {
+            controller.start()
+            try selfTest(controller: controller, reader: reader, stop: stop)
+        }
+        return
+    }
+
+    let daemon = Daemon(controller: controller, stop: stop)
+    let signals = signalSources(stop, onStop: { daemon.shutdown() })
+    let timer = DispatchSource.makeTimerSource(queue: daemon.queue)
+    timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(100))
+    timer.setEventHandler { daemon.tick() }
+    let listener = NSXPCListener(machServiceName: FanControlIdentifiers.helperMachServiceName)
+    listener.delegate = daemon
+    daemon.queue.sync { controller.start() }
+    timer.resume()
+    listener.resume()
+    withExtendedLifetime((signals, timer, listener)) { dispatchMain() }
+}
+
+do {
+    try run()
+} catch {
+    logger.error("\(error.localizedDescription, privacy: .public)")
+    if CommandLine.arguments.count > 1 {
+        FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+    }
+    exit(EXIT_FAILURE)
+}

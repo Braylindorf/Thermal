@@ -1,0 +1,261 @@
+import Foundation
+import FanControlCore
+
+public final class HelperFanControlService: FanControlService {
+    private let client = HelperSession()
+
+    public init() {}
+
+    public func status() async -> HelperStatus { await client.status() }
+    public func install() async throws { try await client.install() }
+    public func uninstall() async throws { try await client.uninstall() }
+    public func state() async throws -> HelperState { try await client.state() }
+    public func setAuto(fanIndex: Int) async throws { try await client.setAuto(fanIndex) }
+    public func setTarget(fanIndex: Int, rpm: Int) async throws -> Int {
+        try await client.setTarget(fanIndex, rpm: rpm)
+    }
+    public func setAllAuto() async throws { try await client.setAllAuto() }
+}
+
+private actor HelperSession {
+    private var connection: (link: NSXPCConnection, id: UUID)?
+    private var changingInstallation = false
+    private var outstandingControls = 0
+
+    deinit { connection?.link.invalidate() }
+
+    private var installedFiles: (helper: Bool, plist: Bool) {
+        let files = FileManager.default
+        return (files.fileExists(atPath: FanControlIdentifiers.helperInstallPath),
+                files.fileExists(atPath: FanControlIdentifiers.helperPlistPath))
+    }
+
+    private var installed: Bool {
+        let files = installedFiles
+        return files.helper && files.plist
+    }
+
+    func status() async -> HelperStatus {
+        guard installed else { return .notInstalled }
+        do {
+            return HelperStatusMapping.classify(try await fetchState())
+        } catch {
+            return .unreachable(reason: error.localizedDescription)
+        }
+    }
+
+    func state() async throws -> HelperState {
+        guard installed else { throw FanControlError.helperNotInstalled }
+        let state = try await fetchState()
+        guard state.protocolVersion == FanControlIdentifiers.helperProtocolVersion else {
+            throw FanControlError.helperUnreachable("Unsupported helper protocol version \(state.protocolVersion).")
+        }
+        return state
+    }
+
+    func setAuto(_ index: Int) async throws {
+        try beginControl()
+        defer { outstandingControls -= 1 }
+        let _: Void = try await request { proxy, finish in
+            proxy.setFanAuto(index) { reason in finish(Self.reply((), reason)) }
+        }
+    }
+
+    func setTarget(_ index: Int, rpm: Int) async throws -> Int {
+        try beginControl()
+        defer { outstandingControls -= 1 }
+        return try await request(timeout: 12) { proxy, finish in
+            proxy.setFanTarget(index, rpm: rpm) { applied, reason in finish(Self.reply(applied, reason)) }
+        }
+    }
+
+    func setAllAuto() async throws {
+        try beginControl()
+        defer { outstandingControls -= 1 }
+        try await sendAllAuto()
+    }
+
+    func install() async throws {
+        try beginInstallation()
+        defer { changingInstallation = false }
+        try await waitForControls()
+        let source = try HelperInstallation.bundledHelper(nextTo: Bundle.main.executableURL)
+        try await Task.detached(priority: .userInitiated) { try HelperInstallation.install(source: source) }.value
+        resetConnection()
+
+        // launchd registers first, then spawns the helper on demand.
+        let deadline = ContinuousClock.now + .seconds(12)
+        var lastFailure = "The installed helper did not answer."
+        repeat {
+            do {
+                let state = try await fetchState(timeout: 2)
+                switch HelperStatusMapping.classify(state) {
+                case .ready: return
+                case .needsUpdate(let version): lastFailure = "The helper still reports version \(version)."
+                case .unreachable(let reason): lastFailure = reason
+                case .notInstalled: break
+                }
+            } catch {
+                lastFailure = error.localizedDescription
+            }
+            resetConnection()
+            try await Task.sleep(for: .milliseconds(250))
+        } while ContinuousClock.now < deadline
+        throw FanControlError.installFailed(lastFailure)
+    }
+
+    func uninstall() async throws {
+        try beginInstallation()
+        defer { changingInstallation = false }
+        try await waitForControls()
+        let files = installedFiles
+        guard files.helper || files.plist else { return }
+        if files.helper && files.plist {
+            try await sendAllAuto()
+        } else {
+            // A partial installation can still have a Mach service registered.
+            // If it answers, require an Auto acknowledgement before removal.
+            do {
+                _ = try await fetchState()
+                try await sendAllAuto()
+            } catch let error as FanControlError {
+                guard case .helperUnreachable = error else { throw error }
+            }
+        }
+        try await Task.detached(priority: .userInitiated) { try HelperInstallation.uninstall() }.value
+        resetConnection()
+        let remaining = installedFiles
+        guard !remaining.helper, !remaining.plist else {
+            throw FanControlError.installFailed("The helper files were not removed.")
+        }
+    }
+
+    private func beginInstallation() throws {
+        guard !changingInstallation else {
+            throw FanControlError.installFailed("A helper installation change is already in progress.")
+        }
+        changingInstallation = true
+    }
+
+    private func waitForControls() async throws {
+        while outstandingControls > 0 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
+    private func beginControl() throws {
+        guard installed else { throw FanControlError.helperNotInstalled }
+        guard !changingInstallation else {
+            throw FanControlError.rejected("Helper setup is in progress.")
+        }
+        outstandingControls += 1
+    }
+
+    private func sendAllAuto() async throws {
+        let _: Void = try await request { proxy, finish in
+            proxy.setAllFansAuto { reason in finish(Self.reply((), reason)) }
+        }
+    }
+
+    private func fetchState(timeout: TimeInterval = 4) async throws -> HelperState {
+        try await request(timeout: timeout) { proxy, finish in
+            proxy.getState { data in
+                guard let data, let state = try? JSONDecoder().decode(HelperState.self, from: data) else {
+                    finish(.failure(.helperUnreachable("Invalid state response.")))
+                    return
+                }
+                finish(.success(state))
+            }
+        }
+    }
+
+    private static func reply<T>(_ result: T, _ reason: String?) -> Result<T, FanControlError> {
+        if let reason { return .failure(.rejected(reason)) }
+        return .success(result)
+    }
+
+    private func liveConnection() -> (link: NSXPCConnection, id: UUID) {
+        if let connection { return connection }
+
+        let new = NSXPCConnection(machServiceName: FanControlIdentifiers.helperMachServiceName, options: .privileged)
+        new.remoteObjectInterface = NSXPCInterface(with: FanHelperXPCProtocol.self)
+        let id = UUID()
+        let onLoss: @Sendable () -> Void = { [weak self] in
+            Task { await self?.dropConnection(id) }
+        }
+        new.interruptionHandler = onLoss
+        new.invalidationHandler = onLoss
+        connection = (new, id)
+        new.resume()
+        return (new, id)
+    }
+
+    private func dropConnection(_ lost: UUID) {
+        if connection?.id == lost { resetConnection() }
+    }
+
+    private func resetConnection() {
+        let old = connection
+        connection = nil
+        old?.link.invalidate()
+    }
+
+    private func request<T>(
+        timeout: TimeInterval = 4,
+        _ send: (any FanHelperXPCProtocol, @escaping (Result<T, FanControlError>) -> Void) -> Void
+    ) async throws -> T {
+        let (link, id) = liveConnection()
+        do {
+            return try await withCheckedThrowingContinuation { continuation in
+                let reply = XPCReply(continuation)
+                let expiry = DispatchWorkItem {
+                    reply.complete(.failure(.helperUnreachable("The request timed out.")))
+                }
+                reply.timeout = expiry
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: expiry)
+                let remote = link.remoteObjectProxyWithErrorHandler { error in
+                    reply.complete(.failure(.helperUnreachable(error.localizedDescription)))
+                }
+                guard let proxy = remote as? any FanHelperXPCProtocol else {
+                    reply.complete(.failure(.helperUnreachable("Could not create the connection proxy.")))
+                    return
+                }
+                send(proxy, reply.complete)
+            }
+        } catch {
+            if case FanControlError.helperUnreachable = error { dropConnection(id) }
+            throw error
+        }
+    }
+}
+
+enum HelperStatusMapping {
+    static func classify(_ state: HelperState) -> HelperStatus {
+        if state.helperVersion != FanControlIdentifiers.helperVersion {
+            return .needsUpdate(installedVersion: state.helperVersion)
+        }
+        guard state.protocolVersion == FanControlIdentifiers.helperProtocolVersion else {
+            return .unreachable(reason: "Unsupported helper protocol version \(state.protocolVersion).")
+        }
+        return .ready(state)
+    }
+}
+
+private final class XPCReply<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    var timeout: DispatchWorkItem?
+
+    init(_ continuation: CheckedContinuation<T, Error>) { self.continuation = continuation }
+
+    func complete(_ result: Result<T, FanControlError>) {
+        let pending = lock.withLock {
+            let pending = continuation
+            continuation = nil
+            timeout?.cancel()
+            timeout = nil
+            return pending
+        }
+        pending?.resume(with: result)
+    }
+}

@@ -1,0 +1,312 @@
+import FanControlCore
+@testable import FanHelperCore
+import XCTest
+
+final class FanControllerTests: XCTestCase {
+    func testIndexAndIntegerExtremesClampAgainstFreshBounds() throws {
+        let (controller, smc, _) = fixture()
+        for index in [Int.min, -1, 2, Int.max] {
+            XCTAssertThrowsError(try controller.setTarget(index, rpm: 3100))
+            XCTAssertThrowsError(try controller.setAuto(index))
+        }
+        XCTAssertTrue(smc.events.isEmpty)
+        smc.ranges[0] = (1200.25, 5778.75)
+        XCTAssertEqual(try controller.setTarget(0, rpm: Int.min), 1201)
+        smc.ranges[0].max = 4700.75
+        XCTAssertEqual(try controller.setTarget(0, rpm: Int.max), 4700)
+        XCTAssertEqual(smc.events, ["hold 0 1201", "hold 0 4700"])
+        XCTAssertEqual(controller.state().forcedTargets, [0: 4700])
+    }
+
+    func testUnusableAndUnreadableRangesNeverWriteTarget() {
+        let (controller, smc, _) = fixture()
+        for range in [(Double.nan, 6000.0), (1200, .infinity), (-1, 6000), (2000, 2000),
+                      (3000, 2000), (1200, 12001), (1200.25, 1200.75)] {
+            smc.ranges[0] = range
+            XCTAssertThrowsError(try controller.setTarget(0, rpm: 3100))
+        }
+        smc.failRange = true
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3100))
+        XCTAssertTrue(smc.events.isEmpty)
+    }
+
+    func testWatchdogCountsStateAndRejectsLateHeartbeatAsLeaseExtension() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 3200)
+        clock.now = FanSafetyLimits.watchdogTimeout - 1
+        controller.tick()
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3200])
+        clock.now += FanSafetyLimits.watchdogTimeout
+        XCTAssertEqual(controller.state().forcedTargets, [:])
+        XCTAssertTrue(smc.targets.isEmpty)
+        XCTAssertEqual(controller.state().lastAutomaticRevertReason, "Client heartbeat timed out.")
+    }
+
+    func testWatchdogWithoutAnyClientCall() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(1, rpm: 3200)
+        clock.now = FanSafetyLimits.watchdogTimeout
+        controller.tick()
+        XCTAssertTrue(smc.targets.isEmpty)
+    }
+
+    func testStartupDisconnectAndShutdownRestoreAllFansAndClearTestMode() throws {
+        let smc = FakeHardware()
+        smc.targets = [0: 3400, 1: 3900]
+        smc.unlocked = true
+        let controller = FanController(hardware: smc, clock: { 0 })
+        XCTAssertFalse(controller.canExit)
+        controller.start()
+        XCTAssertTrue(controller.canExit)
+        XCTAssertEqual(smc.events, ["auto 0", "auto 1", "lock"])
+        XCTAssertNil(controller.state().lastAutomaticRevertReason, "housekeeping is not a safety decision")
+
+        _ = try controller.setTarget(0, rpm: 3200)
+        _ = try controller.setTarget(1, rpm: 5000)
+        smc.unlocked = true
+        XCTAssertFalse(controller.canExit)
+        controller.disconnected()
+        XCTAssertTrue(controller.canExit)
+        XCTAssertEqual(Array(smc.events.suffix(3)), ["auto 0", "auto 1", "lock"])
+        XCTAssertNil(controller.state().lastAutomaticRevertReason)
+
+        _ = try controller.setTarget(1, rpm: 3200)
+        smc.unlocked = true
+        controller.shutdown()
+        XCTAssertTrue(controller.canExit)
+        XCTAssertEqual(Array(smc.events.suffix(2)), ["auto 1", "lock"])
+        XCTAssertNil(controller.state().lastAutomaticRevertReason)
+    }
+
+    func testIndividualAutoKeepsOtherFanAndClearsUnlockAfterLastFan() throws {
+        let (controller, smc, _) = fixture()
+        _ = try controller.setTarget(0, rpm: 3400)
+        _ = try controller.setTarget(1, rpm: 3500)
+        smc.unlocked = true
+        try controller.setAuto(0)
+        XCTAssertTrue(smc.unlocked)
+        XCTAssertEqual(controller.state().forcedTargets, [1: 3500])
+        try controller.setAuto(1)
+        XCTAssertFalse(smc.unlocked)
+        XCTAssertTrue(controller.canExit)
+    }
+
+    func testExplicitAllAutoConfirmsEveryFanAndClearsUnlock() throws {
+        let (controller, smc, _) = fixture()
+        _ = try controller.setTarget(0, rpm: 3400)
+        _ = try controller.setTarget(1, rpm: 3500)
+        smc.unlocked = true
+        try controller.setAllAuto()
+        XCTAssertEqual(Array(smc.events.suffix(3)), ["auto 0", "auto 1", "lock"])
+        XCTAssertEqual(controller.state().forcedTargets, [:])
+        XCTAssertTrue(controller.canExit)
+    }
+
+    func testThermalTripAndResumeHysteresis() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 3000)
+        _ = try controller.setTarget(1, rpm: 3400)
+        smc.unlocked = true
+        smc.hottest = FanSafetyLimits.thermalFailsafeCelsius
+        clock.now = 2
+        controller.tick()
+        var state = controller.state()
+        XCTAssertEqual(state.forcedTargets, [:])
+        XCTAssertTrue(smc.targets.isEmpty)
+        XCTAssertFalse(smc.unlocked)
+        XCTAssertTrue(state.thermalFailsafeActive)
+        XCTAssertEqual(state.hottestCelsius, FanSafetyLimits.thermalFailsafeCelsius)
+        XCTAssertTrue(state.lastAutomaticRevertReason?.contains("Thermal failsafe") == true)
+
+        smc.hottest = FanSafetyLimits.thermalResumeCelsius
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3400))
+        smc.hottest = FanSafetyLimits.thermalResumeCelsius - 0.1
+        XCTAssertEqual(try controller.setTarget(0, rpm: 3400), 3400)
+        state = controller.state()
+        XCTAssertFalse(state.thermalFailsafeActive)
+        XCTAssertEqual(state.forcedTargets, [0: 3400])
+    }
+
+    func testWarmStartBelowTheFailsafeAllowsManualControl() throws {
+        // macOS itself runs Apple Silicon in the 90s under load; a freshly started
+        // helper must not refuse control just because the machine is busy.
+        let (controller, smc, _) = fixture()
+        smc.hottest = FanSafetyLimits.thermalFailsafeCelsius - 1
+        XCTAssertEqual(try controller.setTarget(0, rpm: 3400), 3400)
+        XCTAssertFalse(controller.state().thermalFailsafeActive)
+    }
+
+    func testFullSpeedIsNeverOverriddenByTheThermalFailsafe() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 5779)
+        _ = try controller.setTarget(1, rpm: 6241)
+        smc.hottest = FanSafetyLimits.thermalFailsafeCelsius + 5
+        clock.now = 2
+        controller.tick()
+        var state = controller.state()
+        XCTAssertEqual(state.forcedTargets, [0: 5779, 1: 6241])
+        XCTAssertEqual(smc.targets, [0: 5779, 1: 6241])
+        XCTAssertTrue(state.thermalFailsafeActive)
+        XCTAssertNil(state.lastAutomaticRevertReason)
+
+        // While hot: below full speed is refused and changes nothing; full speed is accepted.
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3000))
+        XCTAssertEqual(smc.targets, [0: 5779, 1: 6241])
+        XCTAssertEqual(try controller.setTarget(0, rpm: Int.max), 5779)
+        state = controller.state()
+        XCTAssertEqual(state.forcedTargets, [0: 5779, 1: 6241])
+    }
+
+    func testFullSpeedIsAllowedFromAutoWhileHotOrUnreadable() throws {
+        let (controller, smc, _) = fixture()
+        smc.hottest = FanSafetyLimits.thermalFailsafeCelsius + 3
+        XCTAssertThrowsError(try controller.setTarget(1, rpm: 6240))
+        XCTAssertEqual(try controller.setTarget(1, rpm: 6241), 6241)
+        smc.hottest = nil
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 5778))
+        XCTAssertEqual(try controller.setTarget(0, rpm: 9999), 5779)
+        XCTAssertEqual(smc.targets, [0: 5779, 1: 6241])
+    }
+
+    func testOneFanBelowFullSpeedTripsTheFailsafeForAll() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 5779)
+        _ = try controller.setTarget(1, rpm: 2000)
+        smc.hottest = FanSafetyLimits.thermalFailsafeCelsius
+        clock.now = 2
+        controller.tick()
+        XCTAssertTrue(smc.targets.isEmpty)
+        let state = controller.state()
+        XCTAssertEqual(state.forcedTargets, [:])
+        XCTAssertTrue(state.thermalFailsafeActive)
+        XCTAssertTrue(state.lastAutomaticRevertReason?.contains("Thermal failsafe") == true)
+    }
+
+    func testTemperatureLossRevertsAndBlocksUntilCoolReadingsReturn() throws {
+        let (controller, smc, clock) = fixture()
+        smc.hottest = nil
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3400))
+        XCTAssertTrue(smc.events.isEmpty)
+        smc.hottest = 65
+        _ = try controller.setTarget(0, rpm: 3400)
+        smc.hottest = nil
+        clock.now = 2
+        controller.tick()
+        XCTAssertTrue(smc.targets.isEmpty)
+        XCTAssertTrue(controller.state().thermalFailsafeActive)
+        XCTAssertNil(controller.state().hottestCelsius)
+        XCTAssertTrue(controller.state().lastAutomaticRevertReason?.contains("unavailable") == true)
+        smc.hottest = FanSafetyLimits.thermalResumeCelsius + 1
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3400))
+        smc.hottest = FanSafetyLimits.thermalResumeCelsius - 1
+        XCTAssertEqual(try controller.setTarget(0, rpm: 3400), 3400)
+    }
+
+    func testFailedTransitionRecoversAllAndRetriesIncompleteCleanup() throws {
+        let (controller, smc, _) = fixture()
+        _ = try controller.setTarget(1, rpm: 3500)
+        smc.afterHold = { _, _ in throw FakeError.failure }
+        smc.failAuto = [0]
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3400))
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3400])
+        XCTAssertFalse(smc.unlocked)
+        XCTAssertFalse(controller.canExit)
+        XCTAssertThrowsError(try controller.setTarget(1, rpm: 5000))
+        smc.failAuto = []
+        controller.tick()
+        XCTAssertTrue(smc.targets.isEmpty)
+        XCTAssertTrue(controller.canExit)
+    }
+
+    func testStateTracksHardwareReclaimAndDoesNotForceItAgain() throws {
+        let (controller, smc, _) = fixture()
+        _ = try controller.setTarget(0, rpm: 3200)
+        smc.targets.removeValue(forKey: 0)
+        smc.unlocked = true
+        XCTAssertEqual(controller.state().forcedTargets, [:])
+        XCTAssertFalse(smc.unlocked)
+        XCTAssertEqual(smc.events, ["hold 0 3200", "lock"])
+    }
+
+    func testCancellationAndHeatDuringUnlockRecoverManualControl() {
+        let (controller, smc, clock) = fixture()
+        var cancelled = false
+        smc.afterHold = { _, check in
+            cancelled = true
+            try check()
+        }
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3000, cancelled: { cancelled }))
+        XCTAssertTrue(smc.targets.isEmpty)
+        XCTAssertFalse(smc.unlocked)
+
+        smc.afterHold = { [weak smc] _, check in
+            smc?.hottest = FanSafetyLimits.thermalFailsafeCelsius
+            clock.now = 2
+            try check()
+        }
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3000))
+        XCTAssertTrue(smc.targets.isEmpty)
+        XCTAssertFalse(smc.unlocked)
+        XCTAssertTrue(controller.state().thermalFailsafeActive)
+    }
+
+    private func fixture() -> (FanController, FakeHardware, FakeClock) {
+        let smc = FakeHardware()
+        let clock = FakeClock()
+        let controller = FanController(hardware: smc, clock: { clock.now })
+        controller.start()
+        return (controller, smc, clock)
+    }
+}
+
+private enum FakeError: Error { case failure }
+
+private final class FakeClock { var now: TimeInterval = 0 }
+
+private final class FakeHardware: FanHardware {
+    var targets: [Int: Int] = [:]
+    var ranges: [(min: Double, max: Double)] = [(1200, 5779), (1200, 6241)]
+    var hottest: Double? = 65
+    var unlocked = false
+    var failRange = false
+    var failAuto: Set<Int> = []
+    var events: [String] = []
+    var afterHold: ((Int, () throws -> Void) throws -> Void)?
+
+    func count() throws -> Int { ranges.count }
+
+    func ratedRange(_ index: Int) throws -> (min: Double, max: Double) {
+        if failRange { throw FakeError.failure }
+        return ranges[index]
+    }
+
+    func manualTarget(_ index: Int) throws -> Int? { targets[index] }
+
+    func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws {
+        try checkSafety()
+        targets[index] = rpm
+        events.append("hold \(index) \(rpm)")
+        if let afterHold {
+            unlocked = true
+            try afterHold(index, checkSafety)
+        }
+    }
+
+    func setAuto(_ index: Int) throws -> Bool {
+        if failAuto.contains(index) { throw FakeError.failure }
+        if targets.removeValue(forKey: index) != nil {
+            events.append("auto \(index)")
+            return true
+        }
+        return false
+    }
+
+    func clearUnlock() throws -> Bool {
+        guard unlocked else { return false }
+        events.append("lock")
+        unlocked = false
+        return true
+    }
+
+    func hottestCelsius() -> Double? { hottest }
+}
