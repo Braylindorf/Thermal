@@ -82,20 +82,16 @@ struct FanCard: View {
     }
 
     private var modePicker: some View {
-        Picker("\(fan.name) mode", selection: Binding(
-            get: { mode.isCustom },
-            set: { custom in
-                if custom { model.beginCustom(for: fan.index) } else { model.setMode(.auto, for: fan.index) }
-            }
-        )) {
-            Text("Auto").tag(false)
-            Text("Custom").tag(true)
+        GlassSegmentedControl(
+            label: "\(fan.name) mode",
+            options: [
+                .init(title: "Auto", value: false),
+                .init(title: "Custom", value: true, isEnabled: mode.isCustom || model.canUseCustom(fan)),
+            ],
+            selection: mode.isCustom
+        ) { custom in
+            if custom { model.beginCustom(for: fan.index) } else { model.setMode(.auto, for: fan.index) }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .controlSize(.small)
-        .fixedSize()
-        .disabled(!mode.isCustom && !model.canUseCustom(fan))
         .help(customHelp)
         .accessibilityHint(customHelp)
     }

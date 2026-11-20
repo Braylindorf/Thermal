@@ -13,6 +13,9 @@ enum Theme {
     /// The band that holds either the range bar or the speed slider, so a fan card keeps its
     /// height when a preset switches it between Auto and Custom.
     static let speedBandHeight: CGFloat = 20
+    /// One option of a capsule segmented control, and the track's inset around the lens.
+    static let pillSegmentHeight: CGFloat = 22
+    static let pillInset: CGFloat = 2
 }
 
 /// A quiet inset well. The panel is one sheet of glass and its content sits directly on it,

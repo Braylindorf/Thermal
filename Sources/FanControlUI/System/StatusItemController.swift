@@ -30,11 +30,18 @@ final class StatusItemController: NSObject {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         if let button = statusItem.button {
+            button.imagePosition = .imageOnly
+            button.setAccessibilityLabel("Mac Fan Control")
+        }
+        if #available(macOS 27.0, *) {
+            // The menu bar runs the open/close session itself, so it keeps the item
+            // highlighted while the panel is showing and includes it in keyboard navigation.
+            // Setting `highlight(true)` on the button no longer draws anything on macOS 27.
+            statusItem.expandedInterfaceDelegate = self
+        } else if let button = statusItem.button {
             button.target = self
             button.action = #selector(toggle(_:))
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
-            button.imagePosition = .imageOnly
-            button.setAccessibilityLabel("Mac Fan Control")
         }
         observeLabel()
     }
@@ -79,6 +86,7 @@ final class StatusItemController: NSObject {
 
     // MARK: Panel
 
+    /// Before macOS 27 the item toggles the panel through target/action.
     @objc private func toggle(_ sender: Any?) {
         if panel.isVisible {
             close()
@@ -87,15 +95,23 @@ final class StatusItemController: NSObject {
         }
     }
 
+    /// Shows the panel. Called by the menu bar's session on macOS 27, by the item's action
+    /// before that, and directly by the demo's open-at-launch hook.
     func open() {
         guard !panel.isVisible, let button = statusItem.button, let buttonWindow = button.window else { return }
         let itemFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
         let screen = buttonWindow.screen ?? NSScreen.main
         panel.show(below: itemFrame, on: screen)
-        button.highlight(true)
+        if #unavailable(macOS 27.0) { button.highlight(true) }
         model.setPanelOpen(true)
+        let openedAt = ProcessInfo.processInfo.systemUptime
 
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            // On macOS 27 the menu bar is another process, so the click that opened the
+            // panel reaches this monitor too, just after the session began. Only a click
+            // that started after the panel opened closes it, including a second click on
+            // the item, which the menu bar leaves to the app.
+            guard event.timestamp >= openedAt else { return }
             MainActor.assumeIsolated { self?.close(auto: true) }
         }
         resignObserver = NotificationCenter.default.addObserver(
@@ -106,16 +122,38 @@ final class StatusItemController: NSObject {
         panel.onCancel = { [weak self] in self?.close() }
     }
 
+    /// Closes the panel. On macOS 27, while the menu bar's session is running, ending the
+    /// session is what closes it, so the item's highlight goes away in step with the panel.
     private func close(auto: Bool = false) {
         guard panel.isVisible else { return }
         if auto { lastAutoClose = ProcessInfo.processInfo.systemUptime }
+        if #available(macOS 27.0, *), let session = statusItem.expandedInterfaceSession {
+            session.cancel() // the menu bar answers with statusItemDidEndExpandedInterfaceSession
+            return
+        }
+        dismissPanel()
+    }
+
+    private func dismissPanel() {
+        guard panel.isVisible else { return }
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
         clickMonitor = nil
         if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
         resignObserver = nil
         panel.orderOut(nil)
-        statusItem.button?.highlight(false)
+        if #unavailable(macOS 27.0) { statusItem.button?.highlight(false) }
         model.setPanelOpen(false)
+    }
+}
+
+@available(macOS 27.0, *)
+extension StatusItemController: @MainActor NSStatusItemExpandedInterfaceDelegate {
+    func statusItem(_ statusItem: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
+        open()
+    }
+
+    func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
+        dismissPanel()
     }
 }
 

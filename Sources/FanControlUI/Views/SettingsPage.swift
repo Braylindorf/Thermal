@@ -9,7 +9,7 @@ struct SettingsPage: View {
 
     private var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? FanControlIdentifiers.helperVersion
+            ?? FanControlIdentifiers.appVersion
     }
 
     var body: some View {
@@ -86,8 +86,14 @@ struct SettingsPage: View {
                     .font(.caption)
                     .foregroundStyle(.supporting)
                 Spacer()
-                Button("Quit Mac Fan Control") { NSApp.terminate(nil) }
-                    .controlSize(.small)
+                Button { NSApp.terminate(nil) } label: {
+                    Label("Quit Mac Fan Control", systemImage: "power")
+                        .font(.callout.weight(.medium))
+                        .labelStyle(QuitLabelStyle())
+                }
+                .glassCapsuleButton()
+                .controlSize(.regular)
+                .help("Quit (⌘Q). Every fan goes back to macOS first.")
             }
         }
         .toggleStyle(.switch)
@@ -128,9 +134,9 @@ struct SettingsPage: View {
             switch model.helperStatus {
             case nil: return "Checking…"
             case .notInstalled: return "Not installed"
-            case .needsUpdate(let v): return "Update available (installed \(v))"
+            case .needsUpdate: return "Update available"
             case .unreachable: return "Installed, not responding"
-            case .ready(let state): return "Installed · version \(state.helperVersion)"
+            case .ready: return "Installed"
             }
         }()
         let installed: Bool = {
@@ -265,6 +271,16 @@ struct SettingSwitch: View {
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .accessibilityLabel(title)
+        }
+    }
+}
+
+/// The power glyph a touch smaller than the words, the way the system sets its own.
+private struct QuitLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 6) {
+            configuration.icon.imageScale(.small).fontWeight(.semibold)
+            configuration.title
         }
     }
 }

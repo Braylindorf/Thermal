@@ -10,16 +10,7 @@ struct TemperatureSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            SectionHeader(title: "Temperatures") {
-                if let hot = model.hottest {
-                    Text("Hottest \(Format.temperature(hot.celsius, unit: unit))")
-                        .font(.caption)
-                        .foregroundStyle(.supporting)
-                        .monospacedDigit()
-                        .help(hot.name)
-                        .accessibilityLabel("Hottest sensor, \(hot.name), \(Format.temperatureSpoken(hot.celsius, unit: unit))")
-                }
-            }
+            SectionHeader(title: "Temperatures")
 
             if model.temperatures.isEmpty {
                 Text("No temperature sensors could be read.")

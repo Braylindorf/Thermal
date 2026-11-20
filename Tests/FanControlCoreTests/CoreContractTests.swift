@@ -54,4 +54,14 @@ final class CoreContractTests: XCTestCase {
         let data = try JSONEncoder().encode(state)
         XCTAssertEqual(try JSONDecoder().decode(HelperState.self, from: data), state)
     }
+
+    /// Settings shows `appVersion` when the app runs without its bundle; it must match the
+    /// version the bundle itself carries.
+    func testAppVersionMatchesInfoPlist() throws {
+        let plist = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Support/Info.plist")
+        let info = try XCTUnwrap(NSDictionary(contentsOf: plist))
+        XCTAssertEqual(info["CFBundleShortVersionString"] as? String, FanControlIdentifiers.appVersion)
+    }
 }
