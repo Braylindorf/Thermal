@@ -14,7 +14,7 @@ struct TemperatureSection: View {
                 if let hot = model.hottest {
                     Text("Hottest \(Format.temperature(hot.celsius, unit: unit))")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.supporting)
                         .monospacedDigit()
                         .help(hot.name)
                         .accessibilityLabel("Hottest sensor, \(hot.name), \(Format.temperatureSpoken(hot.celsius, unit: unit))")
@@ -23,10 +23,9 @@ struct TemperatureSection: View {
 
             if model.temperatures.isEmpty {
                 Text("No temperature sensors could be read.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .card()
+                    .font(.callout)
+                    .foregroundStyle(.supporting)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             } else {
                 HStack(spacing: 8) {
                     ForEach(model.headlineTemperatures) { item in
@@ -43,7 +42,7 @@ struct TemperatureSection: View {
                             .rotationEffect(.degrees(expanded ? 90 : 0))
                         Text(expanded ? "Hide sensors" : "All sensors")
                         Text("\(model.visibleTemperatures.count)")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.supporting)
                             .monospacedDigit()
                         Spacer()
                     }
@@ -78,20 +77,17 @@ struct HeadlineTile: View {
                     Image(systemName: symbol).imageScale(.small).foregroundStyle(heat.color)
                 }
             }
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.supporting)
             .lineLimit(1)
             Text(Format.temperature(item.celsius, unit: unit))
-                .font(.system(.body, design: .rounded).weight(.semibold))
+                .font(.system(.title3, design: .rounded).weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(heat.color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card(radius: Theme.innerRadius + 1)
         .help(item.sensorCount > 1 ? "Hottest of \(item.sensorCount): \(item.sensorName)" : item.sensorName)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(item.group.displayName)
@@ -111,12 +107,12 @@ struct SensorList: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(section.group.displayName.uppercased())
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.supporting)
                                 .accessibilityAddTraits(.isHeader)
                             ForEach(section.readings) { reading in
                                 HStack {
                                     Text(reading.name)
-                                        .foregroundStyle(reading.isWellKnown ? .primary : .secondary)
+                                        .foregroundStyle(reading.isWellKnown ? AnyShapeStyle(.primary) : AnyShapeStyle(.supporting))
                                         .lineLimit(1)
                                     Spacer()
                                     Text(Format.temperature(reading.celsius, unit: unit))

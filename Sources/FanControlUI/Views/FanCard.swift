@@ -6,24 +6,22 @@ struct FansSection: View {
     let model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             SectionHeader(title: "Fans")
             if let error = model.fanReadError {
                 Label(error, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(Theme.cardPadding)
+                    .font(.callout)
+                    .foregroundStyle(.supporting)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .card()
             } else if model.fans.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Reading fans…").font(.caption).foregroundStyle(.secondary)
+                    Text("Reading fans…").font(.callout).foregroundStyle(.supporting)
                 }
                 .frame(maxWidth: .infinity, minHeight: 60)
-                .card()
             } else {
-                ForEach(model.fans) { fan in
+                ForEach(Array(model.fans.enumerated()), id: \.element.id) { position, fan in
+                    if position > 0 { Divider() }
                     FanCard(model: model, fan: fan)
                 }
             }
@@ -31,12 +29,17 @@ struct FansSection: View {
     }
 }
 
+/// One fan: its name and mode, measured speed, and either the range bar or the speed slider.
+/// Sits directly on the panel's glass, separated from the next fan by a hairline.
 struct FanCard: View {
     let model: AppModel
     let fan: FanReading
 
     private var mode: FanMode { model.mode(for: fan.index) }
     private var applied: Int? { model.appliedRPM(for: fan.index) }
+    /// A change for this fan hasn't been answered by the helper yet, so neither "Holding" the
+    /// old speed nor "Auto" would be true.
+    private var isApplying: Bool { model.isApplying(fan.index) }
     private var isResting: Bool { fan.currentRPM < 100 && !mode.isCustom }
 
     var body: some View {
@@ -57,7 +60,7 @@ struct FanCard: View {
                 Text(Format.rpm(fan.currentRPM))
                     .font(.system(.title2, design: .rounded).weight(.semibold))
                     .monospacedDigit()
-                Text("rpm").font(.callout).foregroundStyle(.secondary)
+                Text("rpm").font(.callout).foregroundStyle(.supporting)
                 Spacer(minLength: 8)
                 statusText
             }
@@ -73,11 +76,9 @@ struct FanCard: View {
 
             if model.controlAvailable && !fan.hasValidRange {
                 Text("This fan's rated range couldn't be read, so manual control is off for it.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.supporting)
             }
         }
-        .padding(Theme.cardPadding)
-        .card()
     }
 
     private var modePicker: some View {
@@ -107,7 +108,9 @@ struct FanCard: View {
 
     @ViewBuilder private var statusText: some View {
         Group {
-            if mode.isCustom {
+            if isApplying {
+                Text("Applying…")
+            } else if mode.isCustom {
                 if let applied {
                     Label("Holding \(Format.rpm(applied))", systemImage: "lock.fill")
                         .labelStyle(TightLabel())
@@ -121,11 +124,12 @@ struct FanCard: View {
             }
         }
         .font(.caption)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(.supporting)
         .monospacedDigit()
     }
 
     private var statusSpoken: String {
+        if isApplying { return mode.isCustom ? "applying custom speed" : "returning to automatic" }
         if mode.isCustom {
             return applied.map { "held at \(Format.rpm($0)) rpm" } ?? "applying custom speed"
         }
@@ -149,7 +153,7 @@ struct RangeBar: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(contrast == .increased ? 0.2 : 0.1))
                     Capsule()
-                        .fill(Color.secondary)
+                        .fill(Color.primary.opacity(0.45))
                         .frame(width: max(6, proxy.size.width * fraction))
                         .opacity(fan.currentRPM < fan.minRPM - 50 ? 0 : 1)
                 }
@@ -161,8 +165,8 @@ struct RangeBar: View {
                 Spacer()
                 Text("Max \(Format.rpm(fan.maxRPM))")
             }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
+            .font(.caption)
+            .foregroundStyle(.supporting)
             .monospacedDigit()
         }
         .accessibilityElement(children: .ignore)
@@ -217,8 +221,8 @@ struct SpeedControl: View {
                 Spacer()
                 Text(Format.rpm(fan.maxRPM))
             }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
+            .font(.caption)
+            .foregroundStyle(.supporting)
             .monospacedDigit()
             .accessibilityHidden(true)
         }
@@ -320,7 +324,7 @@ struct SpinnerLayerView: NSViewRepresentable {
             let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
             guard let symbol = NSImage(systemSymbolName: "fan", accessibilityDescription: nil)?
                 .withSymbolConfiguration(config) else { return }
-            let color: NSColor = highlighted ? .controlAccentColor : .secondaryLabelColor
+            let color: NSColor = highlighted ? .controlAccentColor : .labelColor.withAlphaComponent(0.6)
             var image: CGImage?
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 let size = NSSize(width: 20, height: 20)

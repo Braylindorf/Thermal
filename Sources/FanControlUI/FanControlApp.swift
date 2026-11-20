@@ -48,7 +48,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        MainActor.assumeIsolated { statusItem = StatusItemController(model: model) }
+        MainActor.assumeIsolated {
+            statusItem = StatusItemController(model: model)
+            // FANCONTROL_DEMO_OPEN_PANEL=1 opens the demo's panel at launch, for screenshots.
+            if model.isDemo, ProcessInfo.processInfo.environment["FANCONTROL_DEMO_OPEN_PANEL"] == "1" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    MainActor.assumeIsolated { self?.statusItem?.open() }
+                }
+            }
+        }
         let center = NSWorkspace.shared.notificationCenter
         observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in await AppRuntime.model.systemWillSleep() }

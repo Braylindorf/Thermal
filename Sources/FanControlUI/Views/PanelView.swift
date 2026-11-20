@@ -46,15 +46,20 @@ struct MainPage: View {
                 MessageBanner(message: message) { model.dismissMessage() }
             }
 
+            // One sheet of glass, sections straight on it, a hairline between sections.
+            Divider()
+
             if model.controlAvailable {
                 PresetPicker(model: model)
             } else if let step = model.setupStep {
                 SetupCard(model: model, step: step)
             }
 
+            Divider()
+
             FansSection(model: model)
 
-            Divider().padding(.horizontal, -Theme.outerPadding)
+            Divider()
 
             TemperatureSection(model: model)
         }
@@ -73,7 +78,7 @@ struct PanelHeader: View {
                 if model.isDemo {
                     Text("DEMO")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.supporting)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .card(radius: 4)

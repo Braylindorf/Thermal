@@ -54,6 +54,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var _targetError: FanControlError?
     var ranges: [Int: (Double, Double)] = [0: (1200, 5779), 1: (1200, 6241)]
     var writeDelayNanoseconds: UInt64 = 1_000_000
+    var stateDelayNanoseconds: UInt64 = 0
 
     init(installed: Bool = true) { _installed = installed }
 
@@ -105,6 +106,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
 
     func state() async throws -> HelperState {
         record(.state)
+        if stateDelayNanoseconds > 0 { try? await Task.sleep(nanoseconds: stateDelayNanoseconds) }
         guard installed else { throw FanControlError.helperNotInstalled }
         return currentState
     }

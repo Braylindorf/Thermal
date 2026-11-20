@@ -36,7 +36,7 @@ struct NoticeBanner: View {
                     Text(c.title).font(.callout.weight(.semibold))
                     Text(c.body)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.supporting)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -76,7 +76,7 @@ struct MessageBanner: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: message.kind == .error ? "exclamationmark.circle.fill" : "info.circle.fill")
-                .foregroundStyle(message.kind == .error ? Color.red : Color.secondary)
+                .foregroundStyle(message.kind == .error ? AnyShapeStyle(Color.red) : AnyShapeStyle(.supporting))
                 .accessibilityHidden(true)
             Text(message.text)
                 .font(.caption)
@@ -135,7 +135,7 @@ struct SetupCard: View {
                 }
                 Text(copy.body)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.supporting)
                     .fixedSize(horizontal: false, vertical: true)
                 VStack(alignment: .leading, spacing: 5) {
                     InstallPath(path: FanControlIdentifiers.helperInstallPath)
@@ -145,7 +145,7 @@ struct SetupCard: View {
                 .accessibilityLabel("Installs two files: the helper tool in Library, Privileged Helper Tools, and its launch daemon settings in Library, Launch Daemons.")
                 Text("Nothing else on your Mac is changed. You can remove it any time in Settings.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.supporting)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 10) {
@@ -175,20 +175,17 @@ struct SetupCard: View {
                 if let message = model.setupMessage {
                     Label(message.text, systemImage: message.kind == .error ? "exclamationmark.circle.fill" : "info.circle")
                         .font(.caption)
-                        .foregroundStyle(message.kind == .error ? Color.red : Color.secondary)
+                        .foregroundStyle(message.kind == .error ? AnyShapeStyle(Color.red) : AnyShapeStyle(.supporting))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(Theme.cardPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .card()
         } else {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("Checking fan control…").font(.caption).foregroundStyle(.secondary)
+                Text("Checking fan control…").font(.callout).foregroundStyle(.supporting)
             }
             .frame(maxWidth: .infinity, minHeight: 54)
-            .card()
         }
     }
 }
@@ -201,7 +198,7 @@ struct InstallPath: View {
         let url = URL(fileURLWithPath: path)
         VStack(alignment: .leading, spacing: 0) {
             Text(url.deletingLastPathComponent().path + "/")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.supporting)
             Text(url.lastPathComponent)
                 .foregroundStyle(.primary)
         }

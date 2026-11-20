@@ -20,9 +20,10 @@ final class StatusItemController: NSObject {
     private var lastAutoClose: TimeInterval = 0
 
     private var renderedLabel: MenuBarImage.Key?
-    /// The widest the readout has needed for the current readout and unit. The item never
-    /// gets narrower than this, so a reading that drops a digit doesn't slide the glyph.
-    private var textFloor: CGFloat = 0
+    /// How much room the readout's text gets: steady through ordinary changes, wider while
+    /// a reading needs it, and back to normal once it no longer does.
+    private var readoutSlot = ReadoutSlot()
+    private var pendingShrink: DispatchWorkItem?
 
     init(model: AppModel) {
         self.model = model
@@ -50,18 +51,30 @@ final class StatusItemController: NSObject {
         }
     }
 
-    private func renderLabel() {
+    /// `force` redraws even when what's shown hasn't changed, to give back extra width.
+    private func renderLabel(force: Bool = false) {
         let status = model.menuBarStatus
         let settings = model.settings
         let key = MenuBarImage.Key(manual: status.manual, text: status.text, readout: settings.readout, unit: settings.unit)
-        guard key != renderedLabel, let button = statusItem.button else { return }
-        if key.readout != renderedLabel?.readout || key.unit != renderedLabel?.unit { textFloor = 0 }
+        guard force || key != renderedLabel, let button = statusItem.button else { return }
+        if key.readout != renderedLabel?.readout || key.unit != renderedLabel?.unit { readoutSlot.reset() }
         renderedLabel = key
-        let (image, textWidth) = MenuBarImage.make(key, textFloor: textFloor, thickness: NSStatusBar.system.thickness)
-        textFloor = textWidth
+        let metrics = MenuBarImage.textMetrics(for: key)
+        let textWidth = readoutSlot.width(actual: metrics.actual, reserved: metrics.reserved, now: Date())
+        let image = MenuBarImage.make(key, textWidth: textWidth, thickness: NSStatusBar.system.thickness)
         button.image = image
         statusItem.length = image.size.width
         button.setAccessibilityValue(status.spoken)
+
+        // The readout may not change again for a while, so come back when the extra width
+        // is due to be given up rather than waiting for the next change.
+        pendingShrink?.cancel()
+        pendingShrink = nil
+        if let wait = readoutSlot.timeUntilShrink(now: Date()) {
+            let work = DispatchWorkItem { [weak self] in self?.renderLabel(force: true) }
+            pendingShrink = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait + 0.1, execute: work)
+        }
     }
 
     // MARK: Panel
@@ -74,8 +87,8 @@ final class StatusItemController: NSObject {
         }
     }
 
-    private func open() {
-        guard let button = statusItem.button, let buttonWindow = button.window else { return }
+    func open() {
+        guard !panel.isVisible, let button = statusItem.button, let buttonWindow = button.window else { return }
         let itemFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
         let screen = buttonWindow.screen ?? NSScreen.main
         panel.show(below: itemFrame, on: screen)
@@ -106,12 +119,17 @@ final class StatusItemController: NSObject {
     }
 }
 
-/// A borderless panel whose whole surface is the system glass material. Its height follows
+/// A borderless panel holding one sheet of the system glass material. Its height follows
 /// the SwiftUI content through Auto Layout, in the same pass as the content, with the top
 /// edge held still.
 final class GlassPanel: NSPanel {
     static let gap: CGFloat = 6
     static let screenMargin: CGFloat = 8
+    /// Clear room around the glass. The glass casts its own soft shadow (about 20 pt above,
+    /// 30 pt to the sides and 35 pt below); in a window the size of the glass that shadow is
+    /// cut off square at the window's edge and shows as grey wedges outside the rounded
+    /// corners. The room is fully transparent, and clicks in it go to whatever is underneath.
+    static let shadowRoom = NSEdgeInsets(top: 24, left: 36, bottom: 44, right: 36)
 
     var onCancel: (() -> Void)?
     /// The y of the top edge while open. Every resize keeps it.
@@ -170,35 +188,42 @@ final class GlassPanel: NSPanel {
         let root = NSView()
         surface.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(surface)
-        pin(surface, to: root)
+        pin(surface, to: root, insets: shadowRoom)
         return root
     }
 
-    private static func pin(_ view: NSView, to container: NSView) {
+    private static func pin(_ view: NSView, to container: NSView, insets: NSEdgeInsets = NSEdgeInsetsZero) {
         NSLayoutConstraint.activate([
-            view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            view.topAnchor.constraint(equalTo: container.topAnchor),
-            view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            view.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: insets.left),
+            view.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -insets.right),
+            view.topAnchor.constraint(equalTo: container.topAnchor, constant: insets.top),
+            view.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -insets.bottom),
         ])
     }
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    /// Opens under the menu bar item, left edges aligned, kept on screen.
+    /// Opens with the glass under the menu bar item, left edges aligned, kept on screen.
+    /// The window itself is larger than the glass by `shadowRoom` on every side.
     func show(below itemFrame: NSRect, on screen: NSScreen?) {
         contentView?.layoutSubtreeIfNeeded()
         let size = contentView?.fittingSize ?? frame.size
-        let top = itemFrame.minY - Self.gap
+        let room = Self.shadowRoom
+        let glassWidth = size.width - room.left - room.right
         var x = itemFrame.minX
         if let visible = screen?.visibleFrame {
-            x = min(max(x, visible.minX + Self.screenMargin), visible.maxX - Self.screenMargin - size.width)
+            x = min(max(x, visible.minX + Self.screenMargin), visible.maxX - Self.screenMargin - glassWidth)
         }
+        let top = itemFrame.minY - Self.gap + room.top
         pinnedTop = top
-        setFrame(NSRect(x: x, y: top - size.height, width: size.width, height: size.height), display: false)
+        setFrame(NSRect(x: x - room.left, y: top - size.height, width: size.width, height: size.height), display: false)
         makeKeyAndOrderFront(nil)
     }
+
+    /// The shadow room may reach over the menu bar and past the screen's edges; only the
+    /// glass has to stay on screen, and `show` already places it there.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         var rect = frameRect
@@ -211,8 +236,45 @@ final class GlassPanel: NSPanel {
     }
 }
 
-/// Draws the menu bar item as one template image of fixed width, so neither the glyph nor
-/// the digits move as the readout changes, and the menu bar tints it like any system item.
+/// The width given to the menu bar readout's text.
+///
+/// Ordinary readings fit the reserved width, so the item never resizes as digits change.
+/// A reading that needs more (100 °C and up) widens it at once. That extra width is held
+/// for a short while after the last reading that needed it, so a value hovering around the
+/// boundary doesn't make the menu bar jiggle, and is then given back. It must be given
+/// back: holding it forever left a permanent gap beside the item after one hot spell.
+struct ReadoutSlot {
+    /// How long extra width outlives the last reading that needed it.
+    static let hold: TimeInterval = 30
+
+    private var extraWidth: CGFloat = 0
+    private var lastNeeded: Date?
+
+    mutating func reset() {
+        extraWidth = 0
+        lastNeeded = nil
+    }
+
+    /// The width to draw with: never less than `reserved` or what the text needs right now.
+    mutating func width(actual: CGFloat, reserved: CGFloat, now: Date) -> CGFloat {
+        if actual > reserved {
+            extraWidth = max(extraWidth, actual)
+            lastNeeded = now
+        } else if let last = lastNeeded, now.timeIntervalSince(last) >= Self.hold {
+            reset()
+        }
+        return max(actual, reserved, extraWidth)
+    }
+
+    /// Seconds until held extra width is due to be given back, or nil if none is held.
+    func timeUntilShrink(now: Date) -> TimeInterval? {
+        guard let last = lastNeeded else { return nil }
+        return max(0, Self.hold - now.timeIntervalSince(last))
+    }
+}
+
+/// Draws the menu bar item as one template image, so neither the glyph nor the digits move
+/// as the readout changes, and the menu bar tints it like any system item.
 enum MenuBarImage {
     struct Key: Equatable {
         var manual: Bool
@@ -221,40 +283,48 @@ enum MenuBarImage {
         var unit: TemperatureUnit
     }
 
-    private static let padding: CGFloat = 4
-    private static let spacing: CGFloat = 4
+    /// The gap between the fan glyph and the readout.
+    static let spacing: CGFloat = 4
 
-    /// Returns the image and the text width it reserved, which the caller passes back as
-    /// `textFloor` next time so the item only ever grows while the readout stays the same.
-    static func make(_ key: Key, textFloor: CGFloat, thickness: CGFloat) -> (NSImage, CGFloat) {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: NSFont.systemFontSize + 1, weight: .regular)
-        func symbol(_ name: String) -> NSImage? {
-            NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(symbolConfig)
-        }
+    private static let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+    private static let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
+
+    private static func symbol(_ name: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: NSFont.systemFontSize + 1, weight: .regular)
+        return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+    }
+
+    /// Both glyphs share one box, so filling the fan in doesn't shift anything.
+    static var glyphWidth: CGFloat {
+        ceil(max(symbol("fan")?.size.width ?? 16, symbol("fan.fill")?.size.width ?? 16))
+    }
+
+    /// What the text needs right now, and the width reserved for this readout's usual text.
+    /// Both are zero when the item shows the icon only.
+    static func textMetrics(for key: Key) -> (actual: CGFloat, reserved: CGFloat) {
+        guard let text = key.text else { return (0, 0) }
+        let actual = ceil(NSAttributedString(string: text, attributes: attributes).size().width)
+        return (actual, reservedWidth(for: key.readout, unit: key.unit))
+    }
+
+    /// The whole item's width for a given text width. The image has no margin of its own:
+    /// the menu bar already puts the same 8 pt on each side of every item, so the glyph and
+    /// the readout end exactly where a plain icon would and the gaps to the neighbouring
+    /// items match everyone else's. Anything added here shows up as a wider gap.
+    static func itemWidth(textWidth: CGFloat) -> CGFloat {
+        ceil(glyphWidth + (textWidth > 0 ? spacing + textWidth : 0))
+    }
+
+    static func make(_ key: Key, textWidth: CGFloat, thickness: CGFloat) -> NSImage {
         let glyph = symbol(key.manual ? "fan.fill" : "fan")
-        // Both glyphs share one box, so filling the fan in doesn't shift anything.
-        let glyphBox = NSSize(
-            width: ceil(max(symbol("fan")?.size.width ?? 16, symbol("fan.fill")?.size.width ?? 16)),
-            height: thickness
-        )
-
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
-        let textWidth: CGFloat
-        if let text = key.text {
-            let actual = ceil(NSAttributedString(string: text, attributes: attributes).size().width)
-            textWidth = max(actual, textFloor, reservedWidth(for: key.readout, unit: key.unit, attributes: attributes))
-        } else {
-            textWidth = 0
-        }
-        let width = ceil(padding + glyphBox.width + (textWidth > 0 ? spacing + textWidth : 0) + padding)
-        let size = NSSize(width: width, height: thickness)
+        let glyphWidth = glyphWidth
+        let size = NSSize(width: itemWidth(textWidth: key.text == nil ? 0 : textWidth), height: thickness)
 
         let image = NSImage(size: size, flipped: false) { rect in
             if let glyph {
                 let s = glyph.size
                 glyph.draw(in: NSRect(
-                    x: padding + (glyphBox.width - s.width) / 2,
+                    x: (glyphWidth - s.width) / 2,
                     y: (rect.height - s.height) / 2,
                     width: s.width, height: s.height
                 ))
@@ -263,20 +333,20 @@ enum MenuBarImage {
                 let string = NSAttributedString(string: text, attributes: attributes)
                 let textSize = string.size()
                 string.draw(at: NSPoint(
-                    x: padding + glyphBox.width + spacing,
+                    x: glyphWidth + spacing,
                     y: (rect.height - textSize.height) / 2
                 ))
             }
             return true
         }
         image.isTemplate = true
-        return (image, textWidth)
+        return image
     }
 
     /// The usual widest text for this readout, so ordinary changes never resize the item:
     /// two-digit temperatures in Celsius, three in Fahrenheit, and the wider of "850" and
-    /// "2.1k" for fan speed. Anything wider (100 °C and up) grows it via the floor.
-    private static func reservedWidth(for readout: MenuBarReadout, unit: TemperatureUnit, attributes: [NSAttributedString.Key: Any]) -> CGFloat {
+    /// "2.1k" for fan speed. Anything wider (100 °C and up) is handled by `ReadoutSlot`.
+    private static func reservedWidth(for readout: MenuBarReadout, unit: TemperatureUnit) -> CGFloat {
         func width(_ s: String) -> CGFloat { NSAttributedString(string: s, attributes: attributes).size().width }
         var parts: [String] = []
         if readout.showsTemperature { parts.append(unit == .celsius ? "00°" : "000°") }

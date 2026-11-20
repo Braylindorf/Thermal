@@ -84,7 +84,7 @@ struct SettingsPage: View {
             HStack {
                 Text("Version \(version)")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.supporting)
                 Spacer()
                 Button("Quit Mac Fan Control") { NSApp.terminate(nil) }
                     .controlSize(.small)
@@ -143,7 +143,7 @@ struct SettingsPage: View {
         HStack {
             Text("Status")
             Spacer()
-            Text(statusText).foregroundStyle(.secondary)
+            Text(statusText).foregroundStyle(.supporting)
         }
         .font(.callout)
 
@@ -152,7 +152,7 @@ struct SettingsPage: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Fans go back to macOS, then the helper and its launch settings are removed. macOS asks for your administrator password.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.supporting)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Spacer()
@@ -172,7 +172,7 @@ struct SettingsPage: View {
                 HStack {
                     Text("Removing it hands every fan back to macOS.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.supporting)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     Button {
@@ -190,7 +190,7 @@ struct SettingsPage: View {
         } else {
             Text("Nothing is installed. Enable fan control from the main panel when you want to change fan speeds.")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.supporting)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -217,7 +217,7 @@ struct SettingsPage: View {
             if let caption {
                 Text(caption)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.supporting)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

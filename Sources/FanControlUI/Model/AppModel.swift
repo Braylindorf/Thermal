@@ -157,6 +157,11 @@ public final class AppModel {
     // MARK: What the user wants
 
     public private(set) var intent: [Int: FanMode] = [:]
+    /// The preset the user just picked, from the click until the helper has answered for every
+    /// fan. The picker shows it as "applying"; only `activePreset` ever means "applied".
+    public private(set) var pendingPreset: FanPreset?
+    /// Fans with a write queued or on its way to the helper.
+    public private(set) var applyingFans: Set<Int> = []
     /// Intent set aside when the helper took control back; offered for restore.
     public private(set) var suspendedIntent: [Int: FanMode]?
     public private(set) var notice: ControlNotice?
@@ -190,6 +195,10 @@ public final class AppModel {
     @ObservationIgnored private var started = false
     @ObservationIgnored private var pendingLaunchRestore = true
     @ObservationIgnored private var isRefreshing = false
+    /// A reading is owed as soon as the write or refresh now running is out of the way.
+    @ObservationIgnored private var refreshOwed = false
+    @ObservationIgnored private var followUpRefresh: Task<Void, Never>?
+    @ObservationIgnored private var isQuitting = false
     @ObservationIgnored private(set) var isAsleep = false
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var hasReadTemperatures = false
@@ -213,6 +222,11 @@ public final class AppModel {
 
     @ObservationIgnored private var queue: [ControlOp] = []
     @ObservationIgnored private var drainTask: Task<Void, Never>?
+    /// The write taken off the queue: waiting out the slider throttle, or with the helper.
+    @ObservationIgnored private var currentOp: ControlOp?
+    /// The write the helper is working on right now.
+    @ObservationIgnored private var inFlight: ControlOp?
+    @ObservationIgnored private var drainFailed = false
     @ObservationIgnored private var lastTargetSentAt: [Int: Date] = [:]
     /// Bumped around every write, so a state snapshot taken during a write isn't trusted.
     @ObservationIgnored private var controlGeneration = 0
@@ -289,6 +303,10 @@ public final class AppModel {
 
     /// The speed the helper reports it is holding for this fan, if any.
     public func appliedRPM(for fanIndex: Int) -> Int? { forcedTargets[fanIndex] }
+
+    /// True while a change for this fan is queued or with the helper, so the speed shown as
+    /// held may be about to change.
+    public func isApplying(_ fanIndex: Int) -> Bool { applyingFans.contains(fanIndex) }
 
     public var canRestoreSuspended: Bool {
         suspendedIntent != nil && controlAvailable && !failsafeActive
@@ -443,9 +461,20 @@ public final class AppModel {
 
     /// One poll: fans and temperatures off the main thread, plus the helper (the heartbeat).
     public func refresh() async {
-        guard !isRefreshing, !isAsleep else { return }
+        guard !isAsleep else { return }
+        // A write is with the helper. Reading now would queue behind it on the helper and
+        // compete with it for the SMC, and the write itself is a heartbeat. Read once it's done.
+        if inFlight != nil {
+            refreshOwed = true
+            return
+        }
+        guard !isRefreshing else { return }
         isRefreshing = true
-        defer { isRefreshing = false }
+        refreshOwed = false
+        defer {
+            isRefreshing = false
+            startOwedRefresh()
+        }
 
         let fanService = services.fans
         let temperatureService = services.temperatures
@@ -477,6 +506,22 @@ public final class AppModel {
             publishReadings(force: false)
         }
         updateMenuBarStatus()
+    }
+
+    /// Asks for a reading now, or as soon as the write or refresh in progress is done.
+    private func requestRefresh() {
+        refreshOwed = true
+        startOwedRefresh()
+    }
+
+    private func startOwedRefresh() {
+        guard refreshOwed, followUpRefresh == nil, !isRefreshing, inFlight == nil,
+              !isAsleep, !isQuitting, !isRemovingHelper else { return }
+        followUpRefresh = Task { [weak self] in
+            await self?.refresh()
+            self?.followUpRefresh = nil
+            self?.startOwedRefresh()
+        }
     }
 
     /// Copies the newest readings into the observed properties the panel draws from.
@@ -520,11 +565,13 @@ public final class AppModel {
         case .notInstalled, .needsUpdate:
             helperState = nil
             forcedTargets = [:]
+            pendingPreset = nil
             if case .failsafe = notice { notice = nil }
         case .unreachable:
             // Keep what we believe was applied: if the helper comes back without our fans
             // (it restarted), that counts as a benign loss and the intent is re-applied.
             helperState = nil
+            pendingPreset = nil
         }
     }
 
@@ -549,10 +596,13 @@ public final class AppModel {
     /// Reconciles a helper state snapshot with the user's intent.
     private func handle(state: HelperState, generationAtStart: Int) {
         helperState = state
-        defer { lastSeenRevertReason = state.lastAutomaticRevertReason }
 
         // A snapshot taken while a write was in flight may predate that write.
         let trustworthy = !isSending && generationAtStart == controlGeneration
+        // Only a snapshot that is acted on counts as having seen the helper's revert reason.
+        // Otherwise a poll that overlaps a write would use the reason up, and the next poll
+        // would mistake the helper's own decision for a benign loss and re-apply over it.
+        defer { if trustworthy { lastSeenRevertReason = state.lastAutomaticRevertReason } }
         if trustworthy { forcedTargets = state.forcedTargets }
 
         if state.thermalFailsafeActive {
@@ -614,7 +664,10 @@ public final class AppModel {
             persistIntent()
         }
         queue.removeAll { if case .target = $0 { return true } else { return false } }
+        syncApplyingFans()
         appliedTracking = []
+        // Auto is the safe direction and is never cancelled; anything else no longer applies.
+        if pendingPreset != .auto { pendingPreset = nil }
         notice = newNotice
     }
 
@@ -650,6 +703,7 @@ public final class AppModel {
     public func applyPreset(_ preset: FanPreset) {
         guard unavailableReason(for: preset) == nil else { return }
         clearSuspension()
+        pendingPreset = preset
         switch preset {
         case .auto:
             intent = [:]
@@ -682,6 +736,7 @@ public final class AppModel {
         switch newMode {
         case .auto:
             clearSuspension()
+            pendingPreset = nil
             intent[fanIndex] = nil
             persistIntent()
             enqueue(.auto(fan: fanIndex))
@@ -706,6 +761,7 @@ public final class AppModel {
               let fan = fans.first(where: { $0.index == fanIndex }),
               let rpm = fan.clampedRPM(Self.snap(requested, for: fan)) else { return }
         clearSuspension()
+        pendingPreset = nil
         let previous = intent[fanIndex]
         intent[fanIndex] = .custom(rpm: rpm)
         if isFinal {
@@ -727,6 +783,7 @@ public final class AppModel {
         guard canRestoreSuspended, let saved = suspendedIntent else { return }
         suspendedIntent = nil
         notice = nil
+        pendingPreset = nil
         intent = saved
         persistIntent()
         reapplyTimes = []
@@ -767,6 +824,7 @@ public final class AppModel {
         isRemovingHelper = true
         defer { isRemovingHelper = false }
         queue.removeAll()
+        syncApplyingFans()
         await drainTask?.value
         do {
             try await services.control.uninstall()
@@ -805,6 +863,7 @@ public final class AppModel {
         isAsleep = true
         stopPolling()
         queue.removeAll()
+        syncApplyingFans()
         await drainTask?.value
         if controlAvailable && (!forcedTargets.isEmpty || hasCustomIntent) {
             try? await services.control.setAllAuto()
@@ -825,8 +884,10 @@ public final class AppModel {
 
     /// Before quitting: hand every fan back (best effort). The saved intent is kept for next launch.
     public func prepareForQuit() async {
+        isQuitting = true
         stopPolling()
         queue.removeAll()
+        syncApplyingFans()
         await drainTask?.value
         if controlAvailable {
             try? await services.control.setAllAuto()
@@ -841,12 +902,23 @@ public final class AppModel {
         switch op {
         case .allAuto:
             queue.removeAll()
-        case .target(let fan, _, _), .auto(let fan):
+        case .auto(let fan):
             queue.removeAll { $0.fan == fan } // the newest request for a fan wins
+        case .target(let fan, let rpm, _):
+            queue.removeAll { $0.fan == fan }
+            // This exact speed is already on its way to this fan and nothing queued would
+            // undo it, so sending it again would only cost another round trip.
+            if case .target(let flyingFan, let flyingRPM, _)? = inFlight,
+               flyingFan == fan, flyingRPM == rpm, !queue.contains(.allAuto) {
+                syncApplyingFans()
+                return
+            }
         }
         queue.append(op)
+        syncApplyingFans()
         if drainTask == nil {
             isSending = true
+            drainFailed = false
             drainTask = Task { [weak self] in await self?.drain() }
         }
     }
@@ -854,18 +926,47 @@ public final class AppModel {
     private func drain() async {
         while !queue.isEmpty {
             let op = queue.removeFirst()
+            currentOp = op
             if case .target(let fan, _, true) = op, let last = lastTargetSentAt[fan] {
                 let wait = config.sliderThrottle - config.now().timeIntervalSince(last)
                 if wait > 0 {
+                    startOwedRefresh() // nothing is with the helper while this waits
                     await config.sleeper(wait)
                     // A newer request for this fan arrived while waiting: it supersedes this one.
                     if queue.contains(where: { $0.fan == fan || $0 == .allAuto }) { continue }
                 }
             }
+            // The user's wish for this fan was withdrawn while the write waited its turn (the
+            // helper took control back, or the fan went to Auto): never send a stale speed.
+            if case .target(let fan, _, _) = op, intent[fan]?.isCustom != true { continue }
+            inFlight = op
             await execute(op)
+            inFlight = nil
+            currentOp = nil
+            syncApplyingFans()
         }
+        currentOp = nil
+        syncApplyingFans()
         drainTask = nil
         isSending = false
+        pendingPreset = nil
+        // Confirm what the helper holds and pick up the new speeds right away instead of at
+        // the next poll. After a failed write only a reading that was already owed runs, so a
+        // write that keeps failing can't turn into a tight retry loop.
+        if drainFailed { startOwedRefresh() } else { requestRefresh() }
+    }
+
+    /// Publishes which fans have a write queued or with the helper.
+    private func syncApplyingFans() {
+        var pending = Set<Int>()
+        for op in queue + (currentOp.map { [$0] } ?? []) {
+            if let fan = op.fan {
+                pending.insert(fan)
+            } else {
+                pending.formUnion(fans.map(\.index))
+            }
+        }
+        if pending != applyingFans { applyingFans = pending }
     }
 
     private func execute(_ op: ControlOp) async {
@@ -888,20 +989,23 @@ public final class AppModel {
                 appliedTracking = []
             }
         } catch {
+            drainFailed = true
+            pendingPreset = nil
             show(Self.describe(error), kind: .error)
             if let error = error as? FanControlError {
                 switch error {
                 case .rejected, .helperUnreachable, .helperNotInstalled:
-                    Task { await self.refresh() }
+                    refreshOwed = true // find out where things stand once the queue is through
                 default: break
                 }
             }
         }
     }
 
-    /// Waits until every queued write has been sent. Used by tests and by quit/sleep.
+    /// Waits until every queued write has been sent and the reading that follows it is in.
+    /// Used by tests.
     public func waitUntilIdle() async {
-        while let task = drainTask { await task.value }
+        while let task = drainTask ?? followUpRefresh { await task.value }
     }
 
     // MARK: - Helpers

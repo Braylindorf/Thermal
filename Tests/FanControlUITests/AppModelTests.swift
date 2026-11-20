@@ -24,7 +24,7 @@ final class PresetTests: XCTestCase {
 
         h.model.applyPreset(.auto)
         await h.settle()
-        XCTAssertEqual(h.control.calls.last, .setAllAuto)
+        XCTAssertEqual(h.control.calls.last { $0 != .state }, .setAllAuto)
         XCTAssertEqual(h.model.activePreset, .auto)
         XCTAssertFalse(h.model.anyFanForced)
         XCTAssertEqual(h.model.mode(for: 0), .auto)
@@ -101,6 +101,126 @@ final class PresetTests: XCTestCase {
         XCTAssertEqual(h.model.activePreset, .fullBlast)
         XCTAssertNil(h.model.notice)
         XCTAssertEqual(h.control.targetCalls.count, before)
+    }
+}
+
+@MainActor
+final class ResponsivenessTests: XCTestCase {
+    /// Runs the main actor's other work until `condition` holds (or two seconds pass).
+    private func wait(until condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(2)
+        while !condition() && Date() < deadline { try? await Task.sleep(nanoseconds: 1_000_000) }
+    }
+
+    func testPickedPresetIsPendingAtOnceAndOnlyActiveOnceEveryFanIsConfirmed() async {
+        let h = Harness()
+        h.control.writeDelayNanoseconds = 40_000_000
+        await h.start()
+
+        h.model.applyPreset(.silent)
+        XCTAssertEqual(h.model.pendingPreset, .silent, "the pick shows before any helper reply")
+        XCTAssertEqual(h.model.activePreset, .auto, "nothing is claimed as applied yet")
+        XCTAssertTrue(h.model.isApplying(0))
+        XCTAssertTrue(h.model.isApplying(1))
+        XCTAssertEqual(PresetTileState(preset: .silent, active: h.model.activePreset, pending: h.model.pendingPreset), .applying)
+        XCTAssertEqual(PresetTileState(preset: .auto, active: h.model.activePreset, pending: h.model.pendingPreset), .idle)
+
+        // One fan confirmed, one to go: no preset is active, and Silent is still the pending one.
+        await wait { h.model.appliedRPM(for: 0) != nil }
+        XCTAssertNil(h.model.activePreset)
+        XCTAssertEqual(h.model.pendingPreset, .silent)
+        XCTAssertFalse(h.model.isApplying(0))
+        XCTAssertTrue(h.model.isApplying(1))
+
+        await h.settle()
+        XCTAssertNil(h.model.pendingPreset)
+        XCTAssertEqual(h.model.activePreset, .silent)
+        XCTAssertFalse(h.model.isApplying(1))
+        XCTAssertEqual(PresetTileState(preset: .silent, active: .silent, pending: nil), .active)
+    }
+
+    func testPendingPresetIsDroppedWhenTheHelperRefusesOrTheUserChoosesSomethingElse() async {
+        let h = Harness()
+        await h.start()
+        h.control.targetError = .rejected("The helper said no.")
+        h.model.applyPreset(.fullBlast)
+        XCTAssertEqual(h.model.pendingPreset, .fullBlast)
+        await h.settle()
+        XCTAssertNil(h.model.pendingPreset)
+        XCTAssertNotEqual(h.model.activePreset, .fullBlast, "a refused preset is never shown as applied")
+
+        h.control.targetError = nil
+        h.control.writeDelayNanoseconds = 20_000_000
+        h.model.applyPreset(.silent)
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        XCTAssertNil(h.model.pendingPreset, "a hand-set speed supersedes the preset")
+        await h.settle()
+        XCTAssertNil(h.model.activePreset)
+    }
+
+    func testAReadingFollowsAPresetWithoutWaitingForTheNextPoll() async {
+        let h = Harness() // the poll loop is stopped, and its interval is a minute anyway
+        await h.start()
+        h.control.clearCalls()
+        h.fans.fans = h.fans.fans.map {
+            FanReading(index: $0.index, name: $0.name, currentRPM: 5600, minRPM: $0.minRPM, maxRPM: $0.maxRPM, targetRPM: nil, isForced: true)
+        }
+
+        h.model.applyPreset(.fullBlast)
+        await h.settle()
+        XCTAssertEqual(h.control.stateCallCount, 1, "one confirming read right after the writes")
+        XCTAssertEqual(h.control.calls.last, .state, "and it came after the last write")
+        XCTAssertEqual(h.model.fans.map(\.currentRPM), [5600, 5600], "the new speed is on screen already")
+    }
+
+    func testPollsHoldOffWhileAWriteIsWithTheHelper() async {
+        let h = Harness()
+        h.control.writeDelayNanoseconds = 60_000_000
+        await h.start()
+        h.control.clearCalls()
+
+        h.model.applyPreset(.silent)
+        await wait { h.control.targetCalls.count == 1 }
+        await h.model.refresh() // a poll lands mid-write
+        await h.model.refresh()
+        XCTAssertEqual(h.control.stateCallCount, 0, "nothing is queued behind the write on the helper")
+
+        await h.settle()
+        XCTAssertEqual(h.control.calls, [.setTarget(0, 1200), .setTarget(1, 1200), .state])
+    }
+
+    func testRapidSwitchingDoesNotResendTheSpeedAlreadyOnItsWay() async {
+        let h = Harness()
+        h.control.writeDelayNanoseconds = 60_000_000
+        await h.start()
+        h.control.clearCalls()
+
+        h.model.applyPreset(.silent)
+        await wait { h.control.targetCalls.count == 1 } // fan 0's write is with the helper
+        h.model.applyPreset(.fullBlast)
+        h.model.applyPreset(.silent)
+        await h.settle()
+
+        XCTAssertEqual(h.control.calls.filter { $0 != .state }, [.setTarget(0, 1200), .setTarget(1, 1200)])
+        XCTAssertEqual(h.model.activePreset, .silent)
+    }
+
+    func testAutoQueuedBehindAWriteIsNeverSkippedByTheSameSpeedComingBack() async {
+        let h = Harness()
+        h.control.writeDelayNanoseconds = 60_000_000
+        await h.start()
+        h.control.clearCalls()
+
+        h.model.applyPreset(.silent)
+        await wait { h.control.targetCalls.count == 1 }
+        h.model.applyPreset(.auto)
+        h.model.applyPreset(.silent) // same speed as the write in flight, but Auto sits in between
+        await h.settle()
+
+        XCTAssertEqual(h.control.calls.filter { $0 != .state },
+                       [.setTarget(0, 1200), .setAllAuto, .setTarget(0, 1200), .setTarget(1, 1200)])
+        XCTAssertEqual(h.model.activePreset, .silent)
+        XCTAssertEqual(h.control.forced, [0: 1200, 1: 1200])
     }
 }
 
@@ -295,6 +415,56 @@ final class SafetyHandlingTests: XCTestCase {
         XCTAssertEqual(h.model.notice, .reverted(reason: "The app stopped checking in for 30 seconds."))
         XCTAssertEqual(h.model.mode(for: 0), .auto)
         XCTAssertEqual(h.model.suspendedIntent?[0], .custom(rpm: 3000))
+    }
+
+    func testRevertSeenByAPollThatOverlapsAWriteIsStillRespected() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+
+        // The helper takes control back. The poll that first sees it is still waiting on the
+        // helper when a write for the other fan starts, so its snapshot can't be trusted.
+        h.control.dropControl(reason: "The app stopped checking in for 30 seconds.")
+        h.control.stateDelayNanoseconds = 80_000_000
+        h.control.writeDelayNanoseconds = 200_000_000
+        let overlappingPoll = Task { await h.model.refresh() }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        h.control.clearCalls()
+        h.model.setCustomSpeed(2500, for: 1, isFinal: true)
+        await overlappingPoll.value
+        XCTAssertTrue(h.model.isSending, "the poll came back while the write was in flight")
+        h.control.stateDelayNanoseconds = 0
+        await h.settle()
+        await h.model.refresh()
+        await h.settle()
+
+        XCTAssertEqual(h.model.notice, .reverted(reason: "The app stopped checking in for 30 seconds."))
+        XCTAssertFalse(h.control.targetCalls.contains { $0.fan == 0 }, "the reverted fan is not re-applied")
+        XCTAssertEqual(h.model.mode(for: 0), .auto)
+        XCTAssertEqual(h.model.suspendedIntent?[0], .custom(rpm: 3000))
+        XCTAssertTrue(h.control.forced.isEmpty, "the other fan is handed back too")
+    }
+
+    func testASpeedWaitingItsTurnIsNotSentOnceTheFailsafeTakesOver() async {
+        let h = Harness { $0.sliderThrottle = 0.15 }
+        await h.start()
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+
+        // A drag update is waiting out the throttle when the failsafe is noticed.
+        h.model.setCustomSpeed(3500, for: 0, isFinal: false)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        h.control.clearCalls()
+        h.control.dropControl(reason: "Your Mac reached 102 °C.", failsafe: true)
+        await h.model.refresh()
+        await h.settle()
+
+        XCTAssertTrue(h.control.targetCalls.isEmpty, "the stale speed is dropped, not sent to be refused")
+        XCTAssertNil(h.model.message)
+        XCTAssertEqual(h.model.notice, .failsafe(hottestCelsius: 70))
+        XCTAssertEqual(h.model.mode(for: 0), .auto)
+        XCTAssertFalse(h.model.isApplying(0))
     }
 
     func testBenignLossIsReapplied() async {
@@ -580,6 +750,63 @@ final class TemperaturePresentationTests: XCTestCase {
         XCTAssertEqual(Format.temperature(100, unit: .fahrenheit), "212°F")
         h.model.settings.readout = .both
         XCTAssertEqual(h.model.menuBarText, "\(Format.temperatureShort(66, unit: h.model.settings.unit)) 1.6k")
+    }
+}
+
+@MainActor
+final class MenuBarItemTests: XCTestCase {
+    private func key(_ text: String?, manual: Bool = false) -> MenuBarImage.Key {
+        MenuBarImage.Key(manual: manual, text: text, readout: text == nil ? .iconOnly : .temperature, unit: .celsius)
+    }
+
+    /// The menu bar adds its own margin around every item. Any margin inside the image makes
+    /// the gaps beside this item wider than the gaps between everyone else's.
+    func testTheImageIsExactlyAsWideAsItsGlyphAndReadout() {
+        let iconOnly = MenuBarImage.make(key(nil), textWidth: 0, thickness: 22)
+        XCTAssertEqual(iconOnly.size.width, MenuBarImage.glyphWidth)
+
+        let metrics = MenuBarImage.textMetrics(for: key("72°"))
+        XCTAssertEqual(metrics.actual, metrics.reserved, "two digits fit the reserved width exactly")
+        let withReadout = MenuBarImage.make(key("72°"), textWidth: metrics.reserved, thickness: 22)
+        XCTAssertEqual(withReadout.size.width, ceil(MenuBarImage.glyphWidth + MenuBarImage.spacing + metrics.actual))
+    }
+
+    func testOrdinaryReadingsNeverResizeTheItem() {
+        var slot = ReadoutSlot()
+        let now = Date()
+        var widths = Set<CGFloat>()
+        for (offset, text) in ["38°", "72°", "99°", "41°"].enumerated() {
+            for manual in [false, true] {
+                let metrics = MenuBarImage.textMetrics(for: key(text, manual: manual))
+                let width = slot.width(actual: metrics.actual, reserved: metrics.reserved, now: now.addingTimeInterval(Double(offset)))
+                widths.insert(MenuBarImage.make(key(text, manual: manual), textWidth: width, thickness: 22).size.width)
+            }
+        }
+        XCTAssertEqual(widths.count, 1)
+    }
+
+    func testAHotSpellWidensTheItemAndTheWidthComesBack() {
+        var slot = ReadoutSlot()
+        let start = Date()
+        let normal = MenuBarImage.textMetrics(for: key("72°"))
+        let hot = MenuBarImage.textMetrics(for: key("100°"))
+        XCTAssertGreaterThan(hot.actual, hot.reserved)
+
+        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: start), normal.reserved)
+        XCTAssertNil(slot.timeUntilShrink(now: start))
+
+        // Three digits: wider at once.
+        XCTAssertEqual(slot.width(actual: hot.actual, reserved: hot.reserved, now: start.addingTimeInterval(1)), hot.actual)
+
+        // Hovering around the boundary doesn't make the menu bar jiggle...
+        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: start.addingTimeInterval(5)), hot.actual)
+        XCTAssertEqual(slot.timeUntilShrink(now: start.addingTimeInterval(5)) ?? -1, ReadoutSlot.hold - 4, accuracy: 0.001)
+
+        // ...but once it has cooled for a while the extra width is given back, for good.
+        let later = start.addingTimeInterval(1 + ReadoutSlot.hold)
+        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: later), normal.reserved)
+        XCTAssertNil(slot.timeUntilShrink(now: later))
+        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: later.addingTimeInterval(600)), normal.reserved)
     }
 }
 
