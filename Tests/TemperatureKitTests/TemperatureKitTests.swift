@@ -389,6 +389,60 @@ final class TemperatureKitTests: XCTestCase {
         XCTAssertEqual(reader.allKeysCallCount, 1)
     }
 
+    // MARK: Well-Known-Only Reads
+
+    func testWellKnownOnlyReadsJustTheNamedSensorsAndKeepsTheSameHottest() {
+        let keys = ["Tp01", "TB0T", "TC0P", "TZZZ"]
+        let values: [String: SMCValue] = [
+            "Tp01": fltValue("Tp01", 60.0), // Performance Core 1 (well known on M1 Pro)
+            "TB0T": fltValue("TB0T", 33.0), // Battery (well known)
+            "TC0P": fltValue("TC0P", 90.0), // unknown on M1 Pro, and the hottest overall
+            "TZZZ": fltValue("TZZZ", 40.0), // unknown
+        ]
+        let reader = FakeSMCReader(keys: keys, values: values)
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro)
+
+        // The first call may be well-known-only too: discovery reads every key once.
+        XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: true).map(\.id), ["Tp01", "TB0T"])
+        XCTAssertEqual(reader.allKeysCallCount, 1)
+        XCTAssertEqual(reader.readCount(for: "TC0P"), 1)
+
+        let full = monitor.readTemperatures()
+        let known = monitor.readTemperatures(wellKnownOnly: true)
+        XCTAssertEqual(full.map(\.id), ["Tp01", "TB0T", "TC0P", "TZZZ"])
+        XCTAssertEqual(known.map(\.id), ["Tp01", "TB0T"])
+        XCTAssertEqual(reader.readCount(for: "TC0P"), 2, "the subset read skips unnamed sensors")
+        XCTAssertEqual(reader.readCount(for: "TZZZ"), 2)
+        XCTAssertEqual(reader.readCount(for: "Tp01"), 3)
+        XCTAssertEqual(reader.allKeysCallCount, 1)
+
+        // Hottest well-known (falling back to hottest of all), the rule the menu bar uses.
+        func hottest(_ readings: [TemperatureReading]) -> TemperatureReading? {
+            let named = readings.filter(\.isWellKnown)
+            return (named.isEmpty ? readings : named).max { $0.celsius < $1.celsius }
+        }
+        XCTAssertEqual(hottest(known), hottest(full))
+
+        // No named sensor readable right now: every sensor is read instead.
+        reader.setValue(nil, for: "Tp01")
+        reader.setValue(nil, for: "TB0T")
+        let fallback = monitor.readTemperatures(wellKnownOnly: true)
+        XCTAssertEqual(fallback.map(\.id), ["TC0P", "TZZZ"])
+        XCTAssertEqual(hottest(fallback), hottest(monitor.readTemperatures()))
+    }
+
+    func testWellKnownOnlyFallsBackToEverySensorWhenNoneIsNamed() {
+        let keys = ["TC0P", "TZZZ"]
+        let reader = FakeSMCReader(keys: keys, values: [
+            "TC0P": fltValue("TC0P", 50.0),
+            "TZZZ": fltValue("TZZZ", 40.0),
+        ])
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro)
+        XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: true).map(\.id), ["TC0P", "TZZZ"])
+        XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: true).map(\.id), ["TC0P", "TZZZ"])
+        XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: true), monitor.readTemperatures())
+    }
+
     // MARK: Empty SMC
 
     func testEmptySMCReturnsEmptyAndCachesEmptyDiscovery() {

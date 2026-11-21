@@ -70,21 +70,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isTerminating else { return .terminateNow }
         isTerminating = true
-        Task { @MainActor in
+        MainActor.assumeIsolated {
             let model = self.model
-            // Hand fans back, but never hang the quit for more than two seconds.
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { await model.prepareForQuit() }
-                group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000) }
-                await group.next()
-                group.cancelAll()
-            }
-            NSApp.reply(toApplicationShouldTerminate: true)
+            // Hand fans back, but never hang the quit for more than two seconds. Should the
+            // helper not answer in time, it still returns the fans to macOS once we're gone.
+            QuitSequence.run(
+                work: { await model.prepareForQuit() },
+                reply: { NSApp.reply(toApplicationShouldTerminate: true) }
+            )
         }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+    }
+}
+
+/// The quit-time hand-back, bounded by a deadline.
+///
+/// Neither side is awaited past the other: the work and the deadline run as separate tasks,
+/// and the reply goes out once, at whichever finishes first. (A task group would still wait
+/// for the work after the deadline, and XPC calls don't stop when cancelled.)
+@MainActor
+enum QuitSequence {
+    nonisolated static let deadline: TimeInterval = 2
+
+    static func run(
+        deadline: TimeInterval = QuitSequence.deadline,
+        work: @escaping @MainActor () async -> Void,
+        reply: @escaping @MainActor () -> Void
+    ) {
+        let once = Once(reply)
+        let timer = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(deadline))
+            once.fire()
+        }
+        Task { @MainActor in
+            await work()
+            timer.cancel()
+            once.fire()
+        }
+    }
+
+    @MainActor private final class Once {
+        private var action: (@MainActor () -> Void)?
+        init(_ action: @escaping @MainActor () -> Void) { self.action = action }
+
+        func fire() {
+            guard let action else { return }
+            self.action = nil
+            action()
+        }
     }
 }

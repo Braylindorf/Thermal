@@ -20,6 +20,8 @@ final class StatusItemController: NSObject {
     private var lastAutoClose: TimeInterval = 0
 
     private var renderedLabel: MenuBarImage.Key?
+    private var renderedTextWidth: CGFloat?
+    private var renderedSpoken: String?
     /// How much room the readout's text gets: steady through ordinary changes, wider while
     /// a reading needs it, and back to normal once it no longer does.
     private var readoutSlot = ReadoutSlot()
@@ -58,23 +60,32 @@ final class StatusItemController: NSObject {
         }
     }
 
-    /// `force` redraws even when what's shown hasn't changed, to give back extra width.
+    /// `force` re-measures even when what's shown hasn't changed, to give back extra width.
+    /// The image and the item's length are only replaced when they actually change.
     private func renderLabel(force: Bool = false) {
         let status = model.menuBarStatus
         let settings = model.settings
+        guard let button = statusItem.button else { return }
+        if status.spoken != renderedSpoken {
+            renderedSpoken = status.spoken
+            button.setAccessibilityValue(status.spoken)
+        }
         let key = MenuBarImage.Key(manual: status.manual, text: status.text, readout: settings.readout, unit: settings.unit)
-        guard force || key != renderedLabel, let button = statusItem.button else { return }
+        guard force || key != renderedLabel else { return }
         if key.readout != renderedLabel?.readout || key.unit != renderedLabel?.unit { readoutSlot.reset() }
-        renderedLabel = key
         let metrics = MenuBarImage.textMetrics(for: key)
         let textWidth = readoutSlot.width(actual: metrics.actual, reserved: metrics.reserved, now: Date())
-        let image = MenuBarImage.make(key, textWidth: textWidth, thickness: NSStatusBar.system.thickness)
-        button.image = image
-        statusItem.length = image.size.width
-        button.setAccessibilityValue(status.spoken)
+        if key != renderedLabel || textWidth != renderedTextWidth {
+            let image = MenuBarImage.make(key, textWidth: textWidth, thickness: NSStatusBar.system.thickness)
+            button.image = image
+            if statusItem.length != image.size.width { statusItem.length = image.size.width }
+        }
+        renderedLabel = key
+        renderedTextWidth = textWidth
 
         // The readout may not change again for a while, so come back when the extra width
-        // is due to be given up rather than waiting for the next change.
+        // is due to be given up rather than waiting for the next change. Only armed once the
+        // text fits again: while it is still too wide, the next change re-renders anyway.
         pendingShrink?.cancel()
         pendingShrink = nil
         if let wait = readoutSlot.timeUntilShrink(now: Date()) {
@@ -287,10 +298,13 @@ struct ReadoutSlot {
 
     private var extraWidth: CGFloat = 0
     private var lastNeeded: Date?
+    /// The latest text needed more than the reserved width.
+    private var oversized = false
 
     mutating func reset() {
         extraWidth = 0
         lastNeeded = nil
+        oversized = false
     }
 
     /// The width to draw with: never less than `reserved` or what the text needs right now.
@@ -298,15 +312,19 @@ struct ReadoutSlot {
         if actual > reserved {
             extraWidth = max(extraWidth, actual)
             lastNeeded = now
-        } else if let last = lastNeeded, now.timeIntervalSince(last) >= Self.hold {
-            reset()
+            oversized = true
+        } else {
+            oversized = false
+            if let last = lastNeeded, now.timeIntervalSince(last) >= Self.hold { reset() }
         }
         return max(actual, reserved, extraWidth)
     }
 
-    /// Seconds until held extra width is due to be given back, or nil if none is held.
+    /// Seconds until held extra width is due to be given back, or nil if there is nothing to
+    /// give back yet: none is held, or the latest text still needs it (re-measuring that text
+    /// would only push the deadline out again).
     func timeUntilShrink(now: Date) -> TimeInterval? {
-        guard let last = lastNeeded else { return nil }
+        guard let last = lastNeeded, !oversized else { return nil }
         return max(0, Self.hold - now.timeIntervalSince(last))
     }
 }
@@ -332,10 +350,12 @@ enum MenuBarImage {
         return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
     }
 
+    /// Built once: every render draws one of these.
+    private static let fanGlyph = symbol("fan")
+    private static let fanFillGlyph = symbol("fan.fill")
+
     /// Both glyphs share one box, so filling the fan in doesn't shift anything.
-    static var glyphWidth: CGFloat {
-        ceil(max(symbol("fan")?.size.width ?? 16, symbol("fan.fill")?.size.width ?? 16))
-    }
+    static let glyphWidth: CGFloat = ceil(max(fanGlyph?.size.width ?? 16, fanFillGlyph?.size.width ?? 16))
 
     /// What the text needs right now, and the width reserved for this readout's usual text.
     /// Both are zero when the item shows the icon only.
@@ -354,7 +374,7 @@ enum MenuBarImage {
     }
 
     static func make(_ key: Key, textWidth: CGFloat, thickness: CGFloat) -> NSImage {
-        let glyph = symbol(key.manual ? "fan.fill" : "fan")
+        let glyph = key.manual ? fanFillGlyph : fanGlyph
         let glyphWidth = glyphWidth
         let size = NSSize(width: itemWidth(textWidth: key.text == nil ? 0 : textWidth), height: thickness)
 

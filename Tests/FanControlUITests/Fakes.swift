@@ -28,14 +28,47 @@ final class FakeFans: FanMonitoring, @unchecked Sendable {
 }
 
 final class FakeTemperatures: TemperatureMonitoring, @unchecked Sendable {
-    var readings: [TemperatureReading] = [
+    private let lock = NSLock()
+    private var _readings: [TemperatureReading] = [
         TemperatureReading(id: "Tp01", name: "Performance Core 1", group: .cpu, celsius: 61, isWellKnown: true),
         TemperatureReading(id: "Tp02", name: "Performance Core 2", group: .cpu, celsius: 66, isWellKnown: true),
         TemperatureReading(id: "Tg01", name: "GPU Cluster 1", group: .gpu, celsius: 55, isWellKnown: true),
         TemperatureReading(id: "TB1T", name: "Battery 1", group: .battery, celsius: 31, isWellKnown: true),
         TemperatureReading(id: "Tx9Z", name: "Tx9Z", group: .other, celsius: 70, isWellKnown: false),
     ]
-    func readTemperatures() -> [TemperatureReading] { readings }
+    /// One entry per read: true for a well-known-only read.
+    private var _reads: [Bool] = []
+    private var _readDelay: TimeInterval = 0
+
+    private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
+
+    var readings: [TemperatureReading] { get { locked { _readings } } set { locked { _readings = newValue } } }
+    var reads: [Bool] { locked { _reads } }
+    var readDelay: TimeInterval { get { locked { _readDelay } } set { locked { _readDelay = newValue } } }
+    func clearReads() { locked { _reads = [] } }
+
+    /// Sets one sensor's value.
+    func set(_ id: String, _ celsius: Double) {
+        locked {
+            _readings = _readings.map {
+                $0.id == id ? TemperatureReading(id: $0.id, name: $0.name, group: $0.group, celsius: celsius, isWellKnown: $0.isWellKnown) : $0
+            }
+        }
+    }
+
+    func readTemperatures() -> [TemperatureReading] { readTemperatures(wellKnownOnly: false) }
+
+    /// Like `SMCTemperatureMonitor`: the well-known subset, or everything if none is well known.
+    func readTemperatures(wellKnownOnly: Bool) -> [TemperatureReading] {
+        let delay = readDelay
+        if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+        return locked {
+            _reads.append(wellKnownOnly)
+            guard wellKnownOnly else { return _readings }
+            let known = _readings.filter(\.isWellKnown)
+            return known.isEmpty ? _readings : known
+        }
+    }
 }
 
 final class FakeControl: FanControlService, @unchecked Sendable {

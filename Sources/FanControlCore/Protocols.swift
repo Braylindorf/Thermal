@@ -20,6 +20,18 @@ public protocol FanMonitoring: Sendable {
 public protocol TemperatureMonitoring: Sendable {
     /// Current readings, in a stable order (grouped, then by name). Never throws; returns [] if nothing is readable.
     func readTemperatures() -> [TemperatureReading]
+    /// With `wellKnownOnly`, reads just the sensors that have a known friendly name (the ones
+    /// the menu bar's "hottest" prefers), falling back to every sensor when none of them is
+    /// known or readable. The hottest reading of the result is always the same as the hottest
+    /// well-known reading of a full read. Without it, the same as `readTemperatures()`.
+    func readTemperatures(wellKnownOnly: Bool) -> [TemperatureReading]
+}
+
+extension TemperatureMonitoring {
+    /// Monitors that can't read a subset cheaply return the full read; that is always correct.
+    public func readTemperatures(wellKnownOnly: Bool) -> [TemperatureReading] {
+        readTemperatures()
+    }
 }
 
 // MARK: - Privileged control (goes through the root helper)

@@ -20,11 +20,23 @@ public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Send
         let isWellKnown: Bool
     }
 
+    /// The discovered sensors, plus the well-known ones on their own so a subset poll
+    /// doesn't have to filter the full list every time.
+    private struct SensorSet: Sendable {
+        let all: [DiscoveredSensor]
+        let wellKnown: [DiscoveredSensor]
+
+        init(_ all: [DiscoveredSensor]) {
+            self.all = all
+            self.wellKnown = all.filter(\.isWellKnown)
+        }
+    }
+
     private let reader: any SMCReading
     private let platform: HardwarePlatform
     private let lock = NSLock()
     /// `nil` until initial discovery runs; non-nil (possibly empty) thereafter.
-    private var cachedSensors: [DiscoveredSensor]?
+    private var cachedSensors: SensorSet?
 
     public convenience init(reader: any SMCReading) {
         self.init(reader: reader, platform: .current)
@@ -41,10 +53,26 @@ public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Send
     /// Never throws; returns `[]` if no readable sensors exist. Implausible readings
     /// at read time are omitted.
     public func readTemperatures() -> [TemperatureReading] {
-        if let existing = loadCachedSensors() {
-            return poll(sensors: existing)
+        readTemperatures(wellKnownOnly: false)
+    }
+
+    /// With `wellKnownOnly`, polls only sensors with a known friendly name (a handful, against
+    /// a couple of hundred on recent Macs). Falls back to polling every sensor when none is
+    /// well known or none of them is readable right now, so the hottest well-known reading
+    /// (or, failing that, the hottest reading) is the same as a full read's. Discovery, the
+    /// first time, still reads every key once.
+    public func readTemperatures(wellKnownOnly: Bool) -> [TemperatureReading] {
+        guard let existing = loadCachedSensors() else {
+            let initial = discoverAndReadInitial()
+            guard wellKnownOnly else { return initial }
+            let known = initial.filter(\.isWellKnown)
+            return known.isEmpty ? initial : known
         }
-        return discoverAndReadInitial()
+        if wellKnownOnly && !existing.wellKnown.isEmpty {
+            let known = poll(sensors: existing.wellKnown)
+            if !known.isEmpty { return known }
+        }
+        return poll(sensors: existing.all)
     }
 
     /// Re-enumerates SMC keys and rebuilds the cached sensor list on demand.
@@ -52,12 +80,12 @@ public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Send
         lock.lock()
         defer { lock.unlock() }
         let (sensors, _) = performDiscoveryUnlocked()
-        cachedSensors = sensors
+        cachedSensors = SensorSet(sensors)
     }
 
     // MARK: - Discovery & Filtering
 
-    private func loadCachedSensors() -> [DiscoveredSensor]? {
+    private func loadCachedSensors() -> SensorSet? {
         lock.lock()
         defer { lock.unlock() }
         return cachedSensors
@@ -67,10 +95,10 @@ public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Send
         lock.lock()
         if let existing = cachedSensors {
             lock.unlock()
-            return poll(sensors: existing)
+            return poll(sensors: existing.all)
         }
         let (sensors, initialReadings) = performDiscoveryUnlocked()
-        cachedSensors = sensors
+        cachedSensors = SensorSet(sensors)
         lock.unlock()
         return initialReadings
     }
