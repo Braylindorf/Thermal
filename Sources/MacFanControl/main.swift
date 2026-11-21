@@ -23,7 +23,7 @@ private func liveServices() -> AppServices {
         // One unprivileged, read-only SMC connection shared by fans and temperatures.
         let smc = try SMCConnection()
         return AppServices(
-            fans: SMCFanMonitor(reader: smc),
+            fans: SMCFanMonitor(reader: smc, readsTarget: false),
             temperatures: SMCTemperatureMonitor(reader: smc),
             control: control
         )

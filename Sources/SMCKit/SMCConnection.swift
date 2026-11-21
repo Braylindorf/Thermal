@@ -3,9 +3,17 @@ import IOKit
 import FanControlCore
 
 public final class SMCConnection: SMCReading, @unchecked Sendable {
+    typealias Exchange = (UnsafeRawBufferPointer, UnsafeMutableRawBufferPointer, inout Int) -> kern_return_t
+
+    private enum KeyInfo {
+        case available(size: UInt32, dataType: String)
+        case missing
+    }
+
     private let connection: io_connect_t
+    private let exchange: Exchange
     private let lock = NSLock()
-    private var keyInfoCache: [UInt32: (size: UInt32, dataType: String)] = [:]
+    private var keyInfoCache: [UInt32: KeyInfo] = [:]
 
     public init() throws {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
@@ -20,9 +28,20 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
             throw FanControlError.hardwareUnavailable("AppleSMC could not be opened (\(String(UInt32(bitPattern: result), radix: 16))).")
         }
         connection = opened
+        let handle = opened
+        exchange = { input, output, outputSize in
+            IOConnectCallStructMethod(handle, 2, input.baseAddress, input.count, output.baseAddress, &outputSize)
+        }
     }
 
-    deinit { IOServiceClose(connection) }
+    init(exchange: @escaping Exchange) {
+        connection = IO_OBJECT_NULL
+        self.exchange = exchange
+    }
+
+    deinit {
+        if connection != IO_OBJECT_NULL { IOServiceClose(connection) }
+    }
 
     public func readValue(_ key: String) -> SMCValue? {
         try? readRegister(key)
@@ -30,35 +49,46 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
 
     private func readRegister(_ key: String) throws -> SMCValue? {
         try lock.withLock {
-            guard let code = Self.fourCC(key) else { return nil }
+            guard let code = Self.fourCC(key),
+                  case let .available(size, dataType) = try keyInfo(code, key) else { return nil }
             do {
-                let info = try keyInfo(code, key)
-                let value = try request(.read, key: code, size: info.size)
-                return SMCValue(key: key, dataType: info.dataType,
-                                bytes: Array(value[Offset.bytes..<(Offset.bytes + Int(info.size))]))
-            } catch SMCIOError.firmware(0x84) {
-                return nil
-            } catch SMCIOError.transport(kIOReturnNotFound) {
+                let value = try request(.read, key: code, size: size)
+                return SMCValue(key: key, dataType: dataType,
+                                bytes: Array(value[Offset.bytes..<(Offset.bytes + Int(size))]))
+            } catch SMCIOError.firmware(0x84), SMCIOError.transport(kIOReturnNotFound) {
                 return nil
             }
         }
     }
 
-    /// A key's size and type never change while the machine is running, so they are
-    /// looked up once. This halves the IOKit calls of every repeated read, which matters
-    /// for an app that polls a few dozen sensors every couple of seconds. Call with the lock held.
-    private func keyInfo(_ code: UInt32, _ key: String) throws -> (size: UInt32, dataType: String) {
+    private func keyDataType(_ key: String) throws -> String? {
+        try lock.withLock {
+            guard let code = Self.fourCC(key),
+                  case let .available(_, dataType) = try keyInfo(code, key) else { return nil }
+            return dataType
+        }
+    }
+
+    /// The key table and its metadata are stable for this connection. Call with the lock held.
+    private func keyInfo(_ code: UInt32, _ key: String) throws -> KeyInfo {
         if let known = keyInfoCache[code] { return known }
-        let info = try request(.keyInfo, key: code)
+        let info: [UInt8]
+        do {
+            info = try request(.keyInfo, key: code)
+        } catch SMCIOError.firmware(0x84), SMCIOError.transport(kIOReturnNotFound) {
+            keyInfoCache[code] = .missing
+            return .missing
+        }
         let size = info.word(at: Offset.dataSize)
         guard (1...32).contains(size) else { throw SMCIOError.invalidSize(key) }
-        let entry = (size: size, dataType: Self.string(info.word(at: Offset.dataType)))
+        let entry = KeyInfo.available(size: size, dataType: Self.string(info.word(at: Offset.dataType)))
         keyInfoCache[code] = entry
         return entry
     }
 
     package func fanHardware() -> SMCFanHardware {
-        SMCFanHardware(reader: self, readRegister: readRegister, writeRegister: writeFanRegister)
+        SMCFanHardware(reader: self, keyDataType: keyDataType, readRegister: readRegister,
+                       writeRegister: writeFanRegister)
     }
 
     public func allKeys() -> [String] {
@@ -113,7 +143,7 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
         var outputSize = output.count
         let result = input.withUnsafeBytes { input in
             output.withUnsafeMutableBytes { output in
-                IOConnectCallStructMethod(connection, 2, input.baseAddress, input.count, output.baseAddress, &outputSize)
+                exchange(input, output, &outputSize)
             }
         }
         guard result == KERN_SUCCESS else { throw SMCIOError.transport(result) }

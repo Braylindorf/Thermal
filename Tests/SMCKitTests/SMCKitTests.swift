@@ -1,4 +1,5 @@
 import FanControlCore
+import IOKit
 @testable import SMCKit
 import XCTest
 
@@ -38,6 +39,61 @@ final class SMCKitTests: XCTestCase {
         XCTAssertNil(trio[2].targetRPM)
         smc.values.removeValue(forKey: "F1Mx")
         XCTAssertThrowsError(try monitor.readFans())
+    }
+
+    func testMonitorCanSkipTargetReads() throws {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 1)
+        smc.addFan(1, modeKey: "F1Md", mode: 0)
+
+        let fans = try SMCFanMonitor(reader: smc, readsTarget: false).readFans()
+        XCTAssertEqual(fans.map(\.targetRPM), [nil, nil])
+        XCTAssertEqual(fans.map(\.isForced), [true, false])
+        XCTAssertFalse(smc.reads.contains("F0Tg"))
+        XCTAssertFalse(smc.reads.contains("F1Tg"))
+
+        XCTAssertEqual(try SMCFanMonitor(reader: smc).readFans().map(\.targetRPM), [2000, 2000])
+        XCTAssertTrue(smc.reads.contains("F0Tg"))
+        XCTAssertTrue(smc.reads.contains("F1Tg"))
+    }
+
+    func testMissingKeyInfoIsQueriedOnlyOnce() {
+        for response in [(KERN_SUCCESS, UInt8(0x84)), (kIOReturnNotFound, 0)] {
+            let smc = FakeSMC()
+            let register = byte("F0md", 0)
+            let connection = smc.connection(for: register)
+            smc.keyInfoResponse = response
+
+            XCTAssertNil(connection.readValue(register.key))
+            XCTAssertNil(connection.readValue(register.key))
+            XCTAssertEqual(smc.commands, [9])
+        }
+    }
+
+    func testMissingReadResponseDoesNotCacheAbsence() {
+        for response in [(KERN_SUCCESS, UInt8(0x84)), (kIOReturnNotFound, 0)] {
+            let smc = FakeSMC()
+            let register = byte("F0Md", 0)
+            let connection = smc.connection(for: register)
+            smc.readResponse = response
+
+            XCTAssertNil(connection.readValue(register.key))
+            smc.readResponse = (KERN_SUCCESS, 0)
+            XCTAssertEqual(connection.readValue(register.key), register)
+            XCTAssertEqual(smc.commands, [9, 5, 5])
+        }
+    }
+
+    func testTransientKeyInfoErrorDoesNotCacheAbsence() {
+        let smc = FakeSMC()
+        let register = byte("F0Md", 0)
+        let connection = smc.connection(for: register)
+        smc.keyInfoResponse = (kIOReturnNotReady, 0)
+
+        XCTAssertNil(connection.readValue(register.key))
+        smc.keyInfoResponse = (KERN_SUCCESS, 0)
+        XCTAssertEqual(connection.readValue(register.key), register)
+        XCTAssertEqual(smc.commands, [9, 9, 5])
     }
 
     func testLowercaseDirectControlAndNoUnlockWrite() throws {
@@ -114,21 +170,46 @@ final class SMCKitTests: XCTestCase {
         XCTAssertThrowsError(try hardware.hold(0, rpm: 3500, checkSafety: {}))
     }
 
-    func testTemperatureScanPicksHottestAndRejectsUnreadableSample() {
+    func testTemperatureScanPrefiltersByTypeAndReadsInitiallyZeroSensor() {
         let smc = FakeSMC()
         smc.values = [
             "TC0P": float("TC0P", 65),
             "TG0P": SMCValue(key: "TG0P", dataType: "sp78", bytes: [96, 0]),
             "Tbad": byte("Tbad", 200),
             "Tnan": float("Tnan", .nan),
+            "Tzer": float("Tzer", 0),
             "Pbad": float("Pbad", 200)
         ]
         let hardware = smc.hardware()
         XCTAssertEqual(hardware.hottestCelsius(), 96)
+        XCTAssertEqual(smc.metadataReads.sorted(), ["TC0P", "TG0P", "Tbad", "Tnan", "Tzer"])
+        XCTAssertEqual(smc.reads.sorted(), ["TC0P", "TG0P", "Tnan", "Tzer"])
+
+        smc.reads.removeAll()
         smc.values.removeValue(forKey: "TG0P")
-        XCTAssertEqual(hardware.hottestCelsius(), 65)
-        smc.values["TC0P"] = float("TC0P", 0)
+        smc.values["Tzer"] = float("Tzer", 500)
+        XCTAssertEqual(hardware.hottestCelsius(), 500)
+        XCTAssertEqual(smc.metadataReads.count, 5)
+        XCTAssertEqual(smc.reads.sorted(), ["TC0P", "TG0P", "Tnan", "Tzer"])
+
+        smc.values.removeValue(forKey: "TC0P")
+        smc.values["Tzer"] = float("Tzer", -1)
         XCTAssertNil(hardware.hottestCelsius())
+    }
+
+    func testTemperatureScanRetriesUnreadableMetadataAndValues() {
+        let smc = FakeSMC()
+        smc.values = ["TC0P": float("TC0P", 65), "TG0P": float("TG0P", 95)]
+        smc.unreadableMetadata = ["TG0P"]
+        smc.unreadableValues = ["TC0P"]
+        let hardware = smc.hardware()
+
+        XCTAssertNil(hardware.hottestCelsius())
+        smc.unreadableValues.removeAll()
+        XCTAssertEqual(hardware.hottestCelsius(), 65)
+        smc.unreadableMetadata.removeAll()
+        XCTAssertEqual(hardware.hottestCelsius(), 95)
+        XCTAssertEqual(smc.metadataReads.sorted(), ["TC0P", "TG0P", "TG0P", "TG0P"])
     }
 }
 
@@ -144,10 +225,52 @@ private func float(_ key: String, _ value: Float) -> SMCValue {
 private final class FakeSMC: SMCReading, @unchecked Sendable {
     var values: [String: SMCValue] = [:]
     var events: [String] = []
+    var reads: [String] = []
+    var metadataReads: [String] = []
+    var unreadableValues: Set<String> = []
+    var unreadableMetadata: Set<String> = []
+    var commands: [UInt8] = []
+    var keyInfoResponse: (status: kern_return_t, firmware: UInt8) = (KERN_SUCCESS, 0)
+    var readResponse: (status: kern_return_t, firmware: UInt8) = (KERN_SUCCESS, 0)
     var beforeWrite: ((String, [UInt8]) throws -> Void)?
 
-    func readValue(_ key: String) -> SMCValue? { values[key] }
+    func readValue(_ key: String) -> SMCValue? {
+        reads.append(key)
+        return unreadableValues.contains(key) ? nil : values[key]
+    }
+
+    func keyDataType(_ key: String) throws -> String? {
+        metadataReads.append(key)
+        if unreadableMetadata.contains(key) { throw SMCIOError.shortResponse }
+        return values[key]?.dataType
+    }
+
     func allKeys() -> [String] { Array(values.keys) }
+
+    func connection(for register: SMCValue) -> SMCConnection {
+        SMCConnection { input, output, _ in
+            let command = input[42]
+            self.commands.append(command)
+            switch command {
+            case 9: // keyInfo
+                output[28] = UInt8(register.bytes.count)
+                for (index, byte) in register.dataType.utf8.reversed().enumerated() {
+                    output[32 + index] = byte
+                }
+                output[40] = self.keyInfoResponse.firmware
+                return self.keyInfoResponse.status
+            case 5: // read
+                for (index, byte) in register.bytes.enumerated() {
+                    output[48 + index] = byte
+                }
+                output[40] = self.readResponse.firmware
+                return self.readResponse.status
+            default:
+                XCTFail("Unexpected SMC command: \(command)")
+                return kIOReturnUnsupported
+            }
+        }
+    }
 
     func addFan(_ index: Int, modeKey: String, mode: UInt8) {
         let prefix = "F\(index)"
@@ -160,7 +283,7 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
     }
 
     func hardware() -> SMCFanHardware {
-        SMCFanHardware(reader: self, readRegister: readValue, writeRegister: { original, bytes in
+        SMCFanHardware(reader: self, keyDataType: keyDataType, readRegister: readValue, writeRegister: { original, bytes in
             let value = SMCValue(key: original.key, dataType: original.dataType, bytes: bytes)
             self.events.append("\(original.key)=\(Int(value.doubleValue!))")
             try self.beforeWrite?(original.key, bytes)

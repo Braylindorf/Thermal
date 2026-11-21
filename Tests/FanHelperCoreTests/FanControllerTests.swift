@@ -50,6 +50,76 @@ final class FanControllerTests: XCTestCase {
         XCTAssertTrue(smc.targets.isEmpty)
     }
 
+    func testFrequentTicksFollowCleanupHeldFansAndFailsafe() throws {
+        let smc = FakeHardware()
+        let clock = FakeClock()
+        let controller = FanController(hardware: smc, clock: { clock.now })
+        XCTAssertTrue(controller.needsFrequentTicks)
+
+        smc.failAuto = [0]
+        controller.start()
+        XCTAssertTrue(controller.needsFrequentTicks)
+        smc.failAuto = []
+        controller.tick()
+        XCTAssertFalse(controller.needsFrequentTicks)
+
+        _ = try controller.setTarget(0, rpm: 3200)
+        XCTAssertTrue(controller.needsFrequentTicks)
+        try controller.setAllAuto()
+        XCTAssertFalse(controller.needsFrequentTicks)
+
+        smc.hottest = FanSafetyLimits.thermalFailsafeCelsius
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3200))
+        XCTAssertTrue(controller.canExit)
+        XCTAssertTrue(controller.needsFrequentTicks)
+        smc.hottest = FanSafetyLimits.thermalResumeCelsius - 1
+        clock.now = 2
+        controller.tick()
+        XCTAssertFalse(controller.needsFrequentTicks)
+    }
+
+    func testTickAndStateShareRecentConfirmationUntilItExpires() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 3200)
+        controller.tick()
+        clock.now = 0.75
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3200])
+        XCTAssertEqual(smc.manualTargetReads, [0])
+
+        clock.now = 1
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3200])
+        XCTAssertEqual(smc.manualTargetReads, [0, 0])
+        clock.now = 1.25
+        controller.tick()
+        XCTAssertEqual(smc.manualTargetReads, [0, 0])
+    }
+
+    func testTargetWriteConfirmsFreshAndInvalidatesReadback() throws {
+        let (controller, smc, _) = fixture()
+        _ = try controller.setTarget(0, rpm: 3200)
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3200])
+        smc.afterHold = { [weak smc] _, _ in
+            XCTAssertEqual(smc?.manualTargetReads, [0, 0])
+        }
+
+        XCTAssertEqual(try controller.setTarget(0, rpm: 3400), 3400)
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3400])
+        XCTAssertEqual(smc.manualTargetReads, [0, 0, 0])
+    }
+
+    func testFreshConfirmationBlocksTargetWriteWhenRecoveryFails() throws {
+        let (controller, smc, _) = fixture()
+        _ = try controller.setTarget(0, rpm: 3200)
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3200])
+        smc.targets.removeValue(forKey: 0)
+        smc.failAuto = [0]
+
+        XCTAssertThrowsError(try controller.setTarget(1, rpm: 3400))
+        XCTAssertEqual(smc.events, ["hold 0 3200"])
+        XCTAssertEqual(controller.state().forcedTargets, [:])
+        XCTAssertTrue(controller.needsFrequentTicks)
+    }
+
     func testStartupDisconnectAndShutdownRestoreAllFansAndClearTestMode() throws {
         let smc = FakeHardware()
         smc.targets = [0: 3400, 1: 3900]
@@ -83,9 +153,12 @@ final class FanControllerTests: XCTestCase {
         _ = try controller.setTarget(0, rpm: 3400)
         _ = try controller.setTarget(1, rpm: 3500)
         smc.unlocked = true
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3400, 1: 3500])
+        smc.manualTargetReads.removeAll()
         try controller.setAuto(0)
         XCTAssertTrue(smc.unlocked)
         XCTAssertEqual(controller.state().forcedTargets, [1: 3500])
+        XCTAssertEqual(smc.manualTargetReads, [1])
         try controller.setAuto(1)
         XCTAssertFalse(smc.unlocked)
         XCTAssertTrue(controller.canExit)
@@ -271,6 +344,7 @@ private final class FakeHardware: FanHardware {
     var failRange = false
     var failAuto: Set<Int> = []
     var events: [String] = []
+    var manualTargetReads: [Int] = []
     var afterHold: ((Int, () throws -> Void) throws -> Void)?
 
     func count() throws -> Int { ranges.count }
@@ -280,7 +354,10 @@ private final class FakeHardware: FanHardware {
         return ranges[index]
     }
 
-    func manualTarget(_ index: Int) throws -> Int? { targets[index] }
+    func manualTarget(_ index: Int) throws -> Int? {
+        manualTargetReads.append(index)
+        return targets[index]
+    }
 
     func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws {
         try checkSafety()

@@ -5,15 +5,19 @@ import FanControlCore
 // separately serializes individual IOKit read and write requests.
 package final class SMCFanHardware {
     private let reader: any SMCReading
+    private let keyDataType: (String) throws -> String?
     private let readRegister: (String) throws -> SMCValue?
     private let writeRegister: (SMCValue, [UInt8]) throws -> Void
     private let pause: (TimeInterval) -> Void
-    private var temperatureKeys: [String]?
+    private var temperatureKeys: [String] = []
+    private var unclassifiedTemperatureKeys: [String]?
 
-    init(reader: any SMCReading, readRegister: @escaping (String) throws -> SMCValue?,
+    init(reader: any SMCReading, keyDataType: @escaping (String) throws -> String?,
+         readRegister: @escaping (String) throws -> SMCValue?,
          writeRegister: @escaping (SMCValue, [UInt8]) throws -> Void,
          pause: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) {
         self.reader = reader
+        self.keyDataType = keyDataType
         self.readRegister = readRegister
         self.writeRegister = writeRegister
         self.pause = pause
@@ -99,16 +103,34 @@ package final class SMCFanHardware {
     }
 
     package func hottestCelsius() -> Double? {
-        if temperatureKeys == nil {
-            let keys = reader.allKeys().filter { $0.utf8.count == 4 && $0.hasPrefix("T") }
-            if !keys.isEmpty { temperatureKeys = Array(Set(keys)) }
+        discoverTemperatureKeys()
+        var hottest: Double?
+        for key in temperatureKeys {
+            if let temperature = reader.readValue(key)?.doubleValue, temperature > (hottest ?? 0) {
+                // Count any positive finite reading, including an unexpectedly high one.
+                hottest = temperature
+            }
         }
-        return temperatureKeys?.compactMap { key -> Double? in
-            guard let value = reader.readValue(key), ["flt ", "sp78"].contains(value.dataType),
-                  let temperature = value.doubleValue, temperature > 0 else { return nil }
-            // Any positive high reading is conservatively treated as hot.
-            return temperature
-        }.max()
+        return hottest
+    }
+
+    private func discoverTemperatureKeys() {
+        if unclassifiedTemperatureKeys == nil {
+            let keys = reader.allKeys().filter { $0.utf8.count == 4 && $0.hasPrefix("T") }
+            if !keys.isEmpty { unclassifiedTemperatureKeys = Array(Set(keys)) }
+        }
+        guard let keys = unclassifiedTemperatureKeys, !keys.isEmpty else { return }
+        var retry: [String] = []
+        for key in keys {
+            do {
+                let type = try keyDataType(key)
+                if type == "flt " || type == "sp78" { temperatureKeys.append(key) }
+            } catch {
+                // Retry transient metadata failures at the next thermal check.
+                retry.append(key)
+            }
+        }
+        unclassifiedTemperatureKeys = retry
     }
 
     private func validateIndex(_ index: Int) throws {

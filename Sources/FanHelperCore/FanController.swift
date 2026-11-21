@@ -21,6 +21,7 @@ package final class FanController {
     private let clock: () -> TimeInterval
     private let logger = Logger(subsystem: FanControlIdentifiers.helperLabel, category: "control")
     private var targets: [Int: Int] = [:]
+    private var targetConfirmation: (checkedAt: TimeInterval, targets: [Int: Int])?
     private var cleanupPending = true
     private var lastCall: TimeInterval = 0
     private var lastThermalCheck = -Double.infinity
@@ -41,6 +42,7 @@ package final class FanController {
     }
 
     package var canExit: Bool { targets.isEmpty && !cleanupPending }
+    package var needsFrequentTicks: Bool { !canExit || thermalFailsafe }
 
     // Housekeeping reverts are logged but not reported to the app as the helper's own
     // decision: a leftover from a previous run, the app's own connection closing, or the
@@ -81,7 +83,7 @@ package final class FanController {
         }
         // Confirm previous targets before any further write. Never reassert
         // manual mode automatically if macOS reclaimed it.
-        _ = confirmedTargets()
+        _ = confirmedTargets(fresh: true)
         guard !cleanupPending else {
             throw FanControlError.rejected("The SMC fan state changed. Automatic recovery is pending.")
         }
@@ -102,6 +104,7 @@ package final class FanController {
 
         // Track the attempted fan even if the transport fails after applying
         // a write. An incomplete recovery can then report its actual readback.
+        targetConfirmation = nil
         targets[index] = applied
         do {
             try hardware.hold(index, rpm: applied) {
@@ -120,6 +123,7 @@ package final class FanController {
     package func setAuto(_ index: Int) throws {
         heartbeat()
         try validateIndex(index)
+        targetConfirmation = nil
         do {
             _ = try hardware.setAuto(index)
             targets.removeValue(forKey: index)
@@ -192,7 +196,14 @@ package final class FanController {
         }
     }
 
-    private func confirmedTargets() -> [Int: Int] {
+    private func confirmedTargets(fresh: Bool = false) -> [Int: Int] {
+        guard !targets.isEmpty else { return [:] }
+        let checkedAt = clock()
+        // Tick and state may share a recent successful check. Writes and cleanup
+        // bypass this cache. Thermal and watchdog checks run independently.
+        if !fresh, let targetConfirmation, checkedAt - targetConfirmation.checkedAt < 1 {
+            return targetConfirmation.targets
+        }
         var confirmed: [Int: Int] = [:]
         var unexpected = false
         for (index, expected) in targets {
@@ -211,8 +222,9 @@ package final class FanController {
         }
         if unexpected && !cleanupPending {
             automaticRevert("The SMC no longer confirmed the requested fan state.")
-            return cleanupPending ? confirmedTargets() : [:]
+            return cleanupPending ? confirmedTargets(fresh: true) : [:]
         }
+        if !cleanupPending { targetConfirmation = (checkedAt, confirmed) }
         return confirmed
     }
 
@@ -235,6 +247,7 @@ package final class FanController {
 
     @discardableResult
     private func restoreAutomatic() throws -> Bool {
+        targetConfirmation = nil
         cleanupPending = true
         var changed = !targets.isEmpty
         var firstError: Error?

@@ -2,8 +2,12 @@ import FanControlCore
 
 public struct SMCFanMonitor: FanMonitoring {
     private let reader: any SMCReading
+    private let readsTarget: Bool
 
-    public init(reader: any SMCReading) { self.reader = reader }
+    public init(reader: any SMCReading, readsTarget: Bool = true) {
+        self.reader = reader
+        self.readsTarget = readsTarget
+    }
 
     public func readFans() throws -> [FanReading] {
         let count = try fanCount(reader)
@@ -21,7 +25,7 @@ public struct SMCFanMonitor: FanMonitoring {
             default: name = "Fan \(index + 1)"
             }
             return FanReading(index: index, name: name, currentRPM: current, minRPM: minimum, maxRPM: maximum,
-                              targetRPM: reader.readValue(prefix + "Tg")?.doubleValue,
+                              targetRPM: readsTarget ? reader.readValue(prefix + "Tg")?.doubleValue : nil,
                               isForced: mode.map { $0 == 1 || $0 == 2 }
                                   ?? legacyMask.map { ($0 & (1 << index)) != 0 } ?? false)
         }

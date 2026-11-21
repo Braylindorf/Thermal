@@ -31,14 +31,25 @@ private func signalSources(_ stop: StopFlag, onStop: @escaping () -> Void) -> [D
 }
 
 private final class Daemon: NSObject, NSXPCListenerDelegate {
-    let queue = DispatchQueue(label: FanControlIdentifiers.helperLabel)
+    private let queue = DispatchQueue(label: FanControlIdentifiers.helperLabel)
     private let controller: FanController
     private let stop: StopFlag
     private var session: Session?
+    private lazy var timer = DispatchSource.makeTimerSource(queue: queue)
+    private var tickInterval: Int?
 
     init(controller: FanController, stop: StopFlag) {
         self.controller = controller
         self.stop = stop
+    }
+
+    func start() {
+        queue.sync {
+            controller.start()
+            timer.setEventHandler { [weak self] in self?.tick() }
+            updateTimer(checkExitSoon: true)
+            timer.resume()
+        }
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
@@ -71,6 +82,7 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
     func perform(_ client: Session, _ action: @escaping (FanController, () -> Bool) -> Void) {
         queue.async {
             guard self.session === client else { return }
+            defer { self.updateTimer() }
             guard !self.stop.isSet, !client.ended.isSet, Self.isConsoleUser(client.uid) else {
                 client.end()
                 return
@@ -87,19 +99,40 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
             self.controller.disconnected()
             self.session = nil
             client.connection?.invalidate()
+            self.updateTimer(checkExitSoon: self.controller.canExit)
         }
     }
 
-    func tick() {
+    private func tick() {
         if let session, !Self.isConsoleUser(session.uid) { session.end() }
         controller.tick()
         if controller.canExit && (session == nil || stop.isSet) { exit(EXIT_SUCCESS) }
+        updateTimer()
+    }
+
+    private func updateTimer(checkExitSoon: Bool = false) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if checkExitSoon {
+            // Give startup and disconnect the same short grace period to exit.
+            tickInterval = nil
+            timer.schedule(deadline: .now() + 2, leeway: .milliseconds(100))
+            return
+        }
+        let interval = controller.needsFrequentTicks ? 2 : 30
+        // Keep the current deadline on routine requests so they cannot delay
+        // watchdog or thermal checks.
+        guard interval != tickInterval else { return }
+        tickInterval = interval
+        let period = DispatchTimeInterval.seconds(interval)
+        timer.schedule(deadline: .now() + period, repeating: period,
+                       leeway: interval == 2 ? .milliseconds(100) : .seconds(5))
     }
 
     func shutdown() {
         queue.async {
             self.controller.shutdown()
             if self.controller.canExit { exit(EXIT_SUCCESS) }
+            self.updateTimer()
         }
     }
 }
@@ -217,15 +250,11 @@ private func run() throws {
 
     let daemon = Daemon(controller: controller, stop: stop)
     let signals = signalSources(stop, onStop: { daemon.shutdown() })
-    let timer = DispatchSource.makeTimerSource(queue: daemon.queue)
-    timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(100))
-    timer.setEventHandler { daemon.tick() }
     let listener = NSXPCListener(machServiceName: FanControlIdentifiers.helperMachServiceName)
     listener.delegate = daemon
-    daemon.queue.sync { controller.start() }
-    timer.resume()
+    daemon.start()
     listener.resume()
-    withExtendedLifetime((signals, timer, listener)) { dispatchMain() }
+    withExtendedLifetime((signals, listener, daemon)) { dispatchMain() }
 }
 
 do {

@@ -131,15 +131,16 @@ mkdir -p -- "${BUILD_DIR}"
 BUILD_DIR="$(cd -- "${BUILD_DIR}" && pwd -P)"
 APP_BUNDLE="${BUILD_DIR}/${APP_DISPLAY_NAME}.app"
 STAGING_BUNDLE="${BUILD_DIR}/.${APP_DISPLAY_NAME}.app.staging.$$"
+STAGING_DSYMS="${BUILD_DIR}/.${APP_DISPLAY_NAME}.dSYMs.staging.$$"
 
 cleanup_staging() {
-    rm -rf "${STAGING_BUNDLE}"
+    rm -rf "${STAGING_BUNDLE}" "${STAGING_DSYMS}"
 }
 trap cleanup_staging EXIT
 
-rm -rf "${STAGING_BUNDLE}"
+rm -rf "${STAGING_BUNDLE}" "${STAGING_DSYMS}"
 
-mkdir -p "${STAGING_BUNDLE}/Contents/MacOS" "${STAGING_BUNDLE}/Contents/Resources"
+mkdir -p "${STAGING_BUNDLE}/Contents/MacOS" "${STAGING_BUNDLE}/Contents/Resources" "${STAGING_DSYMS}"
 
 cp -p "${APP_BINARY}" "${STAGING_BUNDLE}/Contents/MacOS/${APP_EXECUTABLE}"
 cp -p "${HELPER_BINARY}" "${STAGING_BUNDLE}/Contents/MacOS/${HELPER_EXECUTABLE}"
@@ -167,6 +168,13 @@ printf 'APPL????' > "${STAGING_BUNDLE}/Contents/PkgInfo"
 
 plutil -lint "${STAGING_BUNDLE}/Contents/Info.plist" >/dev/null || die "bundled Info.plist failed plutil -lint"
 
+# Preserve debug symbols alongside the app and discard local symbols before signing.
+for executable in "${APP_EXECUTABLE}" "${HELPER_EXECUTABLE}"; do
+    staged_binary="${STAGING_BUNDLE}/Contents/MacOS/${executable}"
+    xcrun dsymutil "${staged_binary}" -o "${STAGING_DSYMS}/${executable}.dSYM"
+    xcrun strip -x "${staged_binary}"
+done
+
 # Ad-hoc code sign nested helper first, then the app bundle.
 printf 'Ad-hoc signing %s...\n' "${APP_DISPLAY_NAME}.app"
 codesign --force --sign - --identifier "${HELPER_IDENTIFIER}" --timestamp=none "${STAGING_BUNDLE}/Contents/MacOS/${HELPER_EXECUTABLE}"
@@ -178,5 +186,10 @@ mv "${STAGING_BUNDLE}" "${APP_BUNDLE}"
 
 # Verify the final bundle signature strictly.
 codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+
+for executable in "${APP_EXECUTABLE}" "${HELPER_EXECUTABLE}"; do
+    rm -rf "${BUILD_DIR}/${executable}.dSYM"
+    mv "${STAGING_DSYMS}/${executable}.dSYM" "${BUILD_DIR}/"
+done
 
 printf 'Built and verified: %s\n' "${APP_BUNDLE}"
