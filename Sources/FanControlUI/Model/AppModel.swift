@@ -458,8 +458,8 @@ public final class AppModel {
     /// Short text shown next to the menu bar icon, or nil for icon only.
     public var menuBarText: String? {
         var parts: [String] = []
-        if settings.readout.showsTemperature, let hot = Self.hottest(in: latestTemperatures) {
-            parts.append(Format.temperatureShort(hot.celsius, unit: settings.unit))
+        if settings.readout.showsTemperature, let shown = shownTemperature, shown.unit == settings.unit {
+            parts.append("\(shown.degrees)°")
         }
         if settings.readout.showsFanSpeed, let fastest = latestFans.map(\.currentRPM).max() {
             parts.append(Format.rpmCompact(fastest))
@@ -467,11 +467,35 @@ public final class AppModel {
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
+    /// The hottest temperature as the menu bar shows it, in whole degrees of the user's unit.
+    /// It moves only once the reading is a full degree away from what's shown, so a sensor
+    /// jittering around a rounding boundary (67.4, 68.6, 67.9...) doesn't change the text on
+    /// every poll. Each change makes AppKit redraw and re-snapshot the status item, which was
+    /// most of the app's remaining CPU while idle.
+    @ObservationIgnored private var shownTemperature: (unit: TemperatureUnit, degrees: Int)?
+
+    /// Whole degrees to show for `value`, keeping `previous` while `value` stays within a degree of it.
+    static func steadyDegrees(_ value: Double, previous: Int?) -> Int {
+        if let previous, abs(value - Double(previous)) < 1 { return previous }
+        return Int(value.rounded())
+    }
+
+    private func updateShownTemperature() {
+        guard let hot = Self.hottest(in: latestTemperatures) else {
+            shownTemperature = nil
+            return
+        }
+        let unit = settings.unit
+        let previous = shownTemperature?.unit == unit ? shownTemperature?.degrees : nil
+        shownTemperature = (unit, Self.steadyDegrees(Format.convert(hot.celsius, to: unit), previous: previous))
+    }
+
     private func updateMenuBarStatus() {
+        updateShownTemperature()
         let manual = controlAvailable ? !forcedTargets.isEmpty : latestFans.contains { $0.isForced }
         var spoken = [manual ? "Fans under manual control" : "Fans on automatic"]
-        if let hot = Self.hottest(in: latestTemperatures) {
-            spoken.append("hottest \(Format.temperatureSpoken(hot.celsius, unit: settings.unit))")
+        if let shown = shownTemperature {
+            spoken.append("hottest \(shown.degrees) degrees \(shown.unit == .celsius ? "Celsius" : "Fahrenheit")")
         }
         let status = MenuBarStatus(manual: manual, text: menuBarText, spoken: spoken.joined(separator: ", "))
         if status != menuBarStatus { menuBarStatus = status }

@@ -359,3 +359,39 @@ final class ReadoutSlotTests: XCTestCase {
         XCTAssertEqual(manual.size.width, automatic.size.width, "filling the fan in doesn't shift anything")
     }
 }
+
+@MainActor
+final class SteadyMenuBarTemperatureTests: XCTestCase {
+    func testSteadyDegreesHoldsWithinADegree() {
+        XCTAssertEqual(AppModel.steadyDegrees(67.6, previous: nil), 68)
+        XCTAssertEqual(AppModel.steadyDegrees(67.1, previous: 68), 68)
+        XCTAssertEqual(AppModel.steadyDegrees(68.9, previous: 68), 68)
+        XCTAssertEqual(AppModel.steadyDegrees(69.0, previous: 68), 69)
+        XCTAssertEqual(AppModel.steadyDegrees(66.4, previous: 68), 66)
+    }
+
+    func testJitterDoesNotChangeTheMenuBarText() async {
+        let h = Harness()
+        await h.start()
+        h.model.settings.unit = .celsius
+        h.model.settings.readout = .temperature
+        await h.settle()
+        XCTAssertEqual(h.model.menuBarText, "66°")
+
+        // A sensor wobbling across the 66/67 rounding boundary leaves the readout alone.
+        for value in [66.6, 65.6, 66.9, 65.2] {
+            h.temperatures.set("Tp02", value)
+            await h.model.refresh()
+            XCTAssertEqual(h.model.menuBarText, "66°", "at \(value)")
+        }
+        // A real move of a degree or more shows up at once.
+        h.temperatures.set("Tp02", 67.2)
+        await h.model.refresh()
+        XCTAssertEqual(h.model.menuBarText, "67°")
+        XCTAssertTrue(h.model.menuBarStatus.spoken.contains("hottest 67 degrees Celsius"))
+
+        // Switching unit starts afresh in the new unit.
+        h.model.settings.unit = .fahrenheit
+        XCTAssertEqual(h.model.menuBarText, Format.temperatureShort(67.2, unit: .fahrenheit))
+    }
+}

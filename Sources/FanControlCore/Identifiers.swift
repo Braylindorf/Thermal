@@ -24,11 +24,11 @@ public enum FanControlIdentifiers {
 
     /// The app's own version, shown in Settings. Keep it equal to `CFBundleShortVersionString`
     /// in `Support/Info.plist`; it is only read when the app runs without its bundle.
-    public static let appVersion = "1.0.1"
+    public static let appVersion = "1.0.2"
 
     /// Version compiled into both the app and the helper. If the installed helper
     /// reports a different value, the app offers to update it.
-    public static let helperVersion = "1.0.0"
+    public static let helperVersion = "1.0.1"
     /// Bumped only when the XPC interface changes incompatibly.
     public static let helperProtocolVersion = 1
 }
