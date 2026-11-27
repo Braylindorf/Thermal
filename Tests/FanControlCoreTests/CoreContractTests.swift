@@ -2,6 +2,20 @@ import XCTest
 @testable import FanControlCore
 
 final class CoreContractTests: XCTestCase {
+    func testMonitorsWithoutASubsetReadAnswerWellKnownOnlyWithTheFullRead() {
+        struct Plain: TemperatureMonitoring {
+            func readTemperatures() -> [TemperatureReading] {
+                [
+                    TemperatureReading(id: "Tp01", name: "Core", group: .cpu, celsius: 50, isWellKnown: true),
+                    TemperatureReading(id: "TZZZ", name: "TZZZ", group: .other, celsius: 60, isWellKnown: false),
+                ]
+            }
+        }
+        let monitor: any TemperatureMonitoring = Plain()
+        XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: true), monitor.readTemperatures())
+        XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: false), monitor.readTemperatures())
+    }
+
     func testFloatIsLittleEndian() {
         // 1200.0 as IEEE float = 0x44960000, stored little-endian.
         let v = SMCValue(key: "F0Ac", dataType: "flt ", bytes: [0x00, 0x00, 0x96, 0x44])

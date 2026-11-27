@@ -350,6 +350,9 @@ final class HeartbeatTests: XCTestCase {
             config.backgroundInterval = 2
         }
         await h.start()
+        // A readout on show polls at the background rate (icon only, idle, is slower still).
+        h.model.settings.readout = .temperature
+        await h.settle()
         XCTAssertEqual(h.model.pollInterval, 2)
         h.model.setPanelOpen(true)
         XCTAssertEqual(h.model.pollInterval, 1)
@@ -603,6 +606,10 @@ final class SetupTests: XCTestCase {
         XCTAssertEqual(h.model.setupStep, .notInstalled)
         XCTAssertFalse(h.model.controlAvailable)
         XCTAssertFalse(h.model.fans.isEmpty, "readouts work without the helper")
+        // Temperatures are only read once something shows them: here, the panel.
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
         XCTAssertFalse(h.model.temperatures.isEmpty)
 
         h.control.installError = .installCancelled
@@ -738,6 +745,9 @@ final class TemperaturePresentationTests: XCTestCase {
     func testHeadlineHiddenSensorsAndUnits() async {
         let h = Harness()
         await h.start()
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
         XCTAssertEqual(h.model.headlineTemperatures.map(\.group), [.cpu, .gpu, .battery])
         XCTAssertEqual(h.model.headlineTemperatures.first?.celsius, 66)
         XCTAssertEqual(h.model.hottest?.name, "Performance Core 2", "unnamed sensors don't drive the headline")

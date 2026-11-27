@@ -101,6 +101,10 @@ public struct ModelConfiguration: Sendable {
     public var foregroundInterval: TimeInterval = 1
     /// Poll interval while the panel is closed.
     public var backgroundInterval: TimeInterval = 2
+    /// Poll interval while nothing is on show and nothing needs the helper's attention: the
+    /// panel is closed, the menu bar shows the icon only, every fan is on Auto and no write is
+    /// pending. Never faster than `backgroundInterval`.
+    public var idleInterval: TimeInterval = 10
     /// Minimum gap between live speed updates sent while a slider is dragged.
     public var sliderThrottle: TimeInterval = 0.25
     /// How long inline messages stay.
@@ -109,11 +113,23 @@ public struct ModelConfiguration: Sendable {
     public var maxReapplies: Int = 3
     public var reapplyWindow: TimeInterval = 120
     public var sleeper: @Sendable (TimeInterval) async -> Void = { seconds in
-        try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+        let seconds = max(0, seconds)
+        try? await Task.sleep(
+            for: .seconds(seconds),
+            tolerance: .seconds(ModelConfiguration.sleepTolerance(for: seconds)),
+            clock: .continuous
+        )
     }
     public var now: @Sendable () -> Date = { Date() }
 
     public init() {}
+
+    /// Leeway the default sleeper gives macOS to coalesce its wakeup with others: 10%, at
+    /// most a second. On the heartbeat path (2.5 s) that is 0.25 s, well inside the helper's
+    /// `FanSafetyLimits.heartbeatInterval`.
+    static func sleepTolerance(for seconds: TimeInterval) -> TimeInterval {
+        min(max(0, seconds) * 0.1, 1)
+    }
 }
 
 /// The heart of the app: polls the hardware, keeps the user's intent per fan, talks to the
@@ -136,27 +152,45 @@ public final class AppModel {
     /// Fans as the panel shows them. Refreshed on every poll while the panel is open; while it's
     /// closed only structural changes (fans appearing, manual/automatic flips) are published, so
     /// a hidden panel never re-renders or animates. `latestFans` always has the newest reading.
-    public private(set) var fans: [FanReading] = []
+    public private(set) var fans: [FanReading] = [] {
+        didSet { if fans.map(\.isForced) != oldValue.map(\.isForced) { pollCadenceMayHaveChanged() } }
+    }
     public private(set) var fanReadError: String?
-    /// Temperatures as the panel shows them (same publishing rule as `fans`).
+    /// Temperatures as the panel shows them (same publishing rule as `fans`). Always from a
+    /// full read: the closed panel's well-known-only reads never land here.
     public private(set) var temperatures: [TemperatureReading] = []
     @ObservationIgnored public private(set) var latestFans: [FanReading] = []
+    /// The newest temperatures. While the panel is closed these are only the well-known
+    /// sensors (see `latestTemperaturesAreComplete`), which is all the menu bar and the
+    /// spoken status need: `hottest(in:)` gives the same answer for either.
     @ObservationIgnored public private(set) var latestTemperatures: [TemperatureReading] = []
+    /// False when `latestTemperatures` came from a well-known-only read.
+    @ObservationIgnored private var latestTemperaturesAreComplete = false
     /// nil until the first check completes.
     public private(set) var helperStatus: HelperStatus? {
-        didSet { updateMenuBarStatus() }
+        didSet {
+            updateMenuBarStatus()
+            pollCadenceMayHaveChanged()
+        }
     }
     public private(set) var helperState: HelperState?
     /// What the helper is holding (fan index → applied RPM). The source of truth for "applied".
     public private(set) var forcedTargets: [Int: Int] = [:] {
-        didSet { if forcedTargets != oldValue { updateMenuBarStatus() } }
+        didSet {
+            if forcedTargets != oldValue {
+                updateMenuBarStatus()
+                pollCadenceMayHaveChanged()
+            }
+        }
     }
     /// Everything the menu bar item shows. Assigned only when it actually changes.
     public private(set) var menuBarStatus = MenuBarStatus(manual: false, text: nil, spoken: "Fans on automatic")
 
     // MARK: What the user wants
 
-    public private(set) var intent: [Int: FanMode] = [:]
+    public private(set) var intent: [Int: FanMode] = [:] {
+        didSet { if intent != oldValue { pollCadenceMayHaveChanged() } }
+    }
     /// The preset the user just picked, from the click until the helper has answered for every
     /// fan. The picker shows it as "applying"; only `activePreset` ever means "applied".
     public private(set) var pendingPreset: FanPreset?
@@ -172,8 +206,9 @@ public final class AppModel {
             guard settings != oldValue else { return }
             coder.save(settings)
             updateMenuBarStatus()
+            if settings.readout != oldValue.readout { pollCadenceMayHaveChanged() }
             if settings.readout.showsTemperature && !oldValue.readout.showsTemperature {
-                Task { await self.refresh() }
+                requestRefresh()
             }
         }
     }
@@ -194,14 +229,19 @@ public final class AppModel {
 
     @ObservationIgnored private var started = false
     @ObservationIgnored private var pendingLaunchRestore = true
+    /// A poll is reading fans and temperatures. The helper call has its own single flight.
     @ObservationIgnored private var isRefreshing = false
+    /// The helper call (state or status) now running, shared by every poll that overlaps it,
+    /// so a slow helper neither holds back readings nor gets a second call queued behind it.
+    @ObservationIgnored private var helperRefreshTask: Task<Void, Never>?
     /// A reading is owed as soon as the write or refresh now running is out of the way.
     @ObservationIgnored private var refreshOwed = false
     @ObservationIgnored private var followUpRefresh: Task<Void, Never>?
     @ObservationIgnored private var isQuitting = false
     @ObservationIgnored private(set) var isAsleep = false
     @ObservationIgnored private var loopTask: Task<Void, Never>?
-    @ObservationIgnored private var hasReadTemperatures = false
+    /// The interval the poll loop is sleeping through right now (nil while it isn't sleeping).
+    @ObservationIgnored private var loopInterval: TimeInterval?
     @ObservationIgnored private var lastSeenRevertReason: String?
     @ObservationIgnored private var reapplyTimes: [Date] = []
     @ObservationIgnored private var messageTask: Task<Void, Never>?
@@ -231,7 +271,9 @@ public final class AppModel {
     /// Bumped around every write, so a state snapshot taken during a write isn't trusted.
     @ObservationIgnored private var controlGeneration = 0
     /// True while a write is queued or in flight.
-    public private(set) var isSending = false
+    public private(set) var isSending = false {
+        didSet { if isSending != oldValue { pollCadenceMayHaveChanged() } }
+    }
 
     public init(
         services: AppServices,
@@ -346,12 +388,29 @@ public final class AppModel {
     }
 
     public var pollInterval: TimeInterval {
-        var interval = isPanelOpen ? config.foregroundInterval : config.backgroundInterval
-        if anyFanForced || hasCustomIntent || isSending {
+        let needsHeartbeat = anyFanForced || hasCustomIntent || isSending
+        var interval: TimeInterval
+        if isPanelOpen {
+            interval = config.foregroundInterval
+        } else if !needsHeartbeat && settings.readout == .iconOnly {
+            // Nothing on show and nothing for the helper to hear about: poll rarely.
+            interval = max(config.idleInterval, config.backgroundInterval)
+        } else {
+            interval = config.backgroundInterval
+        }
+        if needsHeartbeat {
             // Heartbeat: comfortably inside the helper's requirement.
             interval = min(interval, FanSafetyLimits.heartbeatInterval / 2)
         }
         return interval
+    }
+
+    /// Restarts the poll loop when it is sleeping longer than it now should (the readout was
+    /// switched on, a fan became forced, a write started...), so the faster interval, and
+    /// with it the heartbeat, applies at once rather than after the current sleep.
+    private func pollCadenceMayHaveChanged() {
+        guard loopTask != nil, let current = loopInterval, pollInterval < current else { return }
+        startPolling()
     }
 
     // Temperatures
@@ -431,13 +490,17 @@ public final class AppModel {
 
     public func startPolling() {
         loopTask?.cancel()
+        loopInterval = nil
         loopTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 let interval = self.pollInterval
+                self.loopInterval = interval
                 await self.config.sleeper(interval)
                 if Task.isCancelled { return }
-                await self.refresh()
+                self.loopInterval = nil
+                // Don't wait for the helper: a slow reply must not delay the next reading.
+                await self.refresh(waitingForHelper: false)
             }
         }
     }
@@ -445,22 +508,34 @@ public final class AppModel {
     public func stopPolling() {
         loopTask?.cancel()
         loopTask = nil
+        loopInterval = nil
     }
 
     public func setPanelOpen(_ open: Bool) {
         guard open != isPanelOpen else { return }
         isPanelOpen = open
         if open {
+            // Shows what is already known at once; the full read follows straight away.
             publishReadings(force: true)
             loginItemState = loginItem.currentState()
-            guard started, !isAsleep else { return }
-            Task { await self.refresh() }
+            guard started, !isAsleep, !isQuitting else { return }
+            // Owed rather than started here, so a poll already running (a well-known-only one
+            // from while the panel was closed) is followed by a full read instead of skipped.
+            requestRefresh()
             startPolling() // pick up the faster interval now
         }
     }
 
     /// One poll: fans and temperatures off the main thread, plus the helper (the heartbeat).
+    /// Returns once the helper has answered too.
     public func refresh() async {
+        await refresh(waitingForHelper: true)
+    }
+
+    /// Readings are published as soon as they are in, whatever the helper is doing. The helper
+    /// call runs alongside them, at most one at a time: a poll that overlaps one already
+    /// running shares it rather than queueing a second.
+    private func refresh(waitingForHelper: Bool) async {
         guard !isAsleep else { return }
         // A write is with the helper. Reading now would queue behind it on the helper and
         // compete with it for the SMC, and the write itself is a heartbeat. Read once it's done.
@@ -470,21 +545,22 @@ public final class AppModel {
         }
         guard !isRefreshing else { return }
         isRefreshing = true
-        refreshOwed = false
-        defer {
-            isRefreshing = false
-            startOwedRefresh()
-        }
+        // A helper call already running may have started before the write that owes a
+        // reading, so that reading stays owed and runs once the call is through.
+        if helperRefreshTask == nil { refreshOwed = false }
 
         let fanService = services.fans
         let temperatureService = services.temperatures
-        let wantTemperatures = isPanelOpen || settings.readout.showsTemperature || !hasReadTemperatures
+        // Temperatures only when something shows them; discovery waits until then too. The
+        // closed panel's menu bar needs only the hottest well-known sensor.
+        let wantTemperatures = isPanelOpen || settings.readout.showsTemperature
+        let wellKnownOnly = !isPanelOpen
 
         let fanTask = Task.detached(priority: .utility) { () -> Result<[FanReading], Error> in
             Result { try fanService.readFans() }
         }
         let temperatureTask: Task<[TemperatureReading], Never>? = wantTemperatures
-            ? Task.detached(priority: .utility) { temperatureService.readTemperatures() }
+            ? Task.detached(priority: .utility) { temperatureService.readTemperatures(wellKnownOnly: wellKnownOnly) }
             : nil
 
         switch await fanTask.value {
@@ -498,14 +574,33 @@ public final class AppModel {
         }
         publishReadings(force: false)
 
-        await refreshHelper()
+        // The helper call (also the heartbeat) goes out once the fans are known (the launch
+        // restore and re-applying work from them) and runs alongside the temperature read.
+        let helperTask = helperRefreshTask ?? startHelperRefresh()
 
         if let temperatureTask {
             latestTemperatures = await temperatureTask.value
-            hasReadTemperatures = true
+            latestTemperaturesAreComplete = !wellKnownOnly
             publishReadings(force: false)
         }
         updateMenuBarStatus()
+        isRefreshing = false
+        // A reading owed meanwhile (the panel opened during a well-known-only read) needn't
+        // wait for the helper either.
+        startOwedRefresh()
+
+        if waitingForHelper { await helperTask.value }
+        startOwedRefresh()
+    }
+
+    private func startHelperRefresh() -> Task<Void, Never> {
+        let task = Task { [weak self] in
+            await self?.refreshHelper()
+            self?.helperRefreshTask = nil
+            self?.startOwedRefresh()
+        }
+        helperRefreshTask = task
+        return task
     }
 
     /// Asks for a reading now, or as soon as the write or refresh in progress is done.
@@ -532,9 +627,17 @@ public final class AppModel {
             || latestFans.map(\.minRPM) != fans.map(\.minRPM)
             || latestFans.map(\.maxRPM) != fans.map(\.maxRPM)
         if force || isPanelOpen || structural { fans = latestFans }
-        if force || isPanelOpen || (temperatures.isEmpty && !latestTemperatures.isEmpty)
-            || latestTemperatures.count != temperatures.count {
-            temperatures = latestTemperatures
+        if latestTemperaturesAreComplete {
+            if force || isPanelOpen || (temperatures.isEmpty && !latestTemperatures.isEmpty)
+                || latestTemperatures.count != temperatures.count {
+                temperatures = latestTemperatures
+            }
+        } else if (force || isPanelOpen) && !temperatures.isEmpty && !latestTemperatures.isEmpty {
+            // A well-known-only read is never shown as the whole list. Until the full read
+            // lands, the panel gets the last full list with these fresher values in it.
+            let fresh = Dictionary(latestTemperatures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let merged = temperatures.map { fresh[$0.id] ?? $0 }
+            if merged != temperatures { temperatures = merged }
         }
     }
 
@@ -1005,7 +1108,7 @@ public final class AppModel {
     /// Waits until every queued write has been sent and the reading that follows it is in.
     /// Used by tests.
     public func waitUntilIdle() async {
-        while let task = drainTask ?? followUpRefresh { await task.value }
+        while let task = drainTask ?? followUpRefresh ?? helperRefreshTask { await task.value }
     }
 
     // MARK: - Helpers

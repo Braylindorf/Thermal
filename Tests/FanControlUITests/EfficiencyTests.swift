@@ -1,0 +1,361 @@
+import XCTest
+import FanControlCore
+@testable import FanControlUI
+
+/// Runs the main actor's other work until `condition` holds (or `timeout` passes).
+@MainActor
+private func waitUntil(timeout: TimeInterval = 2, until condition: () -> Bool) async {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() && Date() < deadline { try? await Task.sleep(nanoseconds: 1_000_000) }
+}
+
+@MainActor
+final class TemperatureReadPathTests: XCTestCase {
+    func testIconOnlyReadsNoTemperaturesUntilSomethingShowsThem() async {
+        let h = Harness()
+        await h.start()
+        await h.model.refresh()
+        XCTAssertEqual(h.temperatures.reads, [], "icon only with the panel closed: no discovery, no reads")
+        XCTAssertTrue(h.model.temperatures.isEmpty)
+        XCTAssertNil(h.model.menuBarText)
+
+        h.model.settings.readout = .temperature
+        await h.settle()
+        XCTAssertEqual(h.temperatures.reads, [true], "the menu bar needs only the well-known sensors")
+        XCTAssertEqual(h.model.menuBarText, Format.temperatureShort(66, unit: h.model.settings.unit))
+    }
+
+    func testClosedPanelReadsWellKnownSensorsOnlyAndNeverPublishesThemAsTheList() async {
+        let h = Harness()
+        await h.start()
+        h.model.settings.readout = .temperature
+        await h.settle()
+        // The unnamed sensor is the hottest overall (70), but the menu bar prefers named ones.
+        XCTAssertEqual(h.model.latestTemperatures.count, 4)
+        XCTAssertEqual(h.model.menuBarText, Format.temperatureShort(66, unit: h.model.settings.unit))
+        XCTAssertTrue(h.model.menuBarStatus.spoken.contains("hottest"))
+        XCTAssertTrue(h.model.temperatures.isEmpty, "a subset is never the panel's list")
+
+        // Opening: the full list arrives, and a short one never shows.
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        XCTAssertTrue(h.model.temperatures.isEmpty)
+        await h.settle()
+        XCTAssertEqual(h.model.temperatures.count, 5)
+        XCTAssertEqual(h.temperatures.reads.last, false)
+
+        // Closed again: the menu bar stays fresh, the panel's list stays whole and untouched.
+        h.model.setPanelOpen(false)
+        h.temperatures.clearReads()
+        h.temperatures.set("Tp02", 80)
+        await h.model.refresh()
+        XCTAssertEqual(h.temperatures.reads, [true])
+        XCTAssertEqual(h.model.menuBarText, Format.temperatureShort(80, unit: h.model.settings.unit))
+        XCTAssertEqual(h.model.temperatures.count, 5)
+        XCTAssertEqual(h.model.temperatures.first { $0.id == "Tp02" }?.celsius, 66, "a hidden panel isn't re-rendered")
+
+        // Reopening shows the whole list at once with the fresher values in it, then a full read.
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        XCTAssertEqual(h.model.temperatures.count, 5)
+        XCTAssertEqual(h.model.temperatures.first { $0.id == "Tp02" }?.celsius, 80)
+        XCTAssertEqual(h.model.hottest?.celsius, 80)
+        await h.settle()
+        XCTAssertEqual(h.model.temperatures.count, 5)
+        XCTAssertEqual(h.temperatures.reads.last, false)
+    }
+
+    func testOpeningDuringAWellKnownReadEndsWithTheFullList() async {
+        let h = Harness()
+        await h.start()
+        h.model.settings.readout = .temperature
+        await h.settle()
+        h.temperatures.clearReads()
+        h.temperatures.readDelay = 0.05
+
+        let poll = Task { await h.model.refresh() }
+        try? await Task.sleep(nanoseconds: 10_000_000) // the well-known read is under way
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+
+        var counts = Set<Int>()
+        let deadline = Date().addingTimeInterval(2)
+        while h.temperatures.reads.count < 2 && Date() < deadline {
+            counts.insert(h.model.temperatures.count)
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        await poll.value
+        await h.settle()
+        counts.insert(h.model.temperatures.count)
+
+        XCTAssertEqual(h.temperatures.reads.first, true, "the read that was under way")
+        XCTAssertEqual(h.temperatures.reads.last, false, "followed by a full one")
+        XCTAssertTrue(counts.isSubset(of: [0, 5]), "the panel only ever saw the full list, got counts \(counts)")
+        XCTAssertEqual(h.model.temperatures.count, 5)
+    }
+}
+
+@MainActor
+final class PollCadenceTests: XCTestCase {
+    func testIdleIntervalOnlyWhenNothingIsShownOrPending() async {
+        let h = Harness { config in
+            config.foregroundInterval = 1
+            config.backgroundInterval = 4
+            config.idleInterval = 10
+        }
+        await h.start()
+        XCTAssertEqual(h.model.pollInterval, 10, "icon only, panel closed, every fan on Auto")
+        h.model.settings.readout = .fanSpeed
+        XCTAssertEqual(h.model.pollInterval, 4)
+        h.model.settings.readout = .iconOnly
+        XCTAssertEqual(h.model.pollInterval, 10)
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        XCTAssertEqual(h.model.pollInterval, 1)
+        h.model.setPanelOpen(false)
+        await h.settle()
+
+        let heartbeat = FanSafetyLimits.heartbeatInterval / 2
+        h.model.applyPreset(.silent)
+        XCTAssertTrue(h.model.isSending)
+        XCTAssertEqual(h.model.pollInterval, heartbeat, "a write is pending")
+        await h.settle()
+        XCTAssertEqual(h.model.pollInterval, heartbeat, "fans held: the heartbeat, never idle")
+
+        h.model.applyPreset(.auto)
+        await h.settle()
+        XCTAssertEqual(h.model.pollInterval, 10)
+
+        // Idle is never faster than the ordinary closed-panel rate.
+        let slow = Harness { config in
+            config.backgroundInterval = 30
+            config.idleInterval = 10
+        }
+        await slow.start()
+        XCTAssertEqual(slow.model.pollInterval, 30)
+    }
+
+    func testTheLoopPicksUpAFasterIntervalAtOnce() async {
+        let recorder = SleepRecorder()
+        let h = Harness { config in
+            config.foregroundInterval = 1
+            config.backgroundInterval = 2
+            config.idleInterval = 10
+            config.sleeper = { seconds in
+                recorder.record(seconds)
+                // Idle sleeps take "forever" (only a restart ends them); the others are quick.
+                try? await Task.sleep(nanoseconds: seconds >= 10 ? 30_000_000_000 : 2_000_000)
+            }
+        }
+        await h.model.start()
+        await waitUntil { recorder.intervals == [10] }
+        XCTAssertEqual(recorder.intervals, [10])
+
+        // Switching a readout on.
+        let started = Date()
+        h.model.settings.readout = .temperature
+        await waitUntil { recorder.intervals.contains(2) }
+        XCTAssertTrue(recorder.intervals.contains(2))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+
+        // Back to idle, then a fan is forced.
+        h.model.settings.readout = .iconOnly
+        await waitUntil { recorder.intervals.last == 10 }
+        XCTAssertEqual(recorder.intervals.last, 10)
+        let before = recorder.intervals.count
+        let forcedAt = Date()
+        h.model.applyPreset(.fullBlast)
+        await waitUntil { recorder.intervals.count > before + 3 }
+        XCTAssertLessThan(Date().timeIntervalSince(forcedAt), 1, "the idle sleep didn't hold the heartbeat back")
+        for interval in recorder.intervals.dropFirst(before) {
+            XCTAssertLessThanOrEqual(interval, FanSafetyLimits.heartbeatInterval / 2)
+        }
+        h.model.stopPolling()
+        await h.settle()
+    }
+
+    func testDefaultSleeperToleranceKeepsTheHeartbeatInsideTheLimit() {
+        let heartbeat = FanSafetyLimits.heartbeatInterval / 2
+        XCTAssertEqual(ModelConfiguration.sleepTolerance(for: heartbeat), heartbeat * 0.1, accuracy: 1e-9)
+        XCTAssertLessThan(heartbeat + ModelConfiguration.sleepTolerance(for: heartbeat), FanSafetyLimits.heartbeatInterval * 0.6)
+        XCTAssertEqual(ModelConfiguration.sleepTolerance(for: 10), 1, accuracy: 1e-9)
+        XCTAssertEqual(ModelConfiguration.sleepTolerance(for: 600), 1, accuracy: 1e-9, "capped")
+        XCTAssertEqual(ModelConfiguration.sleepTolerance(for: -1), 0)
+    }
+
+    func testDefaultSleeperSleepsAndStopsWhenCancelled() async {
+        let sleeper = ModelConfiguration().sleeper
+        let started = Date()
+        await sleeper(0.05)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.045)
+
+        let long = Task { await sleeper(30) }
+        long.cancel()
+        let cancelledAt = Date()
+        await long.value
+        XCTAssertLessThan(Date().timeIntervalSince(cancelledAt), 1)
+    }
+}
+
+@MainActor
+final class SlowHelperTests: XCTestCase {
+    func testReadingsArePublishedWithoutWaitingForASlowHelper() async {
+        let h = Harness()
+        await h.start()
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        h.control.clearCalls()
+        h.control.stateDelayNanoseconds = 400_000_000
+        h.temperatures.set("Tp02", 90)
+
+        let started = Date()
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { h.model.hottest?.celsius == 90 }
+        XCTAssertEqual(h.model.hottest?.celsius, 90)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.3, "published before the helper answered")
+        XCTAssertEqual(h.control.stateCallCount, 1)
+
+        // Another poll while the helper is still busy: new readings again, and no second call.
+        h.temperatures.set("Tp02", 95)
+        let second = Task { await h.model.refresh() }
+        await waitUntil { h.model.hottest?.celsius == 95 }
+        XCTAssertEqual(h.model.hottest?.celsius, 95)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.35)
+        XCTAssertEqual(h.control.stateCallCount, 1, "the overlapping poll shares the helper call")
+
+        await poll.value
+        await second.value
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.39, "refresh() still returns after the helper")
+        h.control.stateDelayNanoseconds = 0
+        await h.settle()
+    }
+
+    func testThePollLoopKeepsReadingWhileTheHelperIsSlow() async {
+        let h = Harness { config in
+            config.foregroundInterval = 0.005
+            config.sleeper = { seconds in try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+        }
+        await h.start()
+        h.control.stateDelayNanoseconds = 500_000_000
+        h.control.clearCalls()
+        h.temperatures.clearReads()
+        h.model.setPanelOpen(true) // starts the loop
+        await waitUntil { h.temperatures.reads.count >= 5 }
+        h.model.stopPolling()
+        XCTAssertGreaterThanOrEqual(h.temperatures.reads.count, 5, "the loop kept reading")
+        XCTAssertEqual(h.control.stateCallCount, 1, "one helper call at a time, none queued behind it")
+        h.control.stateDelayNanoseconds = 0
+        await h.settle()
+    }
+}
+
+@MainActor
+final class QuitSequenceTests: XCTestCase {
+    @MainActor private final class Replies {
+        var count = 0
+        var at: Date?
+        func record() {
+            count += 1
+            if at == nil { at = Date() }
+        }
+    }
+
+    @MainActor private final class Gate {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var isOpen = false
+        func wait() async {
+            if isOpen { return }
+            await withCheckedContinuation { continuation = $0 }
+        }
+        func open() {
+            isOpen = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    func testRepliesOnceAtTheDeadlineWhenTheHandBackHangs() async {
+        let replies = Replies()
+        let gate = Gate()
+        let started = Date()
+        QuitSequence.run(deadline: 0.1, work: { await gate.wait() }, reply: { replies.record() })
+        XCTAssertEqual(replies.count, 0)
+        await waitUntil { replies.count > 0 }
+        XCTAssertEqual(replies.count, 1)
+        let elapsed = (replies.at ?? .distantFuture).timeIntervalSince(started)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.09)
+        XCTAssertLessThan(elapsed, 1)
+
+        gate.open() // the hand-back finishes late
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(replies.count, 1, "a late finish doesn't reply again")
+    }
+
+    func testRepliesAsSoonAsTheHandBackFinishes() async {
+        let replies = Replies()
+        let started = Date()
+        QuitSequence.run(deadline: 0.3, work: {}, reply: { replies.record() })
+        await waitUntil { replies.count > 0 }
+        XCTAssertLessThan((replies.at ?? .distantFuture).timeIntervalSince(started), 0.2)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(replies.count, 1, "the deadline passing doesn't reply again")
+    }
+
+    func testAHelperThatDoesNotAnswerDoesNotHoldUpTheQuit() async {
+        let h = Harness()
+        await h.start()
+        h.model.applyPreset(.silent)
+        await h.settle()
+        h.control.writeDelayNanoseconds = 1_000_000_000 // setAllAuto takes a second
+
+        let replies = Replies()
+        let started = Date()
+        QuitSequence.run(deadline: 0.1, work: { await h.model.prepareForQuit() }, reply: { replies.record() })
+        await waitUntil { replies.count > 0 }
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertLessThan((replies.at ?? .distantFuture).timeIntervalSince(started), 0.5)
+        XCTAssertEqual(h.control.calls.last, .setAllAuto, "the hand-back was still attempted")
+    }
+}
+
+@MainActor
+final class ReadoutSlotTests: XCTestCase {
+    private func metrics(_ text: String) -> (actual: CGFloat, reserved: CGFloat) {
+        MenuBarImage.textMetrics(for: MenuBarImage.Key(manual: false, text: text, readout: .temperature, unit: .celsius))
+    }
+
+    func testAReadingThatStillNeedsTheExtraWidthNeverArmsTheShrink() {
+        var slot = ReadoutSlot()
+        let start = Date()
+        let hot = metrics("100°")
+        let normal = metrics("72°")
+
+        XCTAssertEqual(slot.width(actual: hot.actual, reserved: hot.reserved, now: start), hot.actual)
+        XCTAssertNil(slot.timeUntilShrink(now: start), "nothing to give back while the text needs it")
+
+        // Re-measuring the same hot reading (what the shrink timer used to do) doesn't arm it.
+        let later = start.addingTimeInterval(ReadoutSlot.hold + 0.1)
+        XCTAssertEqual(slot.width(actual: hot.actual, reserved: hot.reserved, now: later), hot.actual)
+        XCTAssertNil(slot.timeUntilShrink(now: later))
+
+        // Once the text fits, the hold counts from the last reading that needed the width...
+        let cooled = later.addingTimeInterval(5)
+        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: cooled), hot.actual)
+        XCTAssertEqual(slot.timeUntilShrink(now: cooled) ?? -1, ReadoutSlot.hold - 5, accuracy: 0.001)
+
+        // ...and the width is given back when it runs out.
+        let due = later.addingTimeInterval(ReadoutSlot.hold)
+        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: due), normal.reserved)
+        XCTAssertNil(slot.timeUntilShrink(now: due))
+    }
+
+    func testGlyphWidthIsStable() {
+        let first = MenuBarImage.glyphWidth
+        XCTAssertGreaterThan(first, 0)
+        XCTAssertEqual(MenuBarImage.glyphWidth, first)
+        let manual = MenuBarImage.make(.init(manual: true, text: nil, readout: .iconOnly, unit: .celsius), textWidth: 0, thickness: 22)
+        let automatic = MenuBarImage.make(.init(manual: false, text: nil, readout: .iconOnly, unit: .celsius), textWidth: 0, thickness: 22)
+        XCTAssertEqual(manual.size.width, automatic.size.width, "filling the fan in doesn't shift anything")
+    }
+}
