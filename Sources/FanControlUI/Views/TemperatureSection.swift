@@ -7,7 +7,12 @@ struct TemperatureSection: View {
     /// Stays true briefly while the glass panel glides shut so the sensor list fades cleanly
     /// behind the shrinking bottom edge instead of vanishing before the resize finishes.
     @State private var keepingListMounted = false
-    @State private var collapseTask: Task<Void, Never>?
+    /// Drives only the sensor list's fade so expanding fades in cleanly and collapsing fades out
+    /// slightly ahead of the bottom edge without ever animating layout positions.
+    @State private var listOpacity: Double = 0
+    /// Cached across collapse/expand so reopening opens directly to the measured height.
+    @State private var measuredListHeight: CGFloat?
+    @State private var transitionTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var unit: TemperatureUnit { model.settings.unit }
@@ -31,10 +36,13 @@ struct TemperatureSection: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Button(action: toggleExpanded) {
                         HStack(spacing: 6) {
+                            // Scoped `.animation(_:body:)` animates ONLY the rotation, never the
+                            // chevron's layout position when the surrounding VStack changes height.
                             Image(systemName: "chevron.right")
                                 .font(.caption2.weight(.semibold))
-                                .rotationEffect(.degrees(expanded ? 90 : 0))
-                                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: expanded)
+                                .animation(reduceMotion ? nil : .easeInOut(duration: GlassPanel.resizeDuration)) { view in
+                                    view.rotationEffect(.degrees(expanded ? 90 : 0))
+                                }
                             Text(expanded ? "Hide sensors" : "All sensors")
                             Text("\(model.visibleTemperatures.count)")
                                 .foregroundStyle(.supporting)
@@ -51,41 +59,65 @@ struct TemperatureSection: View {
                     .accessibilityValue("\(model.visibleTemperatures.count) sensors")
 
                     if keepingListMounted {
-                        SensorList(model: model)
+                        SensorList(model: model, measuredContentHeight: $measuredListHeight)
                             .padding(.top, 8)
-                            .opacity(expanded ? 1 : 0)
+                            // Keep the list at its natural height while collapsing so the 0-height
+                            // frame never crushes the ScrollView/checkbox or shifts its position.
+                            .fixedSize(horizontal: false, vertical: true)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: expanded ? 0.18 : 0.15)) { view in
+                                view.opacity(listOpacity)
+                            }
                             .allowsHitTesting(expanded)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: expanded)
                             .frame(height: expanded ? nil : 0, alignment: .top)
                     }
                 }
             }
         }
+        .onChange(of: model.visibleTemperatures.count) { _, _ in
+            if !keepingListMounted { measuredListHeight = nil }
+        }
         .onDisappear {
-            collapseTask?.cancel()
-            collapseTask = nil
-            if !expanded { keepingListMounted = false }
+            transitionTask?.cancel()
+            transitionTask = nil
+            if !expanded {
+                keepingListMounted = false
+                listOpacity = 0
+            }
         }
     }
 
     private func toggleExpanded() {
-        collapseTask?.cancel()
-        collapseTask = nil
+        transitionTask?.cancel()
+        transitionTask = nil
         if expanded {
             expanded = false
+            listOpacity = 0
             if reduceMotion {
                 keepingListMounted = false
             } else {
-                collapseTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(240))
+                let unmountDelayMs = Int((GlassPanel.resizeDuration * 1000).rounded()) + 30
+                transitionTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(unmountDelayMs))
                     guard !Task.isCancelled, !expanded else { return }
                     keepingListMounted = false
-                    collapseTask = nil
+                    transitionTask = nil
                 }
             }
         } else {
+            let wasMounted = keepingListMounted
             keepingListMounted = true
             expanded = true
+            if reduceMotion || wasMounted {
+                listOpacity = 1
+            } else {
+                listOpacity = 0
+                transitionTask = Task { @MainActor in
+                    await Task.yield()
+                    guard !Task.isCancelled, expanded else { return }
+                    listOpacity = 1
+                    transitionTask = nil
+                }
+            }
         }
     }
 }
@@ -122,7 +154,7 @@ struct HeadlineTile: View {
 
 struct SensorList: View {
     @Bindable var model: AppModel
-    @State private var measuredContentHeight: CGFloat?
+    @Binding var measuredContentHeight: CGFloat?
 
     private static let maxScrollHeight: CGFloat = 220
 
@@ -134,7 +166,7 @@ struct SensorList: View {
         }
         let groups = model.groupedTemperatures
         let rowCount = groups.reduce(0) { $0 + $1.readings.count }
-        let estimated = CGFloat(groups.count) * 26 + CGFloat(rowCount) * 18 + 20
+        let estimated = 20 + CGFloat(max(0, groups.count - 1)) * 10 + CGFloat(groups.count) * 14 + CGFloat(rowCount) * 18
         return min(max(estimated, 44), Self.maxScrollHeight)
     }
 

@@ -231,7 +231,13 @@ final class GlassPanel: NSPanel {
     private var maxGlassHeight: CGFloat?
     /// Latest height reported by the SwiftUI root view.
     private var desiredContentHeight: CGFloat?
+    /// Height the glass surface is currently settled at or animating toward.
+    private var targetGlassHeight: CGFloat = 200
+    /// Monotonic token so only the latest resize animation trims the window frame on completion.
+    private var resizeGeneration = 0
     private var hostingView: NSView!
+    private var surfaceView: NSView!
+    private var surfaceHeightConstraint: NSLayoutConstraint!
 
     convenience init<Content: View>(rootView: Content) {
         self.init { _ in rootView }
@@ -240,7 +246,7 @@ final class GlassPanel: NSPanel {
     init<Content: View>(makeRootView: (@escaping (CGFloat) -> Void) -> Content) {
         let room = Self.shadowRoom
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: Theme.panelWidth + room.left + room.right, height: 200),
+            contentRect: NSRect(x: 0, y: 0, width: Theme.panelWidth + room.left + room.right, height: 200 + room.top + room.bottom),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: true
@@ -262,19 +268,23 @@ final class GlassPanel: NSPanel {
         }
         let hosting = NSHostingView(rootView: rootView)
         hosting.translatesAutoresizingMaskIntoConstraints = false
-        // `GlassPanel` owns window resizing so height changes animate smoothly from `pinnedTop`
-        // rather than snapping via Auto Layout out of sync with SwiftUI content.
+        // `GlassPanel` owns sizing so height changes animate smoothly from `pinnedTop`
+        // inside a stable window frame rather than snapping or stuttering via window resizes.
         hosting.sizingOptions = [.intrinsicContentSize]
         hostingView = hosting
-        contentView = Self.glassSurface(around: hosting)
+        let assembled = Self.glassSurface(around: hosting, initialHeight: targetGlassHeight)
+        surfaceView = assembled.surface
+        surfaceHeightConstraint = assembled.heightConstraint
+        contentView = assembled.root
     }
 
     /// Liquid Glass on macOS 26 and later; the popover material before that.
     ///
-    /// The hosting view is pinned to the top edge of a flipped container rather than its bottom
-    /// edge, so growing or shrinking the glass sheet never shifts the header, presets, or fan
-    /// cards vertically while the bottom edge animates.
-    private static func glassSurface(around content: NSView) -> NSView {
+    /// Both the outer window container and the inner glass content holder are flipped and pinned
+    /// to their top edge, with the glass sheet's height driven by `heightConstraint`. Growing or
+    /// shrinking animates only that constraint inside a stable transparent window, keeping the
+    /// top edge, Liquid Glass material, and upper sections completely still at full refresh rate.
+    private static func glassSurface(around content: NSView, initialHeight: CGFloat) -> (root: NSView, surface: NSView, heightConstraint: NSLayoutConstraint) {
         let radius = Theme.panelRadius
         let holder = FlippedContainerView()
         holder.clipsToBounds = true
@@ -307,31 +317,38 @@ final class GlassPanel: NSPanel {
             effect.layer?.masksToBounds = true
             holder.translatesAutoresizingMaskIntoConstraints = false
             effect.addSubview(holder)
-            pin(holder, to: effect)
+            NSLayoutConstraint.activate([
+                holder.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+                holder.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+                holder.topAnchor.constraint(equalTo: effect.topAnchor),
+                holder.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+            ])
             surface = effect
         }
-        let root = NSView()
+        let root = FlippedContainerView()
+        root.wantsLayer = true
         surface.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(surface)
-        pin(surface, to: root, insets: shadowRoom)
-        return root
-    }
-
-    private static func pin(_ view: NSView, to container: NSView, insets: NSEdgeInsets = NSEdgeInsetsZero) {
+        let heightConstraint = surface.heightAnchor.constraint(equalToConstant: initialHeight)
         NSLayoutConstraint.activate([
-            view.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: insets.left),
-            view.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -insets.right),
-            view.topAnchor.constraint(equalTo: container.topAnchor, constant: insets.top),
-            view.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -insets.bottom),
+            surface.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: shadowRoom.left),
+            surface.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -shadowRoom.right),
+            surface.topAnchor.constraint(equalTo: root.topAnchor, constant: shadowRoom.top),
+            heightConstraint,
         ])
+        return (root, surface, heightConstraint)
     }
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    /// Current visual height of the glass sheet (used by tests and mid-animation checks).
+    var currentSurfaceHeight: CGFloat { surfaceView.frame.height }
+
     /// Opens with the glass under the menu bar item, left edges aligned, kept on screen.
     /// The window itself is larger than the glass by `shadowRoom` on every side.
     func show(below itemFrame: NSRect, on screen: NSScreen?) {
+        resizeGeneration += 1
         contentView?.layoutSubtreeIfNeeded()
         let room = Self.shadowRoom
         let glassWidth = Theme.panelWidth
@@ -348,33 +365,92 @@ final class GlassPanel: NSPanel {
         pinnedTop = top
 
         let measuredHeight = desiredContentHeight ?? max(hostingView.fittingSize.height, 200)
-        let glassHeight = min(measuredHeight, maxGlassHeight ?? measuredHeight)
-        let windowHeight = ceil(glassHeight + room.top + room.bottom)
+        let glassHeight = ceil(min(measuredHeight, maxGlassHeight ?? measuredHeight))
+        targetGlassHeight = glassHeight
+        let windowHeight = glassHeight + room.top + room.bottom
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0
+            self.surfaceHeightConstraint.animator().constant = glassHeight
+        }, completionHandler: nil)
+        surfaceHeightConstraint.constant = glassHeight
         setFrame(NSRect(x: x - room.left, y: top - windowHeight, width: windowWidth, height: windowHeight), display: false)
         contentView?.layoutSubtreeIfNeeded()
+        CATransaction.commit()
         makeKeyAndOrderFront(nil)
     }
 
-    /// Smoothly grows or shrinks the glass panel from `pinnedTop` when SwiftUI content changes height.
+    override func orderOut(_ sender: Any?) {
+        resizeGeneration += 1
+        super.orderOut(sender)
+    }
+
+    /// Smoothly grows or shrinks the glass sheet from `pinnedTop` when SwiftUI content changes
+    /// height, keeping the OS window frame stable throughout the animation so the glass never
+    /// stutters or shifts its top edge.
     func updateContentHeight(_ contentHeight: CGFloat, animated: Bool) {
         desiredContentHeight = contentHeight
         guard isVisible, let pinnedTop else { return }
         let room = Self.shadowRoom
-        let glassHeight = min(contentHeight, maxGlassHeight ?? contentHeight)
-        let targetHeight = ceil(glassHeight + room.top + room.bottom)
-        guard abs(frame.height - targetHeight) > 0.5 else { return }
+        let glassHeight = ceil(min(contentHeight, maxGlassHeight ?? contentHeight))
+        let targetWindowHeight = glassHeight + room.top + room.bottom
+        let needsSurfaceChange = abs(glassHeight - targetGlassHeight) > 0.5 || abs(surfaceHeightConstraint.constant - glassHeight) > 0.5
+        let needsWindowChange = abs(frame.height - targetWindowHeight) > 0.5
+        guard needsSurfaceChange || needsWindowChange else { return }
 
-        let targetFrame = NSRect(x: frame.minX, y: pinnedTop - targetHeight, width: frame.width, height: targetHeight)
-        let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        resizeGeneration += 1
+        let generation = resizeGeneration
+        targetGlassHeight = glassHeight
+
+        let shouldAnimate = animated && needsSurfaceChange && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if shouldAnimate {
-            NSAnimationContext.runAnimationGroup { context in
+            // Ensure the transparent window is already tall enough for the whole animation so
+            // AppKit never resizes the OS window mid-transition.
+            if targetWindowHeight > frame.height + 0.5 {
+                let currentVisibleHeight = surfaceView.frame.height
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                if currentVisibleHeight > 0 {
+                    surfaceHeightConstraint.constant = currentVisibleHeight
+                }
+                setFrame(NSRect(x: frame.minX, y: pinnedTop - targetWindowHeight, width: frame.width, height: targetWindowHeight), display: true)
+                contentView?.layoutSubtreeIfNeeded()
+                CATransaction.commit()
+            }
+
+            NSAnimationContext.runAnimationGroup({ context in
                 context.duration = Self.resizeDuration
                 context.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
                 context.allowsImplicitAnimation = true
-                self.animator().setFrame(targetFrame, display: true)
-            }
+                self.surfaceHeightConstraint.animator().constant = glassHeight
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.resizeGeneration == generation, self.isVisible,
+                          let pinnedTop = self.pinnedTop else { return }
+                    let finalWindowHeight = self.targetGlassHeight + room.top + room.bottom
+                    guard abs(self.frame.height - finalWindowHeight) > 0.5 else { return }
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.setFrame(
+                        NSRect(x: self.frame.minX, y: pinnedTop - finalWindowHeight, width: self.frame.width, height: finalWindowHeight),
+                        display: true
+                    )
+                    self.contentView?.layoutSubtreeIfNeeded()
+                    CATransaction.commit()
+                }
+            })
         } else {
-            setFrame(targetFrame, display: true)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0
+                self.surfaceHeightConstraint.animator().constant = glassHeight
+            }, completionHandler: nil)
+            surfaceHeightConstraint.constant = glassHeight
+            setFrame(NSRect(x: frame.minX, y: pinnedTop - targetWindowHeight, width: frame.width, height: targetWindowHeight), display: true)
+            contentView?.layoutSubtreeIfNeeded()
+            CATransaction.commit()
         }
     }
 

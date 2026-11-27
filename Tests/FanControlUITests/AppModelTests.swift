@@ -869,6 +869,44 @@ final class MenuBarItemTests: XCTestCase {
         panel.updateContentHeight(300, animated: false)
         XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
         XCTAssertEqual(panel.frame.height, 300 + room.top + room.bottom, accuracy: 0.001)
+        XCTAssertEqual(panel.currentSurfaceHeight, 300, accuracy: 0.5)
+
+        panel.orderOut(nil)
+    }
+
+    func testGlassPanelAnimatedResizeAndInterruptionSettleCleanly() async {
+        let panel = GlassPanel(makeRootView: { _ in EmptyView() })
+        let anchor = NSRect(x: 200, y: 945, width: 65, height: 37)
+        let room = GlassPanel.shadowRoom
+        let expectedTop = anchor.minY - GlassPanel.gap + room.top
+
+        panel.updateContentHeight(300, animated: false)
+        panel.show(below: anchor, on: nil)
+
+        // Animated expand: window grows once up front, top edge stays pinned, surface animates to 550.
+        panel.updateContentHeight(550, animated: true)
+        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
+        XCTAssertEqual(panel.frame.height, 550 + room.top + room.bottom, accuracy: 0.001)
+
+        // Interrupt mid-expand with a collapse back to 300.
+        try? await Task.sleep(for: .milliseconds(80))
+        panel.updateContentHeight(300, animated: true)
+        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
+
+        // Interrupt mid-collapse with an expand back to 550.
+        try? await Task.sleep(for: .milliseconds(80))
+        panel.updateContentHeight(550, animated: true)
+        try? await Task.sleep(for: .milliseconds(320))
+        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
+        XCTAssertEqual(panel.currentSurfaceHeight, 550, accuracy: 1.0)
+        XCTAssertEqual(panel.frame.height, 550 + room.top + room.bottom, accuracy: 1.0)
+
+        // Full animated collapse: window trims cleanly back to collapsed height after animation settles.
+        panel.updateContentHeight(300, animated: true)
+        try? await Task.sleep(for: .milliseconds(320))
+        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
+        XCTAssertEqual(panel.currentSurfaceHeight, 300, accuracy: 1.0)
+        XCTAssertEqual(panel.frame.height, 300 + room.top + room.bottom, accuracy: 1.0)
 
         panel.orderOut(nil)
     }
