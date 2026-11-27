@@ -1,11 +1,11 @@
 import SwiftUI
 
-/// A capsule segmented control with one glass lens that slides to the chosen option, the
-/// Liquid Glass segmented control: the track is painted on the panel, the lens sits on top
-/// of it, the chosen label takes the text colour and the others are muted.
+/// A capsule segmented control with one persistent Liquid Glass lens that glides smoothly
+/// between options on tap or drag.
 ///
-/// Everything here is ordinary SwiftUI drawing that only changes when the selection or a
-/// press changes, so an open panel costs nothing extra while it sits still.
+/// Keeping a single lens view in the hierarchy (rather than conditionally inserting and
+/// removing glass views per option) prevents double-glass flicker and popping when switching
+/// selections, and lets the lens track pointer drags continuously across the track.
 struct GlassSegmentedControl<Value: Hashable>: View {
     struct Option {
         let title: String
@@ -18,81 +18,210 @@ struct GlassSegmentedControl<Value: Hashable>: View {
     let selection: Value
     let onSelect: (Value) -> Void
 
-    @Namespace private var lens
+    @State private var segmentFrames: [Value: CGRect] = [:]
+    @State private var isInteracting = false
+    @State private var isDragging = false
+    @State private var dragLensX: CGFloat?
+    @State private var dragTarget: Value?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+
+    private let trackSpace = "GlassSegmentedTrack"
+
+    /// The option currently emphasized (follows a live drag, otherwise the committed selection).
+    private var activeValue: Value { dragTarget ?? selection }
+
+    private var trackFill: Color {
+        if contrast == .increased { return Color.primary.opacity(0.16) }
+        return Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.065)
+    }
+
+    private var trackBorder: Color {
+        if contrast == .increased { return Color.primary.opacity(0.4) }
+        return Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05)
+    }
+
+    private var lensMetrics: (x: CGFloat, width: CGFloat, height: CGFloat)? {
+        guard let selectedRect = segmentFrames[selection] else { return nil }
+        guard isDragging, let dragX = dragLensX,
+              let firstValue = options.first?.value,
+              let lastValue = options.last?.value,
+              let firstRect = segmentFrames[firstValue],
+              let lastRect = segmentFrames[lastValue],
+              lastRect.minX > firstRect.minX else {
+            return (selectedRect.minX, selectedRect.width, selectedRect.height)
+        }
+        let clampedX = min(max(dragX, firstRect.minX), lastRect.minX)
+        let progress = (clampedX - firstRect.minX) / (lastRect.minX - firstRect.minX)
+        let width = firstRect.width + (lastRect.width - firstRect.width) * progress
+        return (clampedX, width, selectedRect.height)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
             ForEach(options, id: \.value) { option in
-                let chosen = option.value == selection
+                let chosen = option.value == activeValue
                 Button {
-                    if !chosen { onSelect(option.value) }
+                    if option.value != selection { onSelect(option.value) }
                 } label: {
                     Text(option.title)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                         .padding(.horizontal, 12)
                         .frame(minHeight: Theme.pillSegmentHeight)
+                        .foregroundStyle(chosen ? AnyShapeStyle(.primary) : AnyShapeStyle(.supporting))
+                        .opacity(option.isEnabled ? 1 : 0.4)
+                        .contentShape(Capsule())
                         .background {
-                            if chosen {
-                                GlassLens().matchedGeometryEffect(id: "lens", in: lens)
+                            GeometryReader { proxy in
+                                Color.clear.preference(
+                                    key: SegmentFramePreference<Value>.self,
+                                    value: [option.value: proxy.frame(in: .named(trackSpace))]
+                                )
                             }
                         }
-                        .contentShape(Capsule())
                 }
-                .buttonStyle(GlassSegmentStyle(chosen: chosen))
+                .buttonStyle(.plain)
                 .disabled(!option.isEnabled)
                 .accessibilityLabel(option.title)
-                .accessibilityAddTraits(chosen ? .isSelected : [])
+                .accessibilityAddTraits(option.value == selection ? .isSelected : [])
             }
         }
+        .background(alignment: .leading) {
+            if let lens = lensMetrics {
+                GlassLens(isInteracting: isInteracting && !reduceMotion, width: lens.width, height: lens.height)
+                    .offset(x: lens.x)
+                    .allowsHitTesting(false)
+                    .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84), value: selection)
+                    .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84), value: isDragging)
+                    .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.78), value: isInteracting)
+            }
+        }
+        .coordinateSpace(name: trackSpace)
+        .onPreferenceChange(SegmentFramePreference<Value>.self) { frames in
+            if frames != segmentFrames { segmentFrames = frames }
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .named(trackSpace))
+                .onChanged { value in
+                    guard canInteract(at: value.startLocation) else { return }
+                    let pressedSelected = enabledOption(containing: value.startLocation) == selection
+                    if pressedSelected && !isInteracting { isInteracting = true }
+                    if abs(value.translation.width) > 4, canDragAcrossOptions {
+                        if !isInteracting { isInteracting = true }
+                        isDragging = true
+                        if let currentRect = segmentFrames[selection] {
+                            let targetX = value.location.x - currentRect.width / 2
+                            dragLensX = targetX
+                            dragTarget = nearestEnabledOption(toX: value.location.x)
+                        }
+                    }
+                }
+                .onEnded { value in
+                    let wasDragging = isDragging
+                    let finalTarget: Value? = wasDragging
+                        ? (dragTarget ?? nearestEnabledOption(toX: value.location.x))
+                        : enabledOption(containing: value.location)
+                    isInteracting = false
+                    isDragging = false
+                    dragLensX = nil
+                    dragTarget = nil
+                    if wasDragging, let finalTarget, finalTarget != selection {
+                        onSelect(finalTarget)
+                    }
+                }
+        )
         .padding(Theme.pillInset)
         .background {
-            Capsule().fill(Color.primary.opacity(contrast == .increased ? 0.14 : 0.07))
-        }
-        .overlay {
-            if contrast == .increased { Capsule().strokeBorder(Color.primary.opacity(0.4), lineWidth: 1) }
+            Capsule()
+                .fill(trackFill)
+                .overlay { Capsule().strokeBorder(trackBorder, lineWidth: contrast == .increased ? 1 : 0.5) }
         }
         .fixedSize()
-        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.8), value: selection)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: activeValue)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(label)
     }
+
+    private var canDragAcrossOptions: Bool {
+        options.filter(\.isEnabled).count > 1
+    }
+
+    private func canInteract(at point: CGPoint) -> Bool {
+        guard let hit = option(containing: point) else { return false }
+        return hit.isEnabled
+    }
+
+    private func option(containing point: CGPoint) -> Option? {
+        options.first { option in
+            guard let frame = segmentFrames[option.value] else { return false }
+            return frame.contains(point)
+        }
+    }
+
+    private func enabledOption(containing point: CGPoint) -> Value? {
+        guard let hit = option(containing: point), hit.isEnabled else { return nil }
+        return hit.value
+    }
+
+    private func nearestEnabledOption(toX x: CGFloat) -> Value? {
+        options
+            .filter(\.isEnabled)
+            .compactMap { option -> (Value, CGFloat)? in
+                guard let frame = segmentFrames[option.value] else { return nil }
+                return (option.value, abs(frame.midX - x))
+            }
+            .min { $0.1 < $1.1 }?
+            .0
+    }
 }
 
-/// The chosen option's lens: real Liquid Glass on macOS 26 and later, a raised capsule
-/// (what a native segmented control draws) before that.
+private struct SegmentFramePreference<Value: Hashable>: PreferenceKey {
+    static var defaultValue: [Value: CGRect] { [:] }
+    static func reduce(value: inout [Value: CGRect], nextValue: () -> [Value: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// The single persistent capsule lens: interactive Liquid Glass inside a `GlassEffectContainer`
+/// on macOS 26 and later, or a raised native-style capsule before that.
 private struct GlassLens: View {
+    let isInteracting: Bool
+    let width: CGFloat
+    let height: CGFloat
+
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         if #available(macOS 26.0, *) {
-            Color.clear
-                .glassEffect(.regular, in: .capsule)
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.12), radius: 1.5, y: 0.5)
+            GlassEffectContainer {
+                Color.clear
+                    .frame(width: width, height: height)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(colorScheme == .dark ? (isInteracting ? 0.34 : 0.2) : (isInteracting ? 0.7 : 0.45)),
+                                        Color.white.opacity(colorScheme == .dark ? 0.04 : 0.1),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.5
+                            )
+                    }
+                    .scaleEffect(x: isInteracting ? 1.04 : 1, y: isInteracting ? 1.06 : 1)
+            }
         } else {
             Capsule()
                 .fill(colorScheme == .dark ? Color.white.opacity(0.22) : Color.white)
                 .shadow(color: .black.opacity(0.15), radius: 1.5, y: 0.5)
+                .frame(width: width, height: height)
+                .scaleEffect(x: isInteracting ? 1.03 : 1, y: isInteracting ? 1.04 : 1)
         }
-    }
-}
-
-/// Glass grows when pressed; an option that isn't chosen dims and shrinks like a labelled
-/// button. Disabled options are flat and don't press; the control's help says why.
-private struct GlassSegmentStyle: ButtonStyle {
-    let chosen: Bool
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        let pressed = configuration.isPressed && isEnabled
-        configuration.label
-            .foregroundStyle(chosen ? AnyShapeStyle(.primary) : AnyShapeStyle(.supporting))
-            .opacity(isEnabled ? (pressed && !chosen ? 0.7 : 1) : 0.4)
-            .scaleEffect(reduceMotion || !pressed ? 1 : (chosen ? 1.06 : 0.97))
-            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.7), value: pressed)
     }
 }
 

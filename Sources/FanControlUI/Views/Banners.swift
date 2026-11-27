@@ -51,7 +51,6 @@ struct NoticeBanner: View {
                         Button("Restore My Speeds") { model.restoreSuspendedSettings() }
                             .controlSize(.small)
                             .disabled(!model.canRestoreSuspended)
-                            .help(model.canRestoreSuspended ? "Re-apply the speeds you had set" : "Available once your Mac cools below \(model.resumeTemperatureText)")
                     }
                 }
             }

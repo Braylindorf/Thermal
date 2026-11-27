@@ -12,7 +12,9 @@ import FanControlCore
 final class StatusItemController: NSObject {
     private let model: AppModel
     private let statusItem: NSStatusItem
-    private lazy var panel = GlassPanel(rootView: PanelView(model: model))
+    private lazy var panel = GlassPanel { onHeightChange in
+        PanelView(model: model, onContentHeightChange: onHeightChange)
+    }
 
     private var clickMonitor: Any?
     private var resignObserver: NSObjectProtocol?
@@ -78,7 +80,6 @@ final class StatusItemController: NSObject {
         if key != renderedLabel || textWidth != renderedTextWidth {
             let image = MenuBarImage.make(key, textWidth: textWidth, thickness: NSStatusBar.system.thickness)
             button.image = image
-            if statusItem.length != image.size.width { statusItem.length = image.size.width }
         }
         renderedLabel = key
         renderedTextWidth = textWidth
@@ -110,9 +111,9 @@ final class StatusItemController: NSObject {
     /// before that, and directly by the demo's open-at-launch hook.
     func open() {
         guard !panel.isVisible, let button = statusItem.button, let buttonWindow = button.window else { return }
-        let itemFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let anchorFrame = Self.anchorFrame(for: button, in: buttonWindow)
         let screen = buttonWindow.screen ?? NSScreen.main
-        panel.show(below: itemFrame, on: screen)
+        panel.show(below: anchorFrame, on: screen)
         if #unavailable(macOS 27.0) { button.highlight(true) }
         model.setPanelOpen(true)
         let openedAt = ProcessInfo.processInfo.systemUptime
@@ -155,6 +156,48 @@ final class StatusItemController: NSObject {
         if #unavailable(macOS 27.0) { statusItem.button?.highlight(false) }
         model.setPanelOpen(false)
     }
+
+    /// The screen rect of the status item's visual highlight pill.
+    ///
+    /// `NSStatusBarWindow` already includes AppKit's 8 pt horizontal margin around the image,
+    /// and on macOS 26+ the menu bar's capsule highlight pill extends to 10 pt on each side of
+    /// the image (2 pt past the window frame). Aligning the panel's left edge to this rect keeps
+    /// the dropdown glass flush with the highlight pill.
+    static func anchorFrame(for button: NSStatusBarButton, in buttonWindow: NSWindow) -> NSRect {
+        let buttonFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let isLiquidGlassMenuBar: Bool
+        if #available(macOS 26.0, *) { isLiquidGlassMenuBar = true } else { isLiquidGlassMenuBar = false }
+        return pillAlignedFrame(
+            windowFrame: buttonWindow.frame,
+            buttonFrame: buttonFrame,
+            imageWidth: button.image?.size.width,
+            isLiquidGlassMenuBar: isLiquidGlassMenuBar
+        )
+    }
+
+    static func pillAlignedFrame(
+        windowFrame: NSRect,
+        buttonFrame: NSRect,
+        imageWidth: CGFloat?,
+        isLiquidGlassMenuBar: Bool
+    ) -> NSRect {
+        var frame = windowFrame
+        if frame.height <= 0 || frame.width <= 0 {
+            frame = buttonFrame
+        } else {
+            frame.origin.y = min(frame.minY, buttonFrame.minY)
+        }
+        if isLiquidGlassMenuBar, let imageWidth {
+            let windowSidePadding = max(0, (frame.width - imageWidth) / 2)
+            let pillOutset = max(0, menuBarPillSidePadding - windowSidePadding)
+            frame = frame.insetBy(dx: -pillOutset, dy: 0)
+        }
+        return frame
+    }
+
+    /// Horizontal padding from the drawn template image to each edge of the macOS 26+ menu bar
+    /// highlight pill.
+    static let menuBarPillSidePadding: CGFloat = 10
 }
 
 @available(macOS 27.0, *)
@@ -168,12 +211,13 @@ extension StatusItemController: @MainActor NSStatusItemExpandedInterfaceDelegate
     }
 }
 
-/// A borderless panel holding one sheet of the system glass material. Its height follows
-/// the SwiftUI content through Auto Layout, in the same pass as the content, with the top
-/// edge held still.
+/// A borderless panel holding one sheet of the system glass material. Its content stays
+/// pinned to the top edge of the glass while the panel animates its height smoothly downward
+/// and upward as sections expand or collapse.
 final class GlassPanel: NSPanel {
-    static let gap: CGFloat = 6
+    static let gap: CGFloat = 5
     static let screenMargin: CGFloat = 8
+    static let resizeDuration: TimeInterval = 0.22
     /// Clear room around the glass. The glass casts its own soft shadow (about 20 pt above,
     /// 30 pt to the sides and 35 pt below); in a window the size of the glass that shadow is
     /// cut off square at the window's edge and shows as grey wedges outside the rounded
@@ -183,10 +227,20 @@ final class GlassPanel: NSPanel {
     var onCancel: (() -> Void)?
     /// The y of the top edge while open. Every resize keeps it.
     private var pinnedTop: CGFloat?
+    /// Maximum height the glass sheet may reach without running past the bottom of the screen.
+    private var maxGlassHeight: CGFloat?
+    /// Latest height reported by the SwiftUI root view.
+    private var desiredContentHeight: CGFloat?
+    private var hostingView: NSView!
 
-    init<Content: View>(rootView: Content) {
+    convenience init<Content: View>(rootView: Content) {
+        self.init { _ in rootView }
+    }
+
+    init<Content: View>(makeRootView: (@escaping (CGFloat) -> Void) -> Content) {
+        let room = Self.shadowRoom
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: Theme.panelWidth, height: 200),
+            contentRect: NSRect(x: 0, y: 0, width: Theme.panelWidth + room.left + room.right, height: 200),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: true
@@ -203,22 +257,43 @@ final class GlassPanel: NSPanel {
         animationBehavior = .utilityWindow
         collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary, .moveToActiveSpace]
 
+        let rootView = makeRootView { [weak self] height in
+            self?.updateContentHeight(height, animated: true)
+        }
         let hosting = NSHostingView(rootView: rootView)
         hosting.translatesAutoresizingMaskIntoConstraints = false
+        // `GlassPanel` owns window resizing so height changes animate smoothly from `pinnedTop`
+        // rather than snapping via Auto Layout out of sync with SwiftUI content.
+        hosting.sizingOptions = [.intrinsicContentSize]
+        hostingView = hosting
         contentView = Self.glassSurface(around: hosting)
     }
 
     /// Liquid Glass on macOS 26 and later; the popover material before that.
+    ///
+    /// The hosting view is pinned to the top edge of a flipped container rather than its bottom
+    /// edge, so growing or shrinking the glass sheet never shifts the header, presets, or fan
+    /// cards vertically while the bottom edge animates.
     private static func glassSurface(around content: NSView) -> NSView {
         let radius = Theme.panelRadius
+        let holder = FlippedContainerView()
+        holder.clipsToBounds = true
+        holder.wantsLayer = true
+        holder.layer?.cornerRadius = radius
+        holder.layer?.cornerCurve = .continuous
+        holder.layer?.masksToBounds = true
+        holder.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+            content.topAnchor.constraint(equalTo: holder.topAnchor),
+        ])
+
         let surface: NSView
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             glass.cornerRadius = radius
-            let holder = NSView()
-            holder.translatesAutoresizingMaskIntoConstraints = false
-            holder.addSubview(content)
-            pin(content, to: holder)
+            holder.autoresizingMask = [.width, .height]
             glass.contentView = holder
             surface = glass
         } else {
@@ -230,8 +305,9 @@ final class GlassPanel: NSPanel {
             effect.layer?.cornerRadius = radius
             effect.layer?.cornerCurve = .continuous
             effect.layer?.masksToBounds = true
-            effect.addSubview(content)
-            pin(content, to: effect)
+            holder.translatesAutoresizingMaskIntoConstraints = false
+            effect.addSubview(holder)
+            pin(holder, to: effect)
             surface = effect
         }
         let root = NSView()
@@ -257,17 +333,49 @@ final class GlassPanel: NSPanel {
     /// The window itself is larger than the glass by `shadowRoom` on every side.
     func show(below itemFrame: NSRect, on screen: NSScreen?) {
         contentView?.layoutSubtreeIfNeeded()
-        let size = contentView?.fittingSize ?? frame.size
         let room = Self.shadowRoom
-        let glassWidth = size.width - room.left - room.right
+        let glassWidth = Theme.panelWidth
+        let windowWidth = glassWidth + room.left + room.right
         var x = itemFrame.minX
+        let glassTop = itemFrame.minY - Self.gap
         if let visible = screen?.visibleFrame {
             x = min(max(x, visible.minX + Self.screenMargin), visible.maxX - Self.screenMargin - glassWidth)
+            maxGlassHeight = max(200, glassTop - (visible.minY + Self.screenMargin))
+        } else {
+            maxGlassHeight = nil
         }
-        let top = itemFrame.minY - Self.gap + room.top
+        let top = glassTop + room.top
         pinnedTop = top
-        setFrame(NSRect(x: x - room.left, y: top - size.height, width: size.width, height: size.height), display: false)
+
+        let measuredHeight = desiredContentHeight ?? max(hostingView.fittingSize.height, 200)
+        let glassHeight = min(measuredHeight, maxGlassHeight ?? measuredHeight)
+        let windowHeight = ceil(glassHeight + room.top + room.bottom)
+        setFrame(NSRect(x: x - room.left, y: top - windowHeight, width: windowWidth, height: windowHeight), display: false)
+        contentView?.layoutSubtreeIfNeeded()
         makeKeyAndOrderFront(nil)
+    }
+
+    /// Smoothly grows or shrinks the glass panel from `pinnedTop` when SwiftUI content changes height.
+    func updateContentHeight(_ contentHeight: CGFloat, animated: Bool) {
+        desiredContentHeight = contentHeight
+        guard isVisible, let pinnedTop else { return }
+        let room = Self.shadowRoom
+        let glassHeight = min(contentHeight, maxGlassHeight ?? contentHeight)
+        let targetHeight = ceil(glassHeight + room.top + room.bottom)
+        guard abs(frame.height - targetHeight) > 0.5 else { return }
+
+        let targetFrame = NSRect(x: frame.minX, y: pinnedTop - targetHeight, width: frame.width, height: targetHeight)
+        let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if shouldAnimate {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Self.resizeDuration
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
+                context.allowsImplicitAnimation = true
+                self.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            setFrame(targetFrame, display: true)
+        }
     }
 
     /// The shadow room may reach over the menu bar and past the screen's edges; only the
@@ -283,6 +391,10 @@ final class GlassPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
         onCancel?()
     }
+}
+
+private final class FlippedContainerView: NSView {
+    override var isFlipped: Bool { true }
 }
 
 /// The width given to the menu bar readout's text.

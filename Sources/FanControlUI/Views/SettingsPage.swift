@@ -93,7 +93,6 @@ struct SettingsPage: View {
                 }
                 .glassCapsuleButton()
                 .controlSize(.regular)
-                .help("Quit (⌘Q). Every fan goes back to macOS first.")
             }
         }
         .toggleStyle(.switch)

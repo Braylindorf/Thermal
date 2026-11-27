@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 import FanControlCore
 @testable import FanControlUI
@@ -817,6 +818,59 @@ final class MenuBarItemTests: XCTestCase {
         XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: later), normal.reserved)
         XCTAssertNil(slot.timeUntilShrink(now: later))
         XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: later.addingTimeInterval(600)), normal.reserved)
+    }
+
+    func testAnchorFrameAlignsFlushWithHighlightPill() {
+        // 45 pt image centered inside a 61 pt status bar window (8 pt margin each side):
+        // macOS 26+ pill extends 10 pt past the image on each side (2 pt past windowFrame).
+        let windowFrame = NSRect(x: 100, y: 945, width: 61, height: 37)
+        let buttonFrame = NSRect(x: 108, y: 952, width: 45, height: 22)
+        let liquidGlass = StatusItemController.pillAlignedFrame(
+            windowFrame: windowFrame, buttonFrame: buttonFrame, imageWidth: 45, isLiquidGlassMenuBar: true
+        )
+        XCTAssertEqual(liquidGlass.minX, 98, accuracy: 0.001, "flush with left edge of 10 pt highlight pill")
+        XCTAssertEqual(liquidGlass.width, 65, accuracy: 0.001)
+        XCTAssertEqual(liquidGlass.minY, 945, accuracy: 0.001, "anchors below the menu bar bottom edge")
+
+        // If the window already carries 10 pt on each side, no extra outset is added.
+        let wideWindow = NSRect(x: 98, y: 945, width: 65, height: 37)
+        let alreadyAligned = StatusItemController.pillAlignedFrame(
+            windowFrame: wideWindow, buttonFrame: buttonFrame, imageWidth: 45, isLiquidGlassMenuBar: true
+        )
+        XCTAssertEqual(alreadyAligned.minX, 98, accuracy: 0.001)
+        XCTAssertEqual(alreadyAligned.width, 65, accuracy: 0.001)
+
+        // Before macOS 26, aligns strictly to the status bar window frame.
+        let legacy = StatusItemController.pillAlignedFrame(
+            windowFrame: windowFrame, buttonFrame: buttonFrame, imageWidth: 45, isLiquidGlassMenuBar: false
+        )
+        XCTAssertEqual(legacy.minX, 100, accuracy: 0.001)
+        XCTAssertEqual(legacy.width, 61, accuracy: 0.001)
+    }
+
+    func testGlassPanelKeepsTopEdgePinnedWhenGrowingAndShrinking() {
+        let panel = GlassPanel(makeRootView: { _ in EmptyView() })
+        let anchor = NSRect(x: 200, y: 945, width: 65, height: 37)
+        panel.updateContentHeight(300, animated: false)
+        panel.show(below: anchor, on: nil)
+
+        let room = GlassPanel.shadowRoom
+        let expectedTop = anchor.minY - GlassPanel.gap + room.top
+        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
+        XCTAssertEqual(panel.frame.height, 300 + room.top + room.bottom, accuracy: 0.001)
+        XCTAssertEqual(panel.frame.minX, anchor.minX - room.left, accuracy: 0.001)
+
+        // Grow (e.g., expanding All Sensors): top edge stays locked, window grows downward.
+        panel.updateContentHeight(528, animated: false)
+        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
+        XCTAssertEqual(panel.frame.height, 528 + room.top + room.bottom, accuracy: 0.001)
+
+        // Shrink (e.g., closing All Sensors): top edge stays locked, window returns cleanly.
+        panel.updateContentHeight(300, animated: false)
+        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
+        XCTAssertEqual(panel.frame.height, 300 + room.top + room.bottom, accuracy: 0.001)
+
+        panel.orderOut(nil)
     }
 }
 

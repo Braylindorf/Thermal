@@ -62,7 +62,6 @@ struct PresetButton: View {
         }
         .buttonStyle(PresetButtonStyle(state: state))
         .disabled(disabledReason != nil)
-        .help(disabledReason ?? preset.explanation)
         .accessibilityLabel(preset.title)
         .accessibilityHint(disabledReason ?? preset.explanation)
         .accessibilityValue(state == .applying ? "Applying" : "")

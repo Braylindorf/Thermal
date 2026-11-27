@@ -92,7 +92,6 @@ struct FanCard: View {
         ) { custom in
             if custom { model.beginCustom(for: fan.index) } else { model.setMode(.auto, for: fan.index) }
         }
-        .help(customHelp)
         .accessibilityHint(customHelp)
     }
 
@@ -199,7 +198,6 @@ struct SpeedControl: View {
             .frame(height: Theme.speedBandHeight)
             // While too warm, only full speed is accepted, so there is nothing to drag to.
             .disabled(model.failsafeActive)
-            .help(model.failsafeActive ? "Lower speeds return once your Mac cools below \(model.resumeTemperatureText)." : "")
             .accessibilityLabel("\(fan.name) custom speed")
             .accessibilityValue("\(Format.rpm(requested)) rpm")
             .accessibilityAdjustableAction { direction in

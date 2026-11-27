@@ -5,6 +5,7 @@ import FanControlCore
 /// The window that opens from the menu bar icon.
 struct PanelView: View {
     @Bindable var model: AppModel
+    var onContentHeightChange: ((CGFloat) -> Void)? = nil
     @State private var showingSettings = false
 
     var body: some View {
@@ -16,8 +17,16 @@ struct PanelView: View {
             }
         }
         .frame(width: Theme.panelWidth)
-        // Report the ideal height so the panel grows and shrinks with its content.
+        // Report the ideal height so the panel grows and shrinks smoothly with its content.
         .fixedSize(horizontal: false, vertical: true)
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: PanelContentHeightKey.self, value: proxy.size.height)
+            }
+        }
+        .onPreferenceChange(PanelContentHeightKey.self) { height in
+            if height > 0 { onContentHeightChange?(height) }
+        }
         .background {
             // Keyboard shortcuts that work anywhere in the panel.
             Group {
@@ -28,6 +37,13 @@ struct PanelView: View {
             .accessibilityHidden(true)
             .allowsHitTesting(false)
         }
+    }
+}
+
+private struct PanelContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
@@ -93,7 +109,6 @@ struct PanelHeader: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .help("Settings (⌘,)")
             .accessibilityLabel("Settings")
         }
     }
