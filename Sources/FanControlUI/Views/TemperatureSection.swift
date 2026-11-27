@@ -4,18 +4,35 @@ import FanControlCore
 struct TemperatureSection: View {
     @Bindable var model: AppModel
     @State private var expanded = false
-    /// Stays true briefly while the glass panel glides shut so the sensor list fades cleanly
-    /// behind the shrinking bottom edge instead of vanishing before the resize finishes.
+    /// Stays true until the collapse animation finishes so `SensorList` remains visible right up
+    /// to the closing bottom edge of the panel and is unmounted cleanly once collapsed.
     @State private var keepingListMounted = false
-    /// Drives only the sensor list's fade so expanding fades in cleanly and collapsing fades out
-    /// slightly ahead of the bottom edge without ever animating layout positions.
-    @State private var listOpacity: Double = 0
-    /// Cached across collapse/expand so reopening opens directly to the measured height.
+    /// Cached across collapse/expand so reopening opens straight to the measured height.
     @State private var measuredListHeight: CGFloat?
-    @State private var transitionTask: Task<Void, Never>?
+    /// Full height of the disclosure body (8 pt top gap + `SensorList`) so the container can
+    /// animate `0 <-> disclosureHeight` while keeping `SensorList` pinned to its top edge.
+    @State private var measuredDisclosureHeight: CGFloat?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var unit: TemperatureUnit { model.settings.unit }
+
+    private var disclosureHeight: CGFloat {
+        if let measuredDisclosureHeight, measuredDisclosureHeight > 0 {
+            return measuredDisclosureHeight
+        }
+        return estimatedDisclosureHeight
+    }
+
+    private var estimatedDisclosureHeight: CGFloat {
+        let groups = model.groupedTemperatures
+        let rowCount = groups.reduce(0) { $0 + $1.readings.count }
+        let scrollHeight = min(
+            max(20 + CGFloat(max(0, groups.count - 1)) * 10 + CGFloat(groups.count) * 14 + CGFloat(rowCount) * 18, 44),
+            SensorList.maxScrollHeight
+        )
+        let toggleExtra: CGFloat = model.hiddenSensorCount > 0 ? 29 : 0
+        return 8 + scrollHeight + toggleExtra
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -36,13 +53,9 @@ struct TemperatureSection: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Button(action: toggleExpanded) {
                         HStack(spacing: 6) {
-                            // Scoped `.animation(_:body:)` animates ONLY the rotation, never the
-                            // chevron's layout position when the surrounding VStack changes height.
                             Image(systemName: "chevron.right")
                                 .font(.caption2.weight(.semibold))
-                                .animation(reduceMotion ? nil : .easeInOut(duration: GlassPanel.resizeDuration)) { view in
-                                    view.rotationEffect(.degrees(expanded ? 90 : 0))
-                                }
+                                .rotationEffect(.degrees(expanded ? 90 : 0))
                             Text(expanded ? "Hide sensors" : "All sensors")
                             Text("\(model.visibleTemperatures.count)")
                                 .foregroundStyle(.supporting)
@@ -58,65 +71,63 @@ struct TemperatureSection: View {
                     .accessibilityLabel(expanded ? "Hide all sensors" : "Show all sensors")
                     .accessibilityValue("\(model.visibleTemperatures.count) sensors")
 
-                    if keepingListMounted {
-                        SensorList(model: model, measuredContentHeight: $measuredListHeight)
-                            .padding(.top, 8)
-                            // Keep the list at its natural height while collapsing so the 0-height
-                            // frame never crushes the ScrollView/checkbox or shifts its position.
-                            .fixedSize(horizontal: false, vertical: true)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: expanded ? 0.18 : 0.15)) { view in
-                                view.opacity(listOpacity)
+                    // Animating the container height `0 <-> disclosureHeight` while keeping the
+                    // sensor list top-aligned at its natural height inside an overlay reveals and
+                    // masks the list in lockstep with the surrounding Liquid Glass sheet.
+                    Color.clear
+                        .frame(height: expanded ? disclosureHeight : 0)
+                        .overlay(alignment: .top) {
+                            if keepingListMounted {
+                                SensorList(model: model, measuredContentHeight: $measuredListHeight)
+                                    .padding(.top, 8)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .background {
+                                        GeometryReader { proxy in
+                                            Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
+                                                if height > 0 { measuredDisclosureHeight = height }
+                                            }
+                                        }
+                                    }
+                                    .allowsHitTesting(expanded)
                             }
-                            .allowsHitTesting(expanded)
-                            .frame(height: expanded ? nil : 0, alignment: .top)
-                    }
+                        }
+                        .clipped()
                 }
             }
         }
         .onChange(of: model.visibleTemperatures.count) { _, _ in
-            if !keepingListMounted { measuredListHeight = nil }
+            if !keepingListMounted {
+                measuredListHeight = nil
+                measuredDisclosureHeight = nil
+            }
         }
         .onDisappear {
-            transitionTask?.cancel()
-            transitionTask = nil
-            if !expanded {
-                keepingListMounted = false
-                listOpacity = 0
-            }
+            if !expanded { keepingListMounted = false }
         }
     }
 
     private func toggleExpanded() {
-        transitionTask?.cancel()
-        transitionTask = nil
+        let animation: Animation? = reduceMotion ? nil : .snappy(duration: GlassPanel.resizeDuration, extraBounce: 0)
         if expanded {
-            expanded = false
-            listOpacity = 0
-            if reduceMotion {
-                keepingListMounted = false
-            } else {
-                let unmountDelayMs = Int((GlassPanel.resizeDuration * 1000).rounded()) + 30
-                transitionTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(unmountDelayMs))
-                    guard !Task.isCancelled, !expanded else { return }
-                    keepingListMounted = false
-                    transitionTask = nil
+            if let animation {
+                withAnimation(animation) {
+                    expanded = false
+                } completion: {
+                    if !expanded { keepingListMounted = false }
                 }
+            } else {
+                expanded = false
+                keepingListMounted = false
             }
         } else {
-            let wasMounted = keepingListMounted
-            keepingListMounted = true
-            expanded = true
-            if reduceMotion || wasMounted {
-                listOpacity = 1
-            } else {
-                listOpacity = 0
-                transitionTask = Task { @MainActor in
-                    await Task.yield()
-                    guard !Task.isCancelled, expanded else { return }
-                    listOpacity = 1
-                    transitionTask = nil
+            if !keepingListMounted {
+                if measuredDisclosureHeight == nil {
+                    measuredDisclosureHeight = estimatedDisclosureHeight
                 }
+                keepingListMounted = true
+            }
+            withAnimation(animation) {
+                expanded = true
             }
         }
     }
@@ -156,7 +167,7 @@ struct SensorList: View {
     @Bindable var model: AppModel
     @Binding var measuredContentHeight: CGFloat?
 
-    private static let maxScrollHeight: CGFloat = 220
+    static let maxScrollHeight: CGFloat = 220
 
     /// Deterministic initial height before the first layout pass completes so the panel opens
     /// directly to its target height without a second resize step.

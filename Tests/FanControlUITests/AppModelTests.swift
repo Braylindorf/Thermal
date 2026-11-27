@@ -848,67 +848,56 @@ final class MenuBarItemTests: XCTestCase {
         XCTAssertEqual(legacy.width, 61, accuracy: 0.001)
     }
 
-    func testGlassPanelKeepsTopEdgePinnedWhenGrowingAndShrinking() {
-        let panel = GlassPanel(makeRootView: { _ in EmptyView() })
+    func testGlassPanelKeepsTopEdgePinnedAndWindowStableWhenContentResizes() async {
+        let state = TestPanelResizeState()
+        let panel = GlassPanel(rootView: TestPanelResizingContent(state: state))
         let anchor = NSRect(x: 200, y: 945, width: 65, height: 37)
-        panel.updateContentHeight(300, animated: false)
         panel.show(below: anchor, on: nil)
+        try? await Task.sleep(for: .milliseconds(50))
 
         let room = GlassPanel.shadowRoom
-        let expectedTop = anchor.minY - GlassPanel.gap + room.top
-        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
-        XCTAssertEqual(panel.frame.height, 300 + room.top + room.bottom, accuracy: 0.001)
-        XCTAssertEqual(panel.frame.minX, anchor.minX - room.left, accuracy: 0.001)
+        let expectedGlassTop = anchor.minY - GlassPanel.gap
+        let initialWindowFrame = panel.frame
+        XCTAssertEqual(initialWindowFrame.maxY, expectedGlassTop + room.top, accuracy: 0.001)
+        XCTAssertEqual(panel.glassScreenFrame.maxY, expectedGlassTop, accuracy: 0.5)
+        XCTAssertEqual(panel.glassScreenFrame.minX, anchor.minX, accuracy: 0.5)
+        XCTAssertEqual(panel.currentSurfaceHeight, 300, accuracy: 1.0)
 
-        // Grow (e.g., expanding All Sensors): top edge stays locked, window grows downward.
-        panel.updateContentHeight(528, animated: false)
-        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
-        XCTAssertEqual(panel.frame.height, 528 + room.top + room.bottom, accuracy: 0.001)
+        // Hit-testing succeeds inside the glass card and passes through in the transparent area below it.
+        if let contentView = panel.contentView {
+            let insidePt = NSPoint(x: room.left + 40, y: contentView.bounds.height - room.top - 100)
+            let belowPt = NSPoint(x: room.left + 40, y: 20)
+            XCTAssertNotNil(contentView.hitTest(insidePt), "clicks inside glass card must hit the panel")
+            XCTAssertNil(contentView.hitTest(belowPt), "clicks in transparent area below glass must pass through")
+        }
 
-        // Shrink (e.g., closing All Sensors): top edge stays locked, window returns cleanly.
-        panel.updateContentHeight(300, animated: false)
-        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
-        XCTAssertEqual(panel.frame.height, 300 + room.top + room.bottom, accuracy: 0.001)
-        XCTAssertEqual(panel.currentSurfaceHeight, 300, accuracy: 0.5)
+        // Grow (e.g., expanding All Sensors): OS window frame never moves, glass grows downward from pinned top.
+        state.height = 550
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(panel.frame, initialWindowFrame, "OS window frame must remain fixed during content growth")
+        XCTAssertEqual(panel.glassScreenFrame.maxY, expectedGlassTop, accuracy: 0.5)
+        XCTAssertEqual(panel.currentSurfaceHeight, 550, accuracy: 1.0)
+
+        // Shrink (e.g., collapsing All Sensors): OS window frame never moves, glass shrinks upward cleanly.
+        state.height = 300
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(panel.frame, initialWindowFrame, "OS window frame must remain fixed during content shrink")
+        XCTAssertEqual(panel.glassScreenFrame.maxY, expectedGlassTop, accuracy: 0.5)
+        XCTAssertEqual(panel.currentSurfaceHeight, 300, accuracy: 1.0)
 
         panel.orderOut(nil)
     }
+}
 
-    func testGlassPanelAnimatedResizeAndInterruptionSettleCleanly() async {
-        let panel = GlassPanel(makeRootView: { _ in EmptyView() })
-        let anchor = NSRect(x: 200, y: 945, width: 65, height: 37)
-        let room = GlassPanel.shadowRoom
-        let expectedTop = anchor.minY - GlassPanel.gap + room.top
+@MainActor
+private final class TestPanelResizeState: ObservableObject {
+    @Published var height: CGFloat = 300
+}
 
-        panel.updateContentHeight(300, animated: false)
-        panel.show(below: anchor, on: nil)
-
-        // Animated expand: window grows once up front, top edge stays pinned, surface animates to 550.
-        panel.updateContentHeight(550, animated: true)
-        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
-        XCTAssertEqual(panel.frame.height, 550 + room.top + room.bottom, accuracy: 0.001)
-
-        // Interrupt mid-expand with a collapse back to 300.
-        try? await Task.sleep(for: .milliseconds(80))
-        panel.updateContentHeight(300, animated: true)
-        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
-
-        // Interrupt mid-collapse with an expand back to 550.
-        try? await Task.sleep(for: .milliseconds(80))
-        panel.updateContentHeight(550, animated: true)
-        try? await Task.sleep(for: .milliseconds(320))
-        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
-        XCTAssertEqual(panel.currentSurfaceHeight, 550, accuracy: 1.0)
-        XCTAssertEqual(panel.frame.height, 550 + room.top + room.bottom, accuracy: 1.0)
-
-        // Full animated collapse: window trims cleanly back to collapsed height after animation settles.
-        panel.updateContentHeight(300, animated: true)
-        try? await Task.sleep(for: .milliseconds(320))
-        XCTAssertEqual(panel.frame.maxY, expectedTop, accuracy: 0.001)
-        XCTAssertEqual(panel.currentSurfaceHeight, 300, accuracy: 1.0)
-        XCTAssertEqual(panel.frame.height, 300 + room.top + room.bottom, accuracy: 1.0)
-
-        panel.orderOut(nil)
+private struct TestPanelResizingContent: View {
+    @ObservedObject var state: TestPanelResizeState
+    var body: some View {
+        Color.clear.frame(height: state.height)
     }
 }
 
