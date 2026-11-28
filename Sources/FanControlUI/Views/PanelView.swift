@@ -46,6 +46,9 @@ struct MainPage: View {
     let openSettings: () -> Void
 
     @State private var showingDetails = false
+    @State private var keepingDetailsMounted = false
+    @State private var revealProgress: CGFloat = 0
+    @State private var detailsGeneration = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var moduleTransition: AnyTransition {
@@ -73,31 +76,91 @@ struct MainPage: View {
 
             DetailsTogglePill(model: model, expanded: showingDetails, action: toggleDetails)
 
-            if showingDetails {
+            if keepingDetailsMounted {
                 VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
                     FansSection(model: model)
                     TemperatureSection(model: model)
                 }
-                .transition(moduleTransition)
+                .modifier(DetailsRevealModifier(progress: revealProgress, reduceMotion: reduceMotion))
+                .allowsHitTesting(showingDetails)
             }
         }
         .animation(reduceMotion ? nil : Motion.control, value: model.notice != nil)
         .animation(reduceMotion ? nil : Motion.control, value: model.message != nil)
         .onChange(of: model.isPanelOpen) { _, isOpen in
             if !isOpen {
+                detailsGeneration += 1
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
                     showingDetails = false
+                    keepingDetailsMounted = false
+                    revealProgress = 0
                 }
             }
         }
     }
 
     private func toggleDetails() {
-        withAnimation(reduceMotion ? nil : Motion.expand) {
-            showingDetails.toggle()
+        detailsGeneration += 1
+        let generation = detailsGeneration
+
+        if showingDetails {
+            showingDetails = false
+            if reduceMotion {
+                revealProgress = 0
+                keepingDetailsMounted = false
+            } else {
+                withAnimation(Motion.collapse) {
+                    revealProgress = 0
+                } completion: {
+                    if detailsGeneration == generation && !showingDetails {
+                        keepingDetailsMounted = false
+                    }
+                }
+            }
+        } else {
+            showingDetails = true
+            if reduceMotion {
+                keepingDetailsMounted = true
+                revealProgress = 1
+            } else if keepingDetailsMounted {
+                withAnimation(Motion.expand) {
+                    revealProgress = 1
+                }
+            } else {
+                // Mount invisible at progress 0 on this tick so NSGlassEffectView initializes
+                // in its steady clear-glass shader, then drive 0 -> 1 smoothly on the next tick.
+                revealProgress = 0
+                keepingDetailsMounted = true
+                DispatchQueue.main.async {
+                    guard detailsGeneration == generation && showingDetails else { return }
+                    withAnimation(Motion.expand) {
+                        revealProgress = 1
+                    }
+                }
+            }
         }
+    }
+}
+
+/// Drives `glassRevealAlpha` (fed directly into each card's `NSGlassEffectView.alphaValue`),
+/// content opacity, and a gentle vertical glide in frame-by-frame lockstep.
+private struct DetailsRevealModifier: ViewModifier, Animatable {
+    var progress: CGFloat
+    let reduceMotion: Bool
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let clamped = min(max(progress, 0), 1)
+        content
+            .environment(\.glassRevealAlpha, clamped)
+            .opacity(clamped)
+            .offset(y: reduceMotion ? 0 : (1 - clamped) * -12)
     }
 }
 
