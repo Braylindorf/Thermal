@@ -14,22 +14,24 @@ struct PanelView: View {
         }
     }
 
+    private var pageTransition: AnyTransition {
+        if #available(macOS 26.0, *) {
+            // Avoid wrapping `.glassEffect()` modules in a SwiftUI opacity/offset compositing
+            // group; `.glassEffectTransition(.materialize)` handles glass fading natively on
+            // the live WindowServer refraction pass without snapping at completion.
+            return .identity
+        }
+        return reduceMotion ? .identity : .opacity
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             if showingSettings {
                 SettingsPage(model: model) { setShowingSettings(false) }
-                    .transition(
-                        reduceMotion
-                            ? .identity
-                            : .opacity.combined(with: .offset(x: 14))
-                    )
+                    .transition(pageTransition)
             } else {
                 MainPage(model: model) { setShowingSettings(true) }
-                    .transition(
-                        reduceMotion
-                            ? .identity
-                            : .opacity.combined(with: .offset(x: -14))
-                    )
+                    .transition(pageTransition)
             }
         }
         .background {
@@ -52,17 +54,27 @@ struct MainPage: View {
     @State private var showingDetails = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var moduleTransition: AnyTransition {
+        if #available(macOS 26.0, *) {
+            // Let macOS 26+ `.glassEffectTransition(.materialize)` drive the glass reveal
+            // directly without an offscreen opacity/offset compositing pass that snaps the
+            // refraction map when the transition ends.
+            return .identity
+        }
+        return reduceMotion ? .identity : .opacity.combined(with: .offset(y: -8))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
             PanelHeader(model: model, openSettings: openSettings)
 
             if let notice = model.notice {
                 NoticeBanner(model: model, notice: notice)
-                    .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
+                    .transition(moduleTransition)
             }
             if let message = model.message {
                 MessageBanner(message: message) { model.dismissMessage() }
-                    .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
+                    .transition(moduleTransition)
             }
 
             if model.controlAvailable {
@@ -73,22 +85,12 @@ struct MainPage: View {
 
             DetailsTogglePill(model: model, expanded: showingDetails, action: toggleDetails)
 
-            // Conditional insertion inside ControlCenterGlassGroup lets macOS 26+ drive each
-            // card's native `.glassEffectTransition(.materialize)` in one uninterrupted spring
-            // pass without swapping view identity or clipping outer Liquid Glass shadows.
             if showingDetails {
                 VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
                     FansSection(model: model)
                     TemperatureSection(model: model)
                 }
-                .transition(
-                    reduceMotion
-                        ? .identity
-                        : .asymmetric(
-                            insertion: .opacity.combined(with: .offset(y: -10)),
-                            removal: .opacity.combined(with: .offset(y: -8))
-                        )
-                )
+                .transition(moduleTransition)
             }
         }
         .animation(reduceMotion ? nil : Motion.control, value: model.notice != nil)

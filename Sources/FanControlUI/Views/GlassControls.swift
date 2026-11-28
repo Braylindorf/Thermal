@@ -184,8 +184,12 @@ private struct SegmentFramePreference<Value: Hashable>: PreferenceKey {
     }
 }
 
-/// The single persistent capsule lens: interactive clear Liquid Glass inside a
-/// `GlassEffectContainer` on macOS 26 and later, or a raised native-style capsule before that.
+/// The single persistent capsule lens inside `GlassSegmentedControl`.
+///
+/// Drawn as a crisp specular capsule directly on the parent glass module rather than nesting a
+/// second `GlassEffectContainer` / `.glassEffect()` inside `FanCard` — nesting glass-on-glass
+/// inside an expanding card caused the enclosing fan card's refraction map to snap once segment
+/// frames arrived on the layout pass after appearance.
 private struct GlassLens: View {
     let isInteracting: Bool
     let width: CGFloat
@@ -193,39 +197,41 @@ private struct GlassLens: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        if #available(macOS 26.0, *) {
-            let base: Glass = (contrast == .increased || reduceTransparency) ? .regular : .clear
-            GlassEffectContainer {
+        let dark = colorScheme == .dark
+        let topFill = dark
+            ? Color.white.opacity(isInteracting ? 0.34 : (contrast == .increased ? 0.32 : 0.25))
+            : Color.white.opacity(isInteracting ? 0.96 : 0.9)
+        let bottomFill = dark
+            ? Color.white.opacity(isInteracting ? 0.22 : (contrast == .increased ? 0.22 : 0.16))
+            : Color.white.opacity(isInteracting ? 0.84 : 0.76)
+
+        Capsule()
+            .fill(
+                LinearGradient(
+                    colors: [topFill, bottomFill],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .overlay {
                 Capsule()
-                    .fill(colorScheme == .dark ? Color.white.opacity(isInteracting ? 0.28 : 0.22) : Color.white.opacity(isInteracting ? 0.85 : 0.75))
-                    .frame(width: width, height: height)
-                    .glassEffect(base.interactive(), in: .capsule)
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(colorScheme == .dark ? (isInteracting ? 0.5 : 0.34) : (isInteracting ? 0.8 : 0.55)),
-                                        Color.white.opacity(colorScheme == .dark ? 0.08 : 0.15),
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 0.5
-                            )
-                    }
-                    .scaleEffect(x: isInteracting ? 1.04 : 1, y: isInteracting ? 1.06 : 1)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(dark ? (isInteracting ? 0.52 : 0.36) : (isInteracting ? 0.9 : 0.7)),
+                                Color.white.opacity(dark ? 0.08 : 0.18),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
             }
-        } else {
-            Capsule()
-                .fill(colorScheme == .dark ? Color.white.opacity(0.22) : Color.white)
-                .shadow(color: .black.opacity(0.15), radius: 1.5, y: 0.5)
-                .frame(width: width, height: height)
-                .scaleEffect(x: isInteracting ? 1.03 : 1, y: isInteracting ? 1.04 : 1)
-        }
+            .shadow(color: .black.opacity(dark ? 0.28 : 0.14), radius: 2.5, y: 1)
+            .frame(width: width, height: height)
+            .scaleEffect(x: isInteracting ? 1.04 : 1, y: isInteracting ? 1.06 : 1)
     }
 }
 

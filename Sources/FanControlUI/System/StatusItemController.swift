@@ -350,32 +350,35 @@ private final class PassthroughHostingView<Content: View>: NSHostingView<Content
 
 /// Top-pins the floating Liquid Glass modules inside the fixed-height transparent panel window
 /// so growing or shrinking sections only move the bottom edge in one synchronized SwiftUI pass.
+///
+/// `ControlCenterGlassGroup` (`GlassEffectContainer`) spans the entire fixed window canvas so
+/// its refraction buffer never resizes or re-anchors when sections expand or collapse inside it.
 private struct GlassPanelCanvas<Content: View>: View {
     let content: Content
     let onHeightChange: (CGFloat) -> Void
 
     var body: some View {
         let room = GlassPanel.shadowRoom
-        VStack(spacing: 0) {
-            ControlCenterGlassGroup {
+        ControlCenterGlassGroup {
+            VStack(spacing: 0) {
                 content
-            }
-            .frame(width: Theme.panelWidth)
-            .fixedSize(horizontal: false, vertical: true)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
-                        if height > 0 { onHeightChange(height) }
+                    .frame(width: Theme.panelWidth)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
+                                if height > 0 { onHeightChange(height) }
+                            }
+                        }
                     }
-                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            .padding(.top, room.top)
+            .padding(.leading, room.left)
+            .padding(.trailing, room.right)
+            .padding(.bottom, room.bottom)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .padding(.top, room.top)
-        .padding(.leading, room.left)
-        .padding(.trailing, room.right)
-        .padding(.bottom, room.bottom)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }
 
