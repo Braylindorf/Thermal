@@ -33,13 +33,13 @@ struct GlassSegmentedControl<Value: Hashable>: View {
     private var activeValue: Value { dragTarget ?? selection }
 
     private var trackFill: Color {
-        if contrast == .increased { return Color.primary.opacity(0.18) }
-        return Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.075)
+        if contrast == .increased { return Color.primary.opacity(0.22) }
+        return colorScheme == .dark ? Color.black.opacity(0.32) : Color.black.opacity(0.08)
     }
 
     private var trackBorder: Color {
-        if contrast == .increased { return Color.primary.opacity(0.42) }
-        return Color.primary.opacity(colorScheme == .dark ? 0.1 : 0.06)
+        if contrast == .increased { return Color.primary.opacity(0.45) }
+        return colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08)
     }
 
     private var lensMetrics: (x: CGFloat, width: CGFloat, height: CGFloat)? {
@@ -199,7 +199,8 @@ private struct GlassLens: View {
         if #available(macOS 26.0, *) {
             let base: Glass = (contrast == .increased || reduceTransparency) ? .regular : .clear
             GlassEffectContainer {
-                Color.clear
+                Capsule()
+                    .fill(colorScheme == .dark ? Color.white.opacity(isInteracting ? 0.28 : 0.22) : Color.white.opacity(isInteracting ? 0.85 : 0.75))
                     .frame(width: width, height: height)
                     .glassEffect(base.interactive(), in: .capsule)
                     .overlay {
@@ -207,8 +208,8 @@ private struct GlassLens: View {
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(colorScheme == .dark ? (isInteracting ? 0.44 : 0.28) : (isInteracting ? 0.75 : 0.5)),
-                                        Color.white.opacity(colorScheme == .dark ? 0.06 : 0.12),
+                                        Color.white.opacity(colorScheme == .dark ? (isInteracting ? 0.5 : 0.34) : (isInteracting ? 0.8 : 0.55)),
+                                        Color.white.opacity(colorScheme == .dark ? 0.08 : 0.15),
                                     ],
                                     startPoint: .top,
                                     endPoint: .bottom
@@ -245,16 +246,26 @@ struct ControlCenterIconButtonStyle: ButtonStyle {
     }
 }
 
+/// A capsule interactive Control Center glass button with the same smoked legibility backing as
+/// the rest of the panel.
+struct ControlCenterCapsuleButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 30)
+            .contentShape(Capsule())
+            .controlCenterCapsuleGlass(interactive: true)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+            .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.78), value: configuration.isPressed)
+    }
+}
+
 extension View {
-    /// A clear capsule Liquid Glass button (macOS 26.1 and later), standard glass capsule on
-    /// macOS 26.0, or a bordered capsule before that.
+    /// A clear capsule Liquid Glass button with Control Center legibility backing.
     @ViewBuilder func glassCapsuleButton() -> some View {
-        if #available(macOS 26.1, *) {
-            buttonStyle(.glass(.clear)).buttonBorderShape(.capsule)
-        } else if #available(macOS 26.0, *) {
-            buttonStyle(.glass).buttonBorderShape(.capsule)
-        } else {
-            buttonStyle(.bordered).buttonBorderShape(.capsule)
-        }
+        buttonStyle(ControlCenterCapsuleButtonStyle())
     }
 }

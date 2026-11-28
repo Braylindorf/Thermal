@@ -328,7 +328,7 @@ struct SpinnerLayerView: NSViewRepresentable {
             let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
             guard let symbol = NSImage(systemSymbolName: "fan", accessibilityDescription: nil)?
                 .withSymbolConfiguration(config) else { return }
-            let color: NSColor = highlighted ? .controlAccentColor : .labelColor.withAlphaComponent(0.78)
+            let color: NSColor = highlighted ? .controlAccentColor : .labelColor.withAlphaComponent(0.88)
             var image: CGImage?
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 let size = NSSize(width: 20, height: 20)

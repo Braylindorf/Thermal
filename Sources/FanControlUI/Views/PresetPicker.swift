@@ -87,6 +87,7 @@ struct PresetButtonStyle: ButtonStyle {
             .controlCenterGlass(
                 cornerRadius: Theme.tileRadius,
                 tint: glassTint(pressed: pressed),
+                includeBaseScrim: state != .active,
                 interactive: true
             )
             .overlay {
@@ -104,9 +105,9 @@ struct PresetButtonStyle: ButtonStyle {
     private func glassTint(pressed: Bool) -> Color? {
         switch state {
         case .active:
-            return pressed ? Color.accentColor.opacity(0.85) : Color.accentColor
+            return Color.accentColor.opacity(pressed ? 0.92 : 0.84)
         case .applying:
-            return Color.accentColor.opacity(pressed ? 0.42 : 0.32)
+            return Color.accentColor.opacity(pressed ? 0.44 : 0.34)
         case .idle:
             return nil
         }

@@ -19,7 +19,7 @@ public enum FanPreset: String, CaseIterable, Identifiable, Sendable {
     public var symbol: String {
         switch self {
         case .silent: return "moon.zzz.fill"
-        case .auto: return "a.circle.fill"
+        case .auto: return "wind"
         case .fullBlast: return "tornado"
         }
     }

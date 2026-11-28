@@ -45,31 +45,50 @@ struct ControlCenterGlassGroup<Content: View>: View {
     }
 }
 
-/// Control Center-grade Liquid Glass surface: uses the crystal-clear `.clear` variant on
-/// macOS 26+ so backdrop color, optical lensing, and luminous specular rims stay vivid
-/// instead of milky, while stepping up to `.regular` under Increase Contrast or Reduce
-/// Transparency. Falls back to an active behind-window `NSVisualEffectView` on macOS 14-15.
+/// Control Center-grade Liquid Glass surface: pairs the crystal-clear `.clear` variant (which
+/// delivers bright Fresnel specular rims and vivid edge lensing) with an adaptive smoked
+/// legibility backing (`black` in Dark Mode, `white` in Light Mode) inside the shape so text and
+/// icons stay razor-sharp even over bright or busy windows without turning milky grey.
+/// Falls back to `.regular` under Increase Contrast / Reduce Transparency, and to an active
+/// behind-window `NSVisualEffectView` on macOS 14-15.
 struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     var tint: Color? = nil
+    var includeBaseScrim: Bool = true
     var interactive: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
+    private var baseScrim: Color {
+        if contrast == .increased || reduceTransparency {
+            return colorScheme == .dark ? Color(white: 0.08, opacity: 0.84) : Color(white: 0.96, opacity: 0.88)
+        }
+        return colorScheme == .dark ? Color.black.opacity(0.56) : Color.white.opacity(0.62)
+    }
+
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
             let useRegular = contrast == .increased || reduceTransparency
             let base: Glass = useRegular ? .regular : .clear
-            let tinted = tint.map { base.tint($0) } ?? base
-            let glass = interactive ? tinted.interactive() : tinted
+            let glass = interactive ? base.interactive() : base
             content
+                .background {
+                    ZStack {
+                        if includeBaseScrim {
+                            shape.fill(baseScrim)
+                        }
+                        if let tint {
+                            shape.fill(tint)
+                        }
+                    }
+                }
                 .clipShape(shape)
                 .glassEffect(glass, in: shape)
                 .overlay {
                     if contrast == .increased {
-                        shape.strokeBorder(Color.primary.opacity(0.45), lineWidth: 1)
+                        shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)
                     }
                 }
         } else {
@@ -77,13 +96,20 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
                 .background {
                     LegacyGlassSurface()
                         .overlay {
-                            if let tint { tint.opacity(0.32) }
+                            ZStack {
+                                if includeBaseScrim {
+                                    shape.fill(colorScheme == .dark ? Color.black.opacity(0.28) : Color.white.opacity(0.32))
+                                }
+                                if let tint {
+                                    shape.fill(tint)
+                                }
+                            }
                         }
                         .clipShape(shape)
                 }
                 .overlay {
                     shape.strokeBorder(
-                        Color.primary.opacity(contrast == .increased ? 0.45 : (colorScheme == .dark ? 0.14 : 0.1)),
+                        Color.primary.opacity(contrast == .increased ? 0.5 : (colorScheme == .dark ? 0.16 : 0.1)),
                         lineWidth: contrast == .increased ? 1 : 0.5
                     )
                 }
@@ -133,10 +159,10 @@ struct CardBackground: ViewModifier {
 }
 
 /// Supporting text: section headers, units, captions. High enough contrast to stay razor-sharp
-/// on clear Liquid Glass over busy or bright backdrops, while remaining subtly translucent.
+/// on smoked clear Liquid Glass over busy or bright backdrops, matching Control Center subtitles.
 struct SupportingStyle: ShapeStyle {
     func resolve(in environment: EnvironmentValues) -> some ShapeStyle {
-        Color.primary.opacity(environment.colorSchemeContrast == .increased ? 0.92 : 0.78)
+        Color.primary.opacity(environment.colorSchemeContrast == .increased ? 0.95 : 0.84)
     }
 }
 
@@ -148,21 +174,41 @@ extension View {
     func controlCenterGlass(
         cornerRadius: CGFloat = Theme.moduleRadius,
         tint: Color? = nil,
+        includeBaseScrim: Bool = true,
         interactive: Bool = false
     ) -> some View {
         modifier(ControlCenterGlassModifier(
             shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
             tint: tint,
+            includeBaseScrim: includeBaseScrim,
             interactive: interactive
         ))
     }
 
-    func controlCenterCapsuleGlass(tint: Color? = nil, interactive: Bool = false) -> some View {
-        modifier(ControlCenterGlassModifier(shape: Capsule(), tint: tint, interactive: interactive))
+    func controlCenterCapsuleGlass(
+        tint: Color? = nil,
+        includeBaseScrim: Bool = true,
+        interactive: Bool = false
+    ) -> some View {
+        modifier(ControlCenterGlassModifier(
+            shape: Capsule(),
+            tint: tint,
+            includeBaseScrim: includeBaseScrim,
+            interactive: interactive
+        ))
     }
 
-    func controlCenterCircleGlass(tint: Color? = nil, interactive: Bool = false) -> some View {
-        modifier(ControlCenterGlassModifier(shape: Circle(), tint: tint, interactive: interactive))
+    func controlCenterCircleGlass(
+        tint: Color? = nil,
+        includeBaseScrim: Bool = true,
+        interactive: Bool = false
+    ) -> some View {
+        modifier(ControlCenterGlassModifier(
+            shape: Circle(),
+            tint: tint,
+            includeBaseScrim: includeBaseScrim,
+            interactive: interactive
+        ))
     }
 
     func card(radius: CGFloat = Theme.cardRadius, tint: Color? = nil) -> some View {
