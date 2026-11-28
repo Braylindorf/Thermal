@@ -209,12 +209,13 @@ extension StatusItemController: @MainActor NSStatusItemExpandedInterfaceDelegate
     }
 }
 
-/// A borderless transparent panel holding one sheet of the system glass material.
+/// A borderless transparent panel holding floating Control Center-style Liquid Glass modules.
 ///
 /// The OS window is sized once on open to the full vertical drop available below the menu bar
-/// and never resized while open. Inside it, SwiftUI renders the top-pinned Liquid Glass sheet
-/// and drives all height changes (such as expanding or collapsing All Sensors) in a single
-/// synchronized animation, so the window never jumps and content never desyncs from the glass.
+/// and never resized while open. Inside it, SwiftUI renders top-pinned clear Liquid Glass modules
+/// inside a `GlassEffectContainer` and drives all height changes (such as expanding or collapsing
+/// All Sensors) in a single synchronized animation, so the window never jumps and content never
+/// desyncs from the glass.
 final class GlassPanel: NSPanel {
     static let gap: CGFloat = 5
     static let screenMargin: CGFloat = 8
@@ -347,8 +348,8 @@ private final class PassthroughHostingView<Content: View>: NSHostingView<Content
     }
 }
 
-/// Top-pins the glass sheet inside the fixed-height transparent panel window so growing or
-/// shrinking sections only move the bottom edge of the glass in one synchronized SwiftUI pass.
+/// Top-pins the floating Liquid Glass modules inside the fixed-height transparent panel window
+/// so growing or shrinking sections only move the bottom edge in one synchronized SwiftUI pass.
 private struct GlassPanelCanvas<Content: View>: View {
     let content: Content
     let onHeightChange: (CGFloat) -> Void
@@ -356,18 +357,18 @@ private struct GlassPanelCanvas<Content: View>: View {
     var body: some View {
         let room = GlassPanel.shadowRoom
         VStack(spacing: 0) {
-            content
-                .frame(width: Theme.panelWidth)
-                .fixedSize(horizontal: false, vertical: true)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.panelRadius, style: .continuous))
-                .panelGlassSurface(cornerRadius: Theme.panelRadius)
-                .background {
-                    GeometryReader { proxy in
-                        Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
-                            if height > 0 { onHeightChange(height) }
-                        }
+            ControlCenterGlassGroup {
+                content
+            }
+            .frame(width: Theme.panelWidth)
+            .fixedSize(horizontal: false, vertical: true)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
+                        if height > 0 { onHeightChange(height) }
                     }
                 }
+            }
             Spacer(minLength: 0)
         }
         .padding(.top, room.top)
@@ -376,35 +377,6 @@ private struct GlassPanelCanvas<Content: View>: View {
         .padding(.bottom, room.bottom)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
-}
-
-private extension View {
-    @ViewBuilder
-    func panelGlassSurface(cornerRadius: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(macOS 26.0, *) {
-            self.glassEffect(.regular, in: shape)
-        } else {
-            self
-                .background {
-                    LegacyPopoverSurface()
-                        .clipShape(shape)
-                }
-                .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
-        }
-    }
-}
-
-private struct LegacyPopoverSurface: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .popover
-        view.blendingMode = .behindWindow
-        view.state = .active
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
 /// The width given to the menu bar readout's text.

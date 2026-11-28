@@ -33,7 +33,7 @@ struct MainPage: View {
     let openSettings: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.sectionSpacing) {
+        VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
             PanelHeader(model: model, openSettings: openSettings)
 
             if let notice = model.notice {
@@ -43,24 +43,16 @@ struct MainPage: View {
                 MessageBanner(message: message) { model.dismissMessage() }
             }
 
-            // One sheet of glass, sections straight on it, a hairline between sections.
-            Divider()
-
             if model.controlAvailable {
                 PresetPicker(model: model)
             } else if let step = model.setupStep {
                 SetupCard(model: model, step: step)
             }
 
-            Divider()
-
             FansSection(model: model)
-
-            Divider()
 
             TemperatureSection(model: model)
         }
-        .padding(Theme.outerPadding)
     }
 }
 
@@ -69,9 +61,10 @@ struct PanelHeader: View {
     let openSettings: () -> Void
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: 8) {
             HStack(spacing: 6) {
-                Text("Mac Fan Control").font(.headline)
+                Text("Mac Fan Control")
+                    .font(.headline)
                 if model.isDemo {
                     Text("DEMO")
                         .font(.caption2.weight(.bold))
@@ -81,15 +74,17 @@ struct PanelHeader: View {
                         .card(radius: 4)
                         .accessibilityLabel("Demo mode, simulated hardware")
                 }
+                Spacer(minLength: 0)
             }
-            Spacer()
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, minHeight: Theme.headerHeight)
+            .controlCenterCapsuleGlass()
+
             Button(action: openSettings) {
                 Image(systemName: "gearshape")
-                    .font(.system(size: 14, weight: .regular))
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+                    .font(.system(size: 15, weight: .medium))
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(ControlCenterIconButtonStyle())
             .accessibilityLabel("Settings")
         }
     }

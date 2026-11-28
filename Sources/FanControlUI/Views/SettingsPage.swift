@@ -13,19 +13,23 @@ struct SettingsPage: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.sectionSpacing) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
+            HStack(spacing: 8) {
                 Button(action: back) {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
+                        .font(.system(size: 14, weight: .semibold))
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(ControlCenterIconButtonStyle())
                 .keyboardShortcut(.cancelAction)
                 .accessibilityLabel("Back")
-                Text("Settings").font(.headline)
-                Spacer()
+
+                HStack {
+                    Text("Settings").font(.headline)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, minHeight: Theme.headerHeight)
+                .controlCenterCapsuleGlass()
             }
 
             if let message = model.message {
@@ -81,10 +85,13 @@ struct SettingsPage: View {
                 }
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Text("Version \(version)")
-                    .font(.caption)
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.supporting)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 30)
+                    .controlCenterCapsuleGlass()
                 Spacer()
                 Button { NSApp.terminate(nil) } label: {
                     Label("Quit Mac Fan Control", systemImage: "power")
@@ -97,7 +104,6 @@ struct SettingsPage: View {
         }
         .toggleStyle(.switch)
         .controlSize(.small)
-        .padding(Theme.outerPadding)
         .onExitCommand(perform: back) // Esc returns to the main panel
     }
 
@@ -203,13 +209,13 @@ struct SettingsPage: View {
     // MARK: Layout helpers
 
     private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 9) {
             SectionHeader(title: title)
-            VStack(alignment: .leading, spacing: 9) { content() }
-                .padding(Theme.cardPadding)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .card()
+            content()
         }
+        .padding(Theme.modulePadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .controlCenterGlass(cornerRadius: Theme.moduleRadius)
     }
 
     private func row<Content: View>(caption: String? = nil, @ViewBuilder content: () -> Content) -> some View {

@@ -49,16 +49,16 @@ struct PresetButton: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 4) {
+            VStack(spacing: 5) {
                 Image(systemName: preset.symbol)
-                    .font(.system(size: 17, weight: .medium))
-                    .frame(height: 20)
+                    .font(.system(size: 18, weight: .medium))
+                    .frame(height: 22)
                 Text(preset.title)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, minHeight: 52)
-            .contentShape(Rectangle())
+            .frame(maxWidth: .infinity, minHeight: 60)
+            .contentShape(RoundedRectangle(cornerRadius: Theme.tileRadius, style: .continuous))
         }
         .buttonStyle(PresetButtonStyle(state: state))
         .disabled(disabledReason != nil)
@@ -73,44 +73,42 @@ struct PresetButtonStyle: ButtonStyle {
     let state: PresetTileState
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Theme.tileRadius, style: .continuous)
         let increased = contrast == .increased
         let pressed = configuration.isPressed
-        // The active preset is a solid accent tile with a white glyph, like an active
-        // Control Center module, so it reads clearly on the glass behind it. A preset that is
-        // still being applied is an accent outline over a light tint: clearly picked, but
-        // not yet claiming to be what the fans are doing.
+        // Each preset is its own floating interactive Liquid Glass tile: crystal-clear when
+        // idle, glowing accent-tinted glass when active, and softly tinted with a crisp accent
+        // rim while applying so it never claims to be applied before the helper confirms.
         configuration.label
             .foregroundStyle(state == .active ? Color.white : Color.primary)
-            .background { shape.fill(fill(pressed: pressed, increased: increased)) }
+            .controlCenterGlass(
+                cornerRadius: Theme.tileRadius,
+                tint: glassTint(pressed: pressed),
+                interactive: true
+            )
             .overlay {
-                switch state {
-                case .active:
-                    EmptyView()
-                case .applying:
+                if state == .applying {
                     shape.strokeBorder(Color.accentColor, lineWidth: increased ? 2 : 1.5)
-                case .idle:
-                    // A plain fill reads as a button on glass; an outline only adds haze.
-                    if increased { shape.strokeBorder(Color.primary.opacity(0.4), lineWidth: 1) }
                 }
             }
-            .opacity(isEnabled ? 1 : 0.4)
-            // The pick itself shows at once; only the settle into the solid tile eases.
-            .animation(reduceMotion || state == .applying ? nil : .easeOut(duration: 0.15), value: state)
+            .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
+            .opacity(isEnabled ? 1 : 0.45)
+            // The pick itself shows at once; only the settle into the active tile eases.
+            .animation(reduceMotion || state == .applying ? nil : .easeOut(duration: 0.16), value: state)
+            .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.78), value: pressed)
     }
 
-    private func fill(pressed: Bool, increased: Bool) -> Color {
+    private func glassTint(pressed: Bool) -> Color? {
         switch state {
-        case .active: return Color.accentColor.opacity(pressed ? 0.85 : 1)
-        case .applying: return Color.accentColor.opacity(pressed ? 0.38 : 0.28)
+        case .active:
+            return pressed ? Color.accentColor.opacity(0.85) : Color.accentColor
+        case .applying:
+            return Color.accentColor.opacity(pressed ? 0.42 : 0.32)
         case .idle:
-            // White needs a little more than black to show as a surface on dark glass.
-            let rest = colorScheme == .dark ? 0.11 : 0.07
-            return Color.primary.opacity(pressed ? rest + 0.07 : (increased ? rest + 0.04 : rest))
+            return nil
         }
     }
 }

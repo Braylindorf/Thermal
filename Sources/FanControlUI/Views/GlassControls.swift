@@ -33,13 +33,13 @@ struct GlassSegmentedControl<Value: Hashable>: View {
     private var activeValue: Value { dragTarget ?? selection }
 
     private var trackFill: Color {
-        if contrast == .increased { return Color.primary.opacity(0.16) }
-        return Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.065)
+        if contrast == .increased { return Color.primary.opacity(0.18) }
+        return Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.075)
     }
 
     private var trackBorder: Color {
-        if contrast == .increased { return Color.primary.opacity(0.4) }
-        return Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05)
+        if contrast == .increased { return Color.primary.opacity(0.42) }
+        return Color.primary.opacity(colorScheme == .dark ? 0.1 : 0.06)
     }
 
     private var lensMetrics: (x: CGFloat, width: CGFloat, height: CGFloat)? {
@@ -184,28 +184,31 @@ private struct SegmentFramePreference<Value: Hashable>: PreferenceKey {
     }
 }
 
-/// The single persistent capsule lens: interactive Liquid Glass inside a `GlassEffectContainer`
-/// on macOS 26 and later, or a raised native-style capsule before that.
+/// The single persistent capsule lens: interactive clear Liquid Glass inside a
+/// `GlassEffectContainer` on macOS 26 and later, or a raised native-style capsule before that.
 private struct GlassLens: View {
     let isInteracting: Bool
     let width: CGFloat
     let height: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         if #available(macOS 26.0, *) {
+            let base: Glass = (contrast == .increased || reduceTransparency) ? .regular : .clear
             GlassEffectContainer {
                 Color.clear
                     .frame(width: width, height: height)
-                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .glassEffect(base.interactive(), in: .capsule)
                     .overlay {
                         Capsule()
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(colorScheme == .dark ? (isInteracting ? 0.34 : 0.2) : (isInteracting ? 0.7 : 0.45)),
-                                        Color.white.opacity(colorScheme == .dark ? 0.04 : 0.1),
+                                        Color.white.opacity(colorScheme == .dark ? (isInteracting ? 0.44 : 0.28) : (isInteracting ? 0.75 : 0.5)),
+                                        Color.white.opacity(colorScheme == .dark ? 0.06 : 0.12),
                                     ],
                                     startPoint: .top,
                                     endPoint: .bottom
@@ -225,10 +228,30 @@ private struct GlassLens: View {
     }
 }
 
+/// A circular interactive clear Liquid Glass icon button matching Control Center's circular
+/// action buttons.
+struct ControlCenterIconButtonStyle: ButtonStyle {
+    var size: CGFloat = Theme.headerHeight
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.primary)
+            .frame(width: size, height: size)
+            .contentShape(Circle())
+            .controlCenterCircleGlass(interactive: true)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
+            .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.75), value: configuration.isPressed)
+    }
+}
+
 extension View {
-    /// A capsule Liquid Glass button (macOS 26 and later), or a bordered capsule before that.
+    /// A clear capsule Liquid Glass button (macOS 26.1 and later), standard glass capsule on
+    /// macOS 26.0, or a bordered capsule before that.
     @ViewBuilder func glassCapsuleButton() -> some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.1, *) {
+            buttonStyle(.glass(.clear)).buttonBorderShape(.capsule)
+        } else if #available(macOS 26.0, *) {
             buttonStyle(.glass).buttonBorderShape(.capsule)
         } else {
             buttonStyle(.bordered).buttonBorderShape(.capsule)

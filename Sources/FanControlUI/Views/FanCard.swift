@@ -6,22 +6,30 @@ struct FansSection: View {
     let model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionHeader(title: "Fans")
-            if let error = model.fanReadError {
+        if let error = model.fanReadError {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(title: "Fans")
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.callout)
                     .foregroundStyle(.supporting)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            } else if model.fans.isEmpty {
+            }
+            .padding(Theme.modulePadding)
+            .controlCenterGlass(cornerRadius: Theme.moduleRadius)
+        } else if model.fans.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(title: "Fans")
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Reading fans…").font(.callout).foregroundStyle(.supporting)
                 }
-                .frame(maxWidth: .infinity, minHeight: 60)
-            } else {
-                ForEach(Array(model.fans.enumerated()), id: \.element.id) { position, fan in
-                    if position > 0 { Divider() }
+                .frame(maxWidth: .infinity, minHeight: 54)
+            }
+            .padding(Theme.modulePadding)
+            .controlCenterGlass(cornerRadius: Theme.moduleRadius)
+        } else {
+            VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
+                ForEach(model.fans) { fan in
                     FanCard(model: model, fan: fan)
                 }
             }
@@ -29,8 +37,8 @@ struct FansSection: View {
     }
 }
 
-/// One fan: its name and mode, measured speed, and either the range bar or the speed slider.
-/// Sits directly on the panel's glass, separated from the next fan by a hairline.
+/// One fan in its own floating Control Center-style Liquid Glass module (mirroring Display and
+/// Sound): name and mode, measured speed, and either the range bar or the speed slider.
 struct FanCard: View {
     let model: AppModel
     let fan: FanReading
@@ -79,6 +87,8 @@ struct FanCard: View {
                     .font(.caption).foregroundStyle(.supporting)
             }
         }
+        .padding(Theme.modulePadding)
+        .controlCenterGlass(cornerRadius: Theme.moduleRadius)
     }
 
     private var modePicker: some View {
@@ -146,9 +156,9 @@ struct RangeBar: View {
         VStack(spacing: 4) {
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(contrast == .increased ? 0.2 : 0.1))
+                    Capsule().fill(Color.primary.opacity(contrast == .increased ? 0.28 : 0.16))
                     Capsule()
-                        .fill(Color.primary.opacity(0.45))
+                        .fill(Color.primary.opacity(0.88))
                         .frame(width: max(6, proxy.size.width * fraction))
                         .opacity(fan.currentRPM < fan.minRPM - 50 ? 0 : 1)
                 }
@@ -318,7 +328,7 @@ struct SpinnerLayerView: NSViewRepresentable {
             let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
             guard let symbol = NSImage(systemSymbolName: "fan", accessibilityDescription: nil)?
                 .withSymbolConfiguration(config) else { return }
-            let color: NSColor = highlighted ? .controlAccentColor : .labelColor.withAlphaComponent(0.6)
+            let color: NSColor = highlighted ? .controlAccentColor : .labelColor.withAlphaComponent(0.78)
             var image: CGImage?
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 let size = NSSize(width: 20, height: 20)

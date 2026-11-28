@@ -55,9 +55,9 @@ struct NoticeBanner: View {
                 }
             }
         }
-        .padding(10)
+        .padding(Theme.modulePadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card(tint: c.tint)
+        .controlCenterGlass(cornerRadius: Theme.moduleRadius, tint: c.tint.opacity(0.28))
         .accessibilityElement(children: .contain)
     }
 
@@ -90,9 +90,9 @@ struct MessageBanner: View {
             .buttonStyle(.borderless)
             .accessibilityLabel("Dismiss message")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .card(radius: Theme.innerRadius, tint: message.kind == .error ? .red : nil)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .controlCenterGlass(cornerRadius: 16, tint: message.kind == .error ? Color.red.opacity(0.3) : nil)
         .accessibilityElement(children: .combine)
     }
 }
@@ -178,13 +178,17 @@ struct SetupCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .padding(Theme.modulePadding)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .controlCenterGlass(cornerRadius: Theme.moduleRadius)
         } else {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Checking fan control…").font(.callout).foregroundStyle(.supporting)
             }
+            .padding(Theme.modulePadding)
             .frame(maxWidth: .infinity, minHeight: 54)
+            .controlCenterGlass(cornerRadius: Theme.moduleRadius)
         }
     }
 }

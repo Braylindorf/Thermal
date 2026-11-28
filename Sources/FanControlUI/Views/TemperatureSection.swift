@@ -95,6 +95,8 @@ struct TemperatureSection: View {
                 }
             }
         }
+        .padding(Theme.modulePadding)
+        .controlCenterGlass(cornerRadius: Theme.moduleRadius)
         .onChange(of: model.visibleTemperatures.count) { _, _ in
             if !keepingListMounted {
                 measuredListHeight = nil
