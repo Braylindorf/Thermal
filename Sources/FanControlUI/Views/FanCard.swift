@@ -42,6 +42,7 @@ struct FansSection: View {
 struct FanCard: View {
     let model: AppModel
     let fan: FanReading
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var mode: FanMode { model.mode(for: fan.index) }
     private var applied: Int? { model.appliedRPM(for: fan.index) }
@@ -76,11 +77,16 @@ struct FanCard: View {
             .accessibilityLabel("\(fan.name) speed")
             .accessibilityValue("\(Format.rpm(fan.currentRPM)) rpm, \(statusSpoken)")
 
-            if mode.isCustom && model.controlAvailable && fan.hasValidRange {
-                SpeedControl(model: model, fan: fan)
-            } else {
-                RangeBar(fan: fan)
+            ZStack {
+                if mode.isCustom && model.controlAvailable && fan.hasValidRange {
+                    SpeedControl(model: model, fan: fan)
+                        .transition(.opacity)
+                } else {
+                    RangeBar(fan: fan)
+                        .transition(.opacity)
+                }
             }
+            .animation(reduceMotion ? nil : Motion.control, value: mode.isCustom)
 
             if model.controlAvailable && !fan.hasValidRange {
                 Text("This fan's rated range couldn't be read, so manual control is off for it.")

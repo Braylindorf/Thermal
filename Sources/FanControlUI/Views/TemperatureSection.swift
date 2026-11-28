@@ -73,7 +73,7 @@ struct TemperatureSection: View {
 
                     // Animating the container height `0 <-> disclosureHeight` while keeping the
                     // sensor list top-aligned at its natural height inside an overlay reveals and
-                    // masks the list in lockstep with the surrounding Liquid Glass sheet.
+                    // masks the list in lockstep with the surrounding Liquid Glass card.
                     Color.clear
                         .frame(height: expanded ? disclosureHeight : 0)
                         .overlay(alignment: .top) {
@@ -88,6 +88,7 @@ struct TemperatureSection: View {
                                             }
                                         }
                                     }
+                                    .opacity(expanded ? 1 : 0)
                                     .allowsHitTesting(expanded)
                             }
                         }
@@ -109,7 +110,7 @@ struct TemperatureSection: View {
     }
 
     private func toggleExpanded() {
-        let animation: Animation? = reduceMotion ? nil : .snappy(duration: GlassPanel.resizeDuration, extraBounce: 0)
+        let animation: Animation? = reduceMotion ? nil : Motion.expand
         if expanded {
             if let animation {
                 withAnimation(animation) {

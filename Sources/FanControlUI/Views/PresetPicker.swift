@@ -82,7 +82,7 @@ struct PresetButtonStyle: ButtonStyle {
         // Each preset is its own floating interactive Liquid Glass tile: crystal-clear when
         // idle, glowing accent-tinted glass when active, and softly tinted with a crisp accent
         // rim while applying so it never claims to be applied before the helper confirms.
-        configuration.label
+        let tile = configuration.label
             .foregroundStyle(state == .active ? Color.white : Color.primary)
             .controlCenterGlass(
                 cornerRadius: Theme.tileRadius,
@@ -95,11 +95,17 @@ struct PresetButtonStyle: ButtonStyle {
                     shape.strokeBorder(Color.accentColor, lineWidth: increased ? 2 : 1.5)
                 }
             }
-            .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
             .opacity(isEnabled ? 1 : 0.45)
             // The pick itself shows at once; only the settle into the active tile eases.
-            .animation(reduceMotion || state == .applying ? nil : .easeOut(duration: 0.16), value: state)
-            .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.78), value: pressed)
+            .animation(reduceMotion || state == .applying ? nil : Motion.control, value: state)
+
+        if #available(macOS 26.0, *) {
+            tile
+        } else {
+            tile
+                .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
+                .animation(reduceMotion ? nil : Motion.control, value: pressed)
+        }
     }
 
     private func glassTint(pressed: Bool) -> Color? {

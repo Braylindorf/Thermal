@@ -29,6 +29,18 @@ enum Theme {
     static let pillInset: CGFloat = 2
 }
 
+/// Unified native macOS spring timings shared across the panel.
+enum Motion {
+    /// Expanding or collapsing sections (`Fans & Sensors`, `All sensors`).
+    static let expand: Animation = .spring(duration: 0.30, bounce: 0.04)
+    /// Navigating between the main panel and Settings.
+    static let page: Animation = .spring(duration: 0.26, bounce: 0.0)
+    /// Inline control state transitions (chevrons, mode swaps, presets).
+    static let control: Animation = .spring(duration: 0.22, bounce: 0.0)
+    /// Tactile segmented lens glide.
+    static let lens: Animation = .spring(duration: 0.26, bounce: 0.08)
+}
+
 /// Batches sibling floating Liquid Glass modules into a single container pass on macOS 26+
 /// without merging separate cards together (`spacing: 0`).
 struct ControlCenterGlassGroup<Content: View>: View {
@@ -86,6 +98,7 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
                 }
                 .clipShape(shape)
                 .glassEffect(glass, in: shape)
+                .glassEffectTransition(.materialize)
                 .overlay {
                     if contrast == .increased {
                         shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)

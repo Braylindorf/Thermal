@@ -93,9 +93,9 @@ struct GlassSegmentedControl<Value: Hashable>: View {
                 GlassLens(isInteracting: isInteracting && !reduceMotion, width: lens.width, height: lens.height)
                     .offset(x: lens.x)
                     .allowsHitTesting(false)
-                    .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84), value: selection)
-                    .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84), value: isDragging)
-                    .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.78), value: isInteracting)
+                    .animation(reduceMotion ? nil : Motion.lens, value: selection)
+                    .animation(reduceMotion ? nil : Motion.lens, value: isDragging)
+                    .animation(reduceMotion ? nil : Motion.control, value: isInteracting)
             }
         }
         .coordinateSpace(name: trackSpace)
@@ -236,13 +236,18 @@ struct ControlCenterIconButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let base = configuration.label
             .foregroundStyle(.primary)
             .frame(width: size, height: size)
             .contentShape(Circle())
             .controlCenterCircleGlass(interactive: true)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.75), value: configuration.isPressed)
+        if #available(macOS 26.0, *) {
+            base
+        } else {
+            base
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
+                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
+        }
     }
 }
 
@@ -252,14 +257,19 @@ struct ControlCenterCapsuleButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let base = configuration.label
             .foregroundStyle(.primary)
             .padding(.horizontal, 14)
             .frame(minHeight: 30)
             .contentShape(Capsule())
             .controlCenterCapsuleGlass(interactive: true)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.78), value: configuration.isPressed)
+        if #available(macOS 26.0, *) {
+            base
+        } else {
+            base
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
+        }
     }
 }
 

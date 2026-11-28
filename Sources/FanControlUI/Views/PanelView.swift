@@ -6,19 +6,36 @@ import FanControlCore
 struct PanelView: View {
     @Bindable var model: AppModel
     @State private var showingSettings = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func setShowingSettings(_ show: Bool) {
+        withAnimation(reduceMotion ? nil : Motion.page) {
+            showingSettings = show
+        }
+    }
 
     var body: some View {
-        Group {
+        ZStack(alignment: .top) {
             if showingSettings {
-                SettingsPage(model: model) { showingSettings = false }
+                SettingsPage(model: model) { setShowingSettings(false) }
+                    .transition(
+                        reduceMotion
+                            ? .identity
+                            : .opacity.combined(with: .offset(x: 14))
+                    )
             } else {
-                MainPage(model: model) { showingSettings = true }
+                MainPage(model: model) { setShowingSettings(true) }
+                    .transition(
+                        reduceMotion
+                            ? .identity
+                            : .opacity.combined(with: .offset(x: -14))
+                    )
             }
         }
         .background {
             // Keyboard shortcuts that work anywhere in the panel.
             Group {
-                Button("Settings") { showingSettings.toggle() }.keyboardShortcut(",", modifiers: .command)
+                Button("Settings") { setShowingSettings(!showingSettings) }.keyboardShortcut(",", modifiers: .command)
                 Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q", modifiers: .command)
             }
             .opacity(0)
@@ -33,23 +50,7 @@ struct MainPage: View {
     let openSettings: () -> Void
 
     @State private var showingDetails = false
-    @State private var keepingDetailsMounted = false
-    @State private var isAnimatingDetails = false
-    @State private var measuredDetailsHeight: CGFloat?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var detailsHeight: CGFloat {
-        if let measuredDetailsHeight, measuredDetailsHeight > 0 {
-            return measuredDetailsHeight
-        }
-        return estimatedDetailsHeight
-    }
-
-    private var estimatedDetailsHeight: CGFloat {
-        let fanCount = max(1, model.fans.count)
-        let fansHeight = CGFloat(fanCount) * 126 + CGFloat(max(0, fanCount - 1)) * Theme.moduleSpacing
-        return Theme.moduleSpacing + fansHeight + Theme.moduleSpacing + 122
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
@@ -57,9 +58,11 @@ struct MainPage: View {
 
             if let notice = model.notice {
                 NoticeBanner(model: model, notice: notice)
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
             }
             if let message = model.message {
                 MessageBanner(message: message) { model.dismissMessage() }
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
             }
 
             if model.controlAvailable {
@@ -68,81 +71,42 @@ struct MainPage: View {
                 SetupCard(model: model, step: step)
             }
 
-            VStack(alignment: .leading, spacing: 0) {
-                DetailsTogglePill(model: model, expanded: showingDetails, action: toggleDetails)
+            DetailsTogglePill(model: model, expanded: showingDetails, action: toggleDetails)
 
-                Color.clear
-                    .frame(width: Theme.panelWidth, height: showingDetails ? detailsHeight : 0)
-                    .overlay(alignment: .top) {
-                        if keepingDetailsMounted {
-                            VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
-                                FansSection(model: model)
-                                TemperatureSection(model: model)
-                            }
-                            .padding(.top, Theme.moduleSpacing)
-                            .frame(width: Theme.panelWidth)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .background {
-                                GeometryReader { proxy in
-                                    Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
-                                        if height > 0 { measuredDetailsHeight = height }
-                                    }
-                                }
-                            }
-                            .opacity(showingDetails ? 1 : 0)
-                            .allowsHitTesting(showingDetails)
-                        }
-                    }
-                    .padding(.horizontal, GlassPanel.shadowRoom.left)
-                    .modifier(ConditionalClip(active: isAnimatingDetails))
-                    .padding(.horizontal, -GlassPanel.shadowRoom.left)
+            // Conditional insertion inside ControlCenterGlassGroup lets macOS 26+ drive each
+            // card's native `.glassEffectTransition(.materialize)` in one uninterrupted spring
+            // pass without swapping view identity or clipping outer Liquid Glass shadows.
+            if showingDetails {
+                VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
+                    FansSection(model: model)
+                    TemperatureSection(model: model)
+                }
+                .transition(
+                    reduceMotion
+                        ? .identity
+                        : .asymmetric(
+                            insertion: .opacity.combined(with: .offset(y: -10)),
+                            removal: .opacity.combined(with: .offset(y: -8))
+                        )
+                )
             }
         }
+        .animation(reduceMotion ? nil : Motion.control, value: model.notice != nil)
+        .animation(reduceMotion ? nil : Motion.control, value: model.message != nil)
         .onChange(of: model.isPanelOpen) { _, isOpen in
             if !isOpen {
-                showingDetails = false
-                keepingDetailsMounted = false
-                isAnimatingDetails = false
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    showingDetails = false
+                }
             }
         }
     }
 
     private func toggleDetails() {
-        let animation: Animation? = reduceMotion ? nil : .snappy(duration: GlassPanel.resizeDuration, extraBounce: 0)
-        if showingDetails {
-            if let animation {
-                isAnimatingDetails = true
-                withAnimation(animation) {
-                    showingDetails = false
-                } completion: {
-                    if !showingDetails {
-                        keepingDetailsMounted = false
-                        isAnimatingDetails = false
-                    }
-                }
-            } else {
-                showingDetails = false
-                keepingDetailsMounted = false
-                isAnimatingDetails = false
-            }
-        } else {
-            if !keepingDetailsMounted {
-                if measuredDetailsHeight == nil {
-                    measuredDetailsHeight = estimatedDetailsHeight
-                }
-                keepingDetailsMounted = true
-            }
-            if let animation {
-                isAnimatingDetails = true
-                withAnimation(animation) {
-                    showingDetails = true
-                } completion: {
-                    isAnimatingDetails = false
-                }
-            } else {
-                showingDetails = true
-                isAnimatingDetails = false
-            }
+        withAnimation(reduceMotion ? nil : Motion.expand) {
+            showingDetails.toggle()
         }
     }
 }
@@ -153,6 +117,7 @@ private struct DetailsTogglePill: View {
     let model: AppModel
     let expanded: Bool
     let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var fanSummary: String? {
         guard !model.fans.isEmpty else { return nil }
@@ -178,29 +143,30 @@ private struct DetailsTogglePill: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.supporting)
                     .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .animation(reduceMotion ? nil : Motion.control, value: expanded)
                 Text("Fans & Sensors")
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.primary)
                 Spacer(minLength: 8)
-                if !expanded {
-                    HStack(spacing: 5) {
-                        if let fanSummary {
-                            Text(fanSummary)
-                                .foregroundStyle(.supporting)
-                        }
-                        if fanSummary != nil && tempSummary != nil {
-                            Text("·")
-                                .foregroundStyle(.supporting)
-                        }
-                        if let tempSummary {
-                            Text(tempSummary.text)
-                                .foregroundStyle(tempSummary.heat == .normal ? AnyShapeStyle(.supporting) : AnyShapeStyle(tempSummary.heat.color))
-                        }
+                HStack(spacing: 5) {
+                    if let fanSummary {
+                        Text(fanSummary)
+                            .foregroundStyle(.supporting)
                     }
-                    .font(.caption.weight(.medium))
-                    .monospacedDigit()
-                    .lineLimit(1)
+                    if fanSummary != nil && tempSummary != nil {
+                        Text("·")
+                            .foregroundStyle(.supporting)
+                    }
+                    if let tempSummary {
+                        Text(tempSummary.text)
+                            .foregroundStyle(tempSummary.heat == .normal ? AnyShapeStyle(.supporting) : AnyShapeStyle(tempSummary.heat.color))
+                    }
                 }
+                .font(.caption.weight(.medium))
+                .monospacedDigit()
+                .lineLimit(1)
+                .opacity(expanded ? 0 : 1)
+                .animation(reduceMotion ? nil : Motion.control, value: expanded)
             }
             .padding(.horizontal, 16)
             .frame(maxWidth: .infinity, minHeight: 38)
@@ -216,21 +182,16 @@ private struct DetailsToggleButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .controlCenterCapsuleGlass(interactive: true)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.78), value: configuration.isPressed)
-    }
-}
-
-private struct ConditionalClip: ViewModifier {
-    let active: Bool
-
-    func body(content: Content) -> some View {
-        if active {
-            content.clipped()
+        if #available(macOS 26.0, *) {
+            // Native `.interactive()` Liquid Glass supplies press/hover lensing without
+            // distorting the glass boundary via an external scale transform.
+            configuration.label
+                .controlCenterCapsuleGlass(interactive: true)
         } else {
-            content
+            configuration.label
+                .controlCenterCapsuleGlass(interactive: true)
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
+                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
         }
     }
 }
