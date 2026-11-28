@@ -29,12 +29,13 @@ enum Theme {
     static let pillInset: CGFloat = 2
 }
 
-/// Unified native macOS spring timings shared across the panel.
+/// Unified native macOS motion timings shared across the panel.
 enum Motion {
-    /// Expanding or collapsing sections (`Fans & Sensors`, `All sensors`).
-    static let expand: Animation = .spring(duration: 0.30, bounce: 0.04)
+    /// Expanding or collapsing sections (`Fans & Sensors`, `All sensors`). Bounded ease-out
+    /// avoids a long spring tail on Liquid Glass transitions.
+    static let expand: Animation = .easeOut(duration: 0.22)
     /// Navigating between the main panel and Settings.
-    static let page: Animation = .spring(duration: 0.26, bounce: 0.0)
+    static let page: Animation = .easeOut(duration: 0.20)
     /// Inline control state transitions (chevrons, mode swaps, presets).
     static let control: Animation = .spring(duration: 0.22, bounce: 0.0)
     /// Tactile segmented lens glide.
@@ -57,12 +58,12 @@ struct ControlCenterGlassGroup<Content: View>: View {
     }
 }
 
-/// Control Center-grade Liquid Glass surface: pairs the crystal-clear `.clear` variant (which
-/// delivers bright Fresnel specular rims and vivid edge lensing) with an adaptive smoked
-/// legibility backing (`black` in Dark Mode, `white` in Light Mode) inside the shape so text and
-/// icons stay razor-sharp even over bright or busy windows without turning milky grey.
-/// Falls back to `.regular` under Increase Contrast / Reduce Transparency, and to an active
-/// behind-window `NSVisualEffectView` on macOS 14-15.
+/// Control Center-grade Liquid Glass surface: uses `.regular` Liquid Glass on macOS 26+ so
+/// behind-window text melts into a smooth blur (matching Control Center instead of letting
+/// sharp text bleed through), deepens Dark Mode with an obsidian smoked backing so it never
+/// looks milky grey, adds a crisp diagonal Fresnel specular rim highlight, and uses
+/// `.glassEffectTransition(.identity)` so expanding modules never enter the inverted-refraction
+/// materialize shader or snap after settling.
 struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     var tint: Color? = nil
@@ -75,16 +76,32 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
 
     private var baseScrim: Color {
         if contrast == .increased || reduceTransparency {
-            return colorScheme == .dark ? Color(white: 0.08, opacity: 0.84) : Color(white: 0.96, opacity: 0.88)
+            return colorScheme == .dark ? Color(white: 0.08, opacity: 0.82) : Color(white: 0.96, opacity: 0.86)
         }
-        return colorScheme == .dark ? Color.black.opacity(0.56) : Color.white.opacity(0.62)
+        return colorScheme == .dark ? Color.black.opacity(0.44) : Color.white.opacity(0.16)
+    }
+
+    private var specularRim: LinearGradient {
+        let dark = colorScheme == .dark
+        if contrast == .increased {
+            return LinearGradient(
+                colors: [Color.primary.opacity(0.55), Color.primary.opacity(0.55)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+        return LinearGradient(
+            colors: dark
+                ? [Color.white.opacity(0.38), Color.white.opacity(0.08), Color.white.opacity(0.24)]
+                : [Color.white.opacity(0.8), Color.white.opacity(0.25), Color.white.opacity(0.5)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
     }
 
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
-            let useRegular = contrast == .increased || reduceTransparency
-            let base: Glass = useRegular ? .regular : .clear
-            let glass = interactive ? base.interactive() : base
+            let glass: Glass = interactive ? .regular.interactive() : .regular
             content
                 .background {
                     ZStack {
@@ -98,11 +115,10 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
                 }
                 .clipShape(shape)
                 .glassEffect(glass, in: shape)
-                .glassEffectTransition(.materialize)
+                .glassEffectTransition(.identity)
                 .overlay {
-                    if contrast == .increased {
-                        shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)
-                    }
+                    shape.strokeBorder(specularRim, lineWidth: contrast == .increased ? 1 : 0.5)
+                        .allowsHitTesting(false)
                 }
         } else {
             content
@@ -121,10 +137,8 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
                         .clipShape(shape)
                 }
                 .overlay {
-                    shape.strokeBorder(
-                        Color.primary.opacity(contrast == .increased ? 0.5 : (colorScheme == .dark ? 0.16 : 0.1)),
-                        lineWidth: contrast == .increased ? 1 : 0.5
-                    )
+                    shape.strokeBorder(specularRim, lineWidth: contrast == .increased ? 1 : 0.5)
+                        .allowsHitTesting(false)
                 }
                 .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
         }

@@ -15,13 +15,7 @@ struct PanelView: View {
     }
 
     private var pageTransition: AnyTransition {
-        if #available(macOS 26.0, *) {
-            // Avoid wrapping `.glassEffect()` modules in a SwiftUI opacity/offset compositing
-            // group; `.glassEffectTransition(.materialize)` handles glass fading natively on
-            // the live WindowServer refraction pass without snapping at completion.
-            return .identity
-        }
-        return reduceMotion ? .identity : .opacity
+        reduceMotion ? .identity : .opacity
     }
 
     var body: some View {
@@ -55,13 +49,7 @@ struct MainPage: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var moduleTransition: AnyTransition {
-        if #available(macOS 26.0, *) {
-            // Let macOS 26+ `.glassEffectTransition(.materialize)` drive the glass reveal
-            // directly without an offscreen opacity/offset compositing pass that snaps the
-            // refraction map when the transition ends.
-            return .identity
-        }
-        return reduceMotion ? .identity : .opacity.combined(with: .offset(y: -8))
+        reduceMotion ? .identity : .opacity
     }
 
     var body: some View {
