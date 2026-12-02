@@ -94,19 +94,21 @@ enum HelperInstallation {
           /bin/chmod "$1" "$2"
         }
         trap cleanup EXIT
-        trap 'exit 1' HUP INT QUIT TERM
+        # PIPE: nobody may be left to read what it has to say, and it must clean up all the same.
+        trap 'exit 1' HUP INT QUIT TERM PIPE
         if [ ! -d "$helper_dir" ]; then
           /bin/mkdir -m 1755 "$helper_dir"
           made_dir=1
         fi
         # Whoever can write here can replace what launchd runs as root, and new files take on
-        # the directory's access list. So it is made root's alone before anything goes in.
+        # the directory's access list. So it is made root's alone before anything goes in, and
+        # the plist is made here too, since moving it doesn't change its access list.
         /usr/sbin/chown root:wheel "$helper_dir"
         /bin/chmod -N "$helper_dir"
         /bin/chmod go-w "$helper_dir"
         [ ! -d "$helper" ] && [ ! -d "$plist" ] || exit 1
         helper_stage=$(/usr/bin/mktemp "${helper}.XXXXXXXX")
-        plist_stage=$(/usr/bin/mktemp "${plist}.XXXXXXXX")
+        plist_stage=$(/usr/bin/mktemp "${helper}.plist.XXXXXXXX")
         fill 0755 "$helper_stage" < "$source"
         actual=$(/usr/bin/env -i /usr/bin/shasum -a 256 < "$helper_stage")
         if [ "${actual%% *}" != "$expected" ]; then
@@ -124,14 +126,14 @@ enum HelperInstallation {
           echo "The new helper did not pass its check, so nothing was changed." >&2
           exit 1
         fi
-        # Back up beside the originals, where only root can write. Links are not followed:
+        # Back up where only root can write. Links are not followed:
         # this installer never made one, and what it points at may not be root's alone.
         if [ -f "$helper" ] && [ ! -L "$helper" ]; then
           helper_backup=$(/usr/bin/mktemp "${helper}.XXXXXXXX")
           fill 0755 "$helper_backup" < "$helper"
         fi
         if [ -f "$plist" ] && [ ! -L "$plist" ]; then
-          plist_backup=$(/usr/bin/mktemp "${plist}.XXXXXXXX")
+          plist_backup=$(/usr/bin/mktemp "${helper}.plist.XXXXXXXX")
           fill 0644 "$plist_backup" < "$plist"
         fi
         service_absent || was_loaded=1
@@ -150,6 +152,7 @@ enum HelperInstallation {
           exit 1
         fi
         replacing=''
+        sweep
         """
     }
 
@@ -159,6 +162,7 @@ enum HelperInstallation {
         stopped=1
         stop_service || stopped=''
         /bin/rm -f "$helper" "$plist"
+        sweep
         if [ -z "$stopped" ]; then
           echo "The helper's files were removed, but it may still be running. Restart your Mac to stop it." >&2
           exit 1
@@ -198,13 +202,15 @@ enum HelperInstallation {
         helper_dir=\(shellQuote((FanControlIdentifiers.helperInstallPath as NSString).deletingLastPathComponent))
         plist=\(shellQuote(FanControlIdentifiers.helperPlistPath))
         service=\(shellQuote("system/" + FanControlIdentifiers.helperLabel))
+        # Removes what setups that were cut off, by a power failure for one, were working with.
+        sweep() { /bin/rm -f "$helper".???????? "$helper".plist.???????? "$plist".????????; }
         # Only launchd saying it has no such service counts: any other failure to answer says
-        # nothing about whether the helper is still there.
+        # nothing about whether the helper is still there. The status is kept with the answer
+        # because zsh, which can be a Mac's sh, loses it during the cleanup.
         service_absent() {
-          answer=$(/bin/launchctl print "$service" 2>&1) && return 1 || refusal=$?
-          [ "$refusal" -ne 113 ] || return 0
+          answer=$(/bin/launchctl print "$service" 2>&1 || echo "refused with $?")
           case "$answer" in
-            *'Could not find service'*) return 0 ;;
+            *'refused with 113' | *'Could not find service'*) return 0 ;;
           esac
           return 1
         }

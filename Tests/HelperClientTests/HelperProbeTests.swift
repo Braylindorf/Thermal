@@ -18,7 +18,35 @@ final class HelperProbeTests: XCTestCase {
         }
     }
 
+    func testEachModeStartsOnlyItsOwnWorkAndSaysWhatTheInstallerReads() throws {
+        for (mode, work, answer) in [(HelperMode.check, "check", "checked"), (.probe, "probe", "probed"),
+                                     (.daemon, "daemon", nil), (.selfTest, "self-test", nil)] {
+            var started: [String] = []
+            let said = try mode.start(
+                check: { started.append("check"); return "checked" },
+                probe: { started.append("probe"); return "probed" },
+                asRoot: { started.append($0 ? "self-test" : "daemon") }
+            )
+            XCTAssertEqual(started, [work])
+            XCTAssertEqual(said, answer)
+        }
+    }
+
     // MARK: Becoming the user at the screen
+
+    func testTheRealProcessAsksTheKernel() throws {
+        try XCTSkipIf(geteuid() == 0)
+        let live = ProcessIdentity.live
+        XCTAssertTrue(live.users() == (getuid(), geteuid()))
+        XCTAssertTrue(live.setUser(getuid()))
+        XCTAssertTrue(live.setGroup(getgid()))
+        XCTAssertFalse(live.setUser(0), "only root may become root")
+        XCTAssertFalse(live.setGroups(getgid()), "only root may change its groups")
+        // The console belongs to whoever is at the screen, and to root while nobody is.
+        var console = stat()
+        XCTAssertEqual(stat("/dev/console", &console), 0)
+        XCTAssertEqual(live.consoleUser()?.user ?? 0, console.st_uid)
+    }
 
     func testRootBecomesTheUserAtTheScreenBeforeItConnects() throws {
         let process = FakeProcess()

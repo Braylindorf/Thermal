@@ -57,8 +57,9 @@ final class HelperClientTests: XCTestCase {
         XCTAssertTrue(install.contains("\nfill 0755 \"$helper_stage\" < \"$source\"\nactual="), "what was staged is hashed")
         XCTAssertTrue(install.contains("\nfill 0644 \"$plist_stage\" <<'THERMAL_PLIST'\n"))
         XCTAssertTrue(install.contains("trap cleanup EXIT"))
-        XCTAssertEqual(remove.components(separatedBy: "/bin/rm").count, 2)
+        XCTAssertEqual(remove.components(separatedBy: "/bin/rm").count, 3)
         XCTAssertTrue(remove.contains("\n/bin/rm -f \"$helper\" \"$plist\"\n"))
+        XCTAssertTrue(remove.contains("{ /bin/rm -f \"$helper\".???????? \"$helper\".plist.???????? \"$plist\".????????; }\n"))
         XCTAssertFalse(remove.contains("mktemp"))
         XCTAssertFalse(remove.contains("bootstrap"))
 

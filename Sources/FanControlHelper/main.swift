@@ -240,21 +240,35 @@ enum HelperMode {
         default: return nil
         }
     }
+
+    /// Starts this mode's work, and returns what to print for the installer.
+    func start(check: () throws -> String, probe: () throws -> String,
+               asRoot: (_ selfTesting: Bool) throws -> Void) throws -> String? {
+        switch self {
+        case .check: return try check()
+        case .probe: return try probe()
+        case .daemon: try asRoot(false)
+        case .selfTest: try asRoot(true)
+        }
+        return nil
+    }
 }
 
 private func run() throws {
-    switch HelperMode(arguments: Array(CommandLine.arguments.dropFirst())) {
-    case nil:
+    guard let mode = HelperMode(arguments: Array(CommandLine.arguments.dropFirst())) else {
         throw FanControlError.rejected("Usage: FanControlHelper [--check | --probe | --selftest]")
-    case .check:
-        // The installer runs this on a new helper before it replaces the old one. It only
-        // reads, so it needs no root and can run beside a helper that is holding a fan.
-        _ = try SMCFanMonitor(reader: SMCConnection(), readsTarget: false).readFans()
-        print("\(FanControlIdentifiers.helperVersion) \(FanControlIdentifiers.helperProtocolVersion)")
-    case .probe: print(try HelperProbe.run())
-    case .daemon: try runAsRoot(selfTesting: false)
-    case .selfTest: try runAsRoot(selfTesting: true)
     }
+    let answer = try mode.start(
+        check: {
+            // The installer runs this on a new helper before it replaces the old one. It only
+            // reads, so it needs no root and can run beside a helper that is holding a fan.
+            _ = try SMCFanMonitor(reader: SMCConnection(), readsTarget: false).readFans()
+            return "\(FanControlIdentifiers.helperVersion) \(FanControlIdentifiers.helperProtocolVersion)"
+        },
+        probe: { try HelperProbe.run() },
+        asRoot: runAsRoot
+    )
+    if let answer { print(answer) }
 }
 
 private func runAsRoot(selfTesting: Bool) throws {

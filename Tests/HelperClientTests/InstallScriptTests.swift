@@ -83,7 +83,8 @@ final class InstallScriptTests: XCTestCase {
                 try mac.changeHelperDirectory("0777")
             } else {
                 try mac.removeHelperDirectory()
-                try mac.passOnAccessFromTheRoot()
+                // The directory that the script makes starts out with access for everyone.
+                try mac.passOnAccess(from: "")
             }
             let result = try mac.install()
             XCTAssertEqual(result.status, 0, result.errors)
@@ -91,6 +92,17 @@ final class InstallScriptTests: XCTestCase {
             XCTAssertEqual(try mac.accessListsAndFlags(), [])
             XCTAssertEqual(try mac.helperDirectoryMode(), exists ? 0o755 : 0o1755)
             XCTAssertEqual(mac.chowned.first, "PrivilegedHelperTools", "before anything is put in it")
+        }
+    }
+
+    func testNothingTakesOnTheAccessListOfTheLaunchDaemonsDirectory() throws {
+        for failingBootstraps in ["0", "1"] {
+            let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+            try mac.passOnAccess(from: "LaunchDaemons")
+            try mac.set("failing-bootstraps", failingBootstraps)
+            XCTAssertEqual(try mac.install().status == 0, failingBootstraps == "0")
+            XCTAssertEqual(try mac.files().count, 2)
+            XCTAssertEqual(try mac.accessListsAndFlags(), [])
         }
     }
 
@@ -275,6 +287,36 @@ final class InstallScriptTests: XCTestCase {
         }
     }
 
+    func testARollbackDoesNotNeedAnyoneToReadItsErrors() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        let before = try mac.files()
+        try mac.set("probe-outcome", "fail")
+        XCTAssertEqual(try mac.install(readingErrors: false).status, 1)
+        XCTAssertEqual(try mac.files(), before)
+        XCTAssertEqual(mac.runningHelper, old.helper)
+    }
+
+    func testEveryShellThatCanBeShRunsTheScriptsTheSame() throws {
+        for shell in ["bash", "dash", "zsh"] {
+            let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+            try mac.useAsSh(shell)
+            let before = try mac.files()
+            try mac.set("probe-outcome", "fail")
+            XCTAssertEqual(try mac.install().status, 1, shell)
+            XCTAssertEqual(try mac.files(), before, shell)
+            XCTAssertEqual(mac.runningHelper, old.helper, shell)
+
+            try mac.forget("probe-outcome")
+            let result = try mac.install()
+            XCTAssertEqual(result.status, 0, "\(shell): \(result.errors)")
+            try assertNewHelperInstalled(mac)
+
+            XCTAssertEqual(try mac.uninstall().status, 0, shell)
+            XCTAssertEqual(try mac.files(), [:], shell)
+            XCTAssertNil(mac.runningHelper, shell)
+        }
+    }
+
     func testUpdateLeavesAHelperThatWontStopAsItWas() throws {
         let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
         let before = try mac.files()
@@ -349,15 +391,20 @@ final class InstallScriptTests: XCTestCase {
         }
     }
 
-    func testASetupThatWasKilledDoesNotBlockTheNext() throws {
-        for moment in ["mv", "bootstrap", "probe"] {
+    func testTheNextSetupAfterOneThatWasKilledWorksAndClearsUp() throws {
+        for (moment, removes) in [("mv", false), ("bootstrap", false), ("probe", false), ("probe", true)] {
             let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
             try mac.set("signal-during-\(moment)", "KILL")
             XCTAssertEqual(try mac.install().status, SIGKILL, moment)
             try mac.forget("signal-during-\(moment)")
-            let next = try mac.install()
+            XCTAssertGreaterThan(try mac.files().count, 2, "\(moment): what it was working with is still there")
+            let next = try removes ? mac.uninstall() : mac.install()
             XCTAssertEqual(next.status, 0, "\(moment): \(next.errors)")
-            XCTAssertEqual(mac.runningHelper, ScriptSandbox.newHelper, moment)
+            if removes {
+                XCTAssertEqual(try mac.files(), [:])
+            } else {
+                try assertNewHelperInstalled(mac)
+            }
         }
     }
 
@@ -462,6 +509,7 @@ private final class ScriptSandbox {
     let helperName = (FanControlIdentifiers.helperInstallPath as NSString).lastPathComponent
     let plistName = (FanControlIdentifiers.helperPlistPath as NSString).lastPathComponent
     private let source: URL
+    private var shell = URL(fileURLWithPath: "/bin/sh")
     private let manager = FileManager.default
 
     init(helper: String? = nil, plist: String? = nil, registered: Bool = false) throws {
@@ -589,24 +637,25 @@ private final class ScriptSandbox {
         return script
     }
 
-    private func run(_ script: String) throws -> (status: Int32, errors: String) {
+    private func run(_ script: String, readingErrors: Bool = true) throws -> (status: Int32, errors: String) {
         let script = try relocateSafely(script)
         for count in ["calls", "moves", "checks", "probes", "chowned"] { try? manager.removeItem(at: root.appendingPathComponent(count)) }
         let process = Process()
         let errors = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.executableURL = shell
         process.arguments = ["-c", "echo $$ > '\(root.path)/script-pid'\n" + script]
         process.environment = ["PATH": "/usr/bin:/bin", "SANDBOX": root.path, "LEAKED": "from the app"]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errors
+        if !readingErrors { try errors.fileHandleForReading.close() }
         try process.run()
-        let data = errors.fileHandleForReading.readDataToEndOfFile()
+        let data = readingErrors ? errors.fileHandleForReading.readDataToEndOfFile() : Data()
         process.waitUntilExit()
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
-    func install(sha256: String? = nil) throws -> (status: Int32, errors: String) {
-        try run(installCommand(sha256: sha256))
+    func install(sha256: String? = nil, readingErrors: Bool = true) throws -> (status: Int32, errors: String) {
+        try run(installCommand(sha256: sha256), readingErrors: readingErrors)
     }
 
     private func installCommand(sha256: String? = nil) -> String {
@@ -660,6 +709,12 @@ private final class ScriptSandbox {
         try value.write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)
     }
 
+    /// macOS lets an administrator choose which of its shells `/bin/sh` is. They go by that name.
+    func useAsSh(_ name: String) throws {
+        shell = root.appendingPathComponent("sh")
+        try manager.createSymbolicLink(at: shell, withDestinationURL: URL(fileURLWithPath: "/bin/\(name)"))
+    }
+
     func forget(_ name: String) throws { try manager.removeItem(at: root.appendingPathComponent(name)) }
 
     var hasHelperDirectory: Bool {
@@ -686,8 +741,10 @@ private final class ScriptSandbox {
         try Self.change(directory, "chmod", ["+a", Self.inheritedAccess])
     }
 
-    /// Has a helper directory that the script makes start out with access for everyone.
-    func passOnAccessFromTheRoot() throws { try Self.change(root, "chmod", ["+a", Self.inheritedAccess]) }
+    /// Has whatever is made in this directory start out with access for everyone.
+    func passOnAccess(from directory: String) throws {
+        try Self.change(root.appendingPathComponent(directory), "chmod", ["+a", Self.inheritedAccess])
+    }
 
     func helperDirectoryMode() throws -> Int? {
         let path = root.appendingPathComponent("PrivilegedHelperTools").path
