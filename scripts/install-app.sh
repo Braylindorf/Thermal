@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs `build/Thermal.app` into `/Applications/Thermal.app`.
+# Installs `build/Thermal.app` into `/Applications/Thermal.app` by default.
+# Set THERMAL_INSTALL_DIR to use another existing directory.
 # Intended to be run directly by the Mac's owner after `scripts/build-app.sh`.
 #
 # Safety guarantees:
 # - Validates the built bundle's Info.plist, CFBundleIdentifier, and signature first.
-# - Refuses to overwrite anything at `/Applications/Thermal.app` unless it is
+# - Refuses to overwrite anything at the destination unless it is
 #   a real directory bundle whose CFBundleIdentifier is `dev.braylin.Thermal`.
-# - Copies to a staging folder in `/Applications` and verifies that copy before
+# - Copies to a staging folder beside the destination and verifies that copy before
 #   quitting or replacing anything.
 # - Quits a running copy of `dev.braylin.Thermal` cleanly before replacing it.
-# - Puts the previous app back if anything fails or is interrupted during the swap.
+# - Restores the previous app if publication fails and leaves its backup in
+#   staging if another item has taken its place.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
@@ -20,7 +22,7 @@ APP_DISPLAY_NAME="Thermal"
 EXPECTED_BUNDLE_ID="dev.braylin.Thermal"
 
 SRC_BUNDLE="${PROJECT_ROOT}/build/${APP_DISPLAY_NAME}.app"
-DEST_DIR="/Applications"
+DEST_DIR="${THERMAL_INSTALL_DIR:-/Applications}"
 DEST_BUNDLE="${DEST_DIR}/${APP_DISPLAY_NAME}.app"
 
 die() {
@@ -34,48 +36,55 @@ read_bundle_id() {
     /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${plist_path}" 2>/dev/null
 }
 
-check_destination() {
-    [[ -e "${DEST_BUNDLE}" || -L "${DEST_BUNDLE}" ]] || return 0
-    [[ ! -L "${DEST_BUNDLE}" ]] || \
-        die "refusing to replace symlink at ${DEST_BUNDLE}"
-    [[ -d "${DEST_BUNDLE}" ]] || \
-        die "refusing to replace non-bundle file at ${DEST_BUNDLE}"
+check_bundle_to_replace() {
+    local bundle="$1"
+    [[ -e "${bundle}" || -L "${bundle}" ]] || return 0
+    [[ ! -L "${bundle}" ]] || \
+        die "refusing to replace symlink at ${bundle}"
+    [[ -d "${bundle}" ]] || \
+        die "refusing to replace non-bundle file at ${bundle}"
 
-    local dest_bundle_id
-    dest_bundle_id="$(read_bundle_id "${DEST_BUNDLE}" || true)"
-    [[ "${dest_bundle_id}" == "${EXPECTED_BUNDLE_ID}" ]] || \
-        die "refusing to replace ${DEST_BUNDLE}: CFBundleIdentifier is '${dest_bundle_id:-<missing>}', expected '${EXPECTED_BUNDLE_ID}'"
+    local bundle_id
+    bundle_id="$(read_bundle_id "${bundle}" || true)"
+    [[ "${bundle_id}" == "${EXPECTED_BUNDLE_ID}" ]] || \
+        die "refusing to replace ${bundle}: CFBundleIdentifier is '${bundle_id:-<missing>}', expected '${EXPECTED_BUNDLE_ID}'"
+}
+
+move_exclusive() {
+    osascript -l JavaScript - "$1" "$2" <<'JXA'
+ObjC.bindFunction('renamex_np', ['int', ['char *', 'char *', 'unsigned int']])
+function run(argv) {
+    const RENAME_EXCL = 0x00000004
+    if ($.renamex_np(argv[0], argv[1], RENAME_EXCL) !== 0) {
+        throw new Error('Exclusive rename failed')
+    }
+}
+JXA
 }
 
 STAGING_DIR=""
 STAGED_BUNDLE=""
 PREVIOUS_BUNDLE=""
-SWAPPING=0
-INSTALLED=0
+PUBLISHING=0
 
 cleanup_install() {
     # From here on nothing may stop a restore halfway.
     trap '' HUP INT PIPE QUIT TERM
     set +e
     [[ -n "${STAGING_DIR}" ]] || return
-    if [[ "${INSTALLED}" == "0" ]]; then
-        # Once the swap has begun, a missing staged copy is the one now in place.
-        if [[ "${SWAPPING}" == "1" && ! -e "${STAGED_BUNDLE}" ]]; then
-            mv "${DEST_BUNDLE}" "${STAGED_BUNDLE}"
+    # A successful publish consumes the staged copy, even if a signal interrupts the shell.
+    if [[ ( -e "${PREVIOUS_BUNDLE}" || -L "${PREVIOUS_BUNDLE}" ) &&
+          ( "${PUBLISHING}" == "0" || -e "${STAGED_BUNDLE}" ) ]]; then
+        if ! move_exclusive "${PREVIOUS_BUNDLE}" "${DEST_BUNDLE}"; then
+            printf 'error: could not put the previous app back at %s; it was kept at %s\n' "${DEST_BUNDLE}" "${PREVIOUS_BUNDLE}" >&2
+            return
         fi
-        if [[ -d "${PREVIOUS_BUNDLE}" ]]; then
-            # Moving onto an existing folder would put the old app inside it.
-            if [[ -e "${DEST_BUNDLE}" || -L "${DEST_BUNDLE}" ]] || ! mv "${PREVIOUS_BUNDLE}" "${DEST_BUNDLE}"; then
-                printf 'error: could not put the previous app back at %s; it was kept at %s\n' "${DEST_BUNDLE}" "${PREVIOUS_BUNDLE}" >&2
-                return
-            fi
-            printf 'Put the previous %s back.\n' "${APP_DISPLAY_NAME}.app" >&2
-        fi
+        printf 'Put the previous %s back.\n' "${APP_DISPLAY_NAME}.app" >&2
     fi
     rm -rf "${STAGING_DIR}" || printf 'warning: could not remove %s\n' "${STAGING_DIR}" >&2
 }
 
-# 1. Verify source bundle before touching anything in /Applications.
+# 1. Verify source bundle before touching the destination.
 [[ -d "${SRC_BUNDLE}" && ! -L "${SRC_BUNDLE}" ]] || \
     die "built app not found at ${SRC_BUNDLE} (run scripts/build-app.sh first)"
 
@@ -87,7 +96,7 @@ codesign --verify --deep --strict "${SRC_BUNDLE}" >/dev/null 2>&1 || \
     die "source bundle failed code signature verification: ${SRC_BUNDLE}"
 
 # 2. If a target already exists, verify it is genuinely this app before touching it.
-check_destination
+check_bundle_to_replace "${DEST_BUNDLE}"
 
 [[ -w "${DEST_DIR}" ]] || \
     die "${DEST_DIR} is not writable by $(id -un); cannot install without write access to ${DEST_DIR}"
@@ -136,18 +145,17 @@ if is_app_running; then
 fi
 
 # 5. Swap the verified copy in. The destination may have changed while the app quit.
-check_destination
+check_bundle_to_replace "${DEST_BUNDLE}"
 printf 'Installing %s...\n' "${DEST_BUNDLE}"
-if [[ -d "${DEST_BUNDLE}" ]]; then
-    mv "${DEST_BUNDLE}" "${PREVIOUS_BUNDLE}" || die "could not move the previous app out of the way"
+if [[ -e "${DEST_BUNDLE}" || -L "${DEST_BUNDLE}" ]]; then
+    move_exclusive "${DEST_BUNDLE}" "${PREVIOUS_BUNDLE}" || die "could not move the previous app out of the way"
+    check_bundle_to_replace "${PREVIOUS_BUNDLE}"
 fi
-[[ ! -e "${DEST_BUNDLE}" && ! -L "${DEST_BUNDLE}" ]] || die "something else appeared at ${DEST_BUNDLE}"
-SWAPPING=1
-mv "${STAGED_BUNDLE}" "${DEST_BUNDLE}" || die "could not move the new app into place"
 
-# 6. Verify installed bundle signature. Only then is the previous app deleted.
-codesign --verify --deep --strict --verbose=2 "${DEST_BUNDLE}" || \
-    die "installed bundle failed code signature verification: ${DEST_BUNDLE}"
-INSTALLED=1
+# 6. Verify the staged bundle immediately before publishing it with an atomic rename.
+codesign --verify --deep --strict --verbose=2 "${STAGED_BUNDLE}" || \
+    die "staged bundle failed code signature verification: ${STAGED_BUNDLE}"
+PUBLISHING=1
+move_exclusive "${STAGED_BUNDLE}" "${DEST_BUNDLE}" || die "could not move the new app into place"
 
 printf 'Installed successfully: %s\n' "${DEST_BUNDLE}"
