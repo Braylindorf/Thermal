@@ -279,7 +279,9 @@ private func runAsRoot(selfTesting: Bool) throws {
     guard geteuid() == 0 else { throw FanControlError.rejected("FanControlHelper requires root.") }
 
     let stop = StopFlag()
-    let reader = try SMCConnection()
+    // Before the signal sources and the listener: until the SMC opens no fan can be handed back, so
+    // SIGTERM may end the process at once, and clients get no answer before recovery has run.
+    let reader = selfTesting ? try SMCConnection() : openSMC { try SMCConnection() }
     let controller = FanController(hardware: reader.fanHardware())
     if selfTesting {
         let signals = signalSources(stop, onStop: {})
