@@ -28,6 +28,33 @@ final class RevertDeliveryTests: XCTestCase {
         XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [:])
     }
 
+    func testASpeedTheHeatTurnsDownIsOfferedAgainWhateverHappenedEarlier() async {
+        for earlier in [nil, "earlier"] {
+            let h = Harness()
+            await h.start()
+            if let earlier {
+                h.model.setCustomSpeed(2400, for: 0, isFinal: true)
+                await h.settle()
+                h.control.dropControl(reason: "macOS took the fan.", id: earlier, cause: .hardware)
+                await h.poll()
+                h.model.applyPreset(.auto)
+                await h.settle()
+            }
+            // It gets too hot with every fan on Auto, so there is nothing to revert.
+            h.control.failsafe = true
+            h.control.targetErrors = [0: .rejected("Too hot.")]
+            h.model.setCustomSpeed(3250, for: 0, isFinal: true)
+            await h.settle()
+            XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 3250)], earlier ?? "no revert")
+            XCTAssertEqual(h.model.notice, .failsafe(hottestCelsius: 70), earlier ?? "no revert")
+
+            h.control.failsafe = false
+            h.control.targetErrors = [:]
+            await h.poll()
+            XCTAssertTrue(h.model.canRestoreSuspended, earlier ?? "no revert")
+        }
+    }
+
     func testInvalidAppSideRangeDoesNotHandBackKnownFullSpeedDuringTheLatch() async {
         let h = Harness()
         await h.start()

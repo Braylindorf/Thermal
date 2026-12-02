@@ -1048,16 +1048,18 @@ public final class AppModel {
         if case .failsafe = notice { notice = nil }
     }
 
+    /// Acts on what the helper reports: first on its having taken the fans back, then on whatever is
+    /// left between the speeds it holds and the ones the user wants. `revision` is the last choice
+    /// made before the request that `state` answers.
     private func handle(_ state: HelperState, generationAtStart: Int, choicesBefore revision: Int) {
         // A delayed answer about an older revert cannot undo the one already acted on.
         if let revert = state.lastAutomaticRevert, let seen = lastSeenRevert, revert.uptime < seen.uptime { return }
-        let baseline = !hasHeardFromHelper
         actOnRevert(state.lastAutomaticRevert, choicesBefore: revision, cooled: !state.thermalFailsafeActive)
         guard !isAsleep, !isQuitting, !isRemovingHelper else { return }
         let targetsAreCurrent = inFlight == nil && generationAtStart == controlGeneration
-        // A latch with no new revert can disallow restoring a speed, but an overlapping
-        // write may already have found that latch clear.
-        if targetsAreCurrent, state.thermalFailsafeActive, baseline || state.lastAutomaticRevert == nil {
+        // In the heat the helper takes nothing but full speed, even when it had nothing to revert. An
+        // overlapping write may already have found it cooled down.
+        if targetsAreCurrent, state.thermalFailsafeActive {
             stopChoices(through: revision, keepingFullSpeed: true, notice: .failsafe(hottestCelsius: state.hottestCelsius))
         }
         // A snapshot that overlaps a write may predate it. Only its targets need checking again.
