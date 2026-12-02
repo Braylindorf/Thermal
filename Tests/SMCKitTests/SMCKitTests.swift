@@ -249,6 +249,24 @@ final class SMCKitTests: XCTestCase {
         XCTAssertEqual(smc.events, ["F0Md=1", "Ftst=1", "F0Md=1", "F0Tg=3600"])
     }
 
+    func testDirectManualModeWithoutFtstProceedsToTargetBeforeConfirming() throws {
+        // Reproduces real M1 Pro firmware: no Ftst key, and F0Md does not reflect 1 on
+        // readback until F0Tg is written.
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 0)
+        smc.beforeWrite = { [weak smc] key, _ in
+            if key == "F0Md" {
+                smc?.overrideNextWrite = [0]
+            } else if key == "F0Tg" {
+                smc?.values["F0Md"] = byte("F0Md", 1)
+            }
+        }
+        let hardware = smc.hardware()
+        try hardware.hold(0, rpm: 2400, checkSafety: {})
+        XCTAssertEqual(try hardware.manualTarget(0), 2400)
+        XCTAssertEqual(smc.events, ["F0Md=1", "F0Tg=2400"])
+    }
+
     func testFractionalTargetReadbackWithinOneRPMIsAccepted() throws {
         let smc = FakeSMC()
         smc.addFan(0, modeKey: "F0Md", mode: 0)

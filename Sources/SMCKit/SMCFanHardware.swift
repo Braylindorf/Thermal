@@ -195,9 +195,19 @@ package final class SMCFanHardware {
         var blockedByFirmware = false
         do {
             try writeRegister(mode, [1])
-            // Confirm the write stuck. On M3/M4/M5 firmware thermalmonitord can silently
-            // revert F<n>Md back to Mode 3 without returning a firmware error code.
-            if try self.mode(index).bytes[0] == 1 { return }
+            // Without an Ftst register there is no secondary unlock path: return immediately
+            // and let hold()'s readback loop confirm both manual mode and target RPM after
+            // F<n>Tg is written (on M1/M2 firmware F<n>Md can lag until F<n>Tg or the next tick).
+            guard try unlockRegister() != nil else { return }
+            // On M3/M4/M5 hardware that exposes Ftst, confirm F<n>Md stuck; if thermalmonitord
+            // silently kept Mode 3, fall through to the Ftst unlock sequence.
+            for attempt in 0...2 {
+                if try self.mode(index).bytes[0] == 1 { return }
+                if attempt < 2 {
+                    pause(0.05)
+                    try checkSafety()
+                }
+            }
         } catch SMCIOError.firmware(let code) where code == 0x82 || code == 0x85 {
             blockedByFirmware = true
         }
