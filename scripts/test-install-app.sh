@@ -58,6 +58,14 @@ if [[ "$1" == -l ]]; then
         mkdir "${TEST_DEST}"
         printf 'unrelated\n' > "${TEST_DEST}/keep"
     fi
+    if [[ "${TEST_CASE}" == signal-* && "${@: -1}" == "${TEST_DEST}" ]]; then
+        # The shell acts on a signal only once this process has ended.
+        [[ "${TEST_CASE}" != signal-during ]] || kill -TERM "${PPID}"
+        /usr/bin/osascript "$@" || exit 1
+        [[ "${TEST_CASE}" != signal-after ]] || kill -TERM "${PPID}"
+        [[ "${TEST_CASE}" != signal-group ]] || kill -INT "${PPID}" $$
+        exit 0
+    fi
     exec /usr/bin/osascript "$@"
 fi
 echo false
@@ -72,7 +80,7 @@ fail() {
 }
 
 shopt -s nullglob
-for TEST_CASE in success bad-signature collision swapped; do
+for TEST_CASE in success bad-signature collision swapped signal-during signal-after signal-group; do
     export TEST_CASE
     rm -rf "${THERMAL_INSTALL_DIR}"
     mkdir "${THERMAL_INSTALL_DIR}"
@@ -81,9 +89,11 @@ for TEST_CASE in success bad-signature collision swapped; do
     /bin/bash "${temp}/scripts/install-app.sh" > "${temp}/output" 2>&1 || status=$?
     staging=("${THERMAL_INSTALL_DIR}"/.Thermal.installing.*)
     case "${TEST_CASE}" in
-        success)
+        success | signal-*)
             [[ "${status}" == 0 && "$(cat "${TEST_DEST}/Contents/Resources/version")" == new ]] ||
-                fail "expected the new bundle at the destination"
+                fail "expected status 0 and the new bundle at the destination, got status ${status}"
+            [[ "$(/usr/bin/grep -c "^Installed successfully: ${TEST_DEST}$" "${temp}/output")" == 1 ]] ||
+                fail "expected one line saying that the new app was installed"
             [[ "${#staging[@]}" == 0 ]] || fail "staging should be cleaned up"
             ;;
         bad-signature)

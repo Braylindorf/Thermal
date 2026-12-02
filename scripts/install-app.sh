@@ -14,6 +14,8 @@ set -euo pipefail
 # - Quits a running copy of `dev.braylin.Thermal` cleanly before replacing it.
 # - Restores the previous app if publication fails and leaves its backup in
 #   staging if another item has taken its place.
+# - Exits 0 and says so whenever the new app is in place, even if a signal arrived
+#   while it was being moved there.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
@@ -67,14 +69,22 @@ STAGED_BUNDLE=""
 PREVIOUS_BUNDLE=""
 PUBLISHING=0
 
+# The rename that publishes the new app is also what consumes the staged copy.
+is_published() {
+    [[ "${PUBLISHING}" == "1" && ! -e "${STAGED_BUNDLE}" && -d "${DEST_BUNDLE}" ]]
+}
+
 cleanup_install() {
     # From here on nothing may stop a restore halfway.
     trap '' HUP INT PIPE QUIT TERM
     set +e
     [[ -n "${STAGING_DIR}" ]] || return
-    # A successful publish consumes the staged copy, even if a signal interrupts the shell.
-    if [[ ( -e "${PREVIOUS_BUNDLE}" || -L "${PREVIOUS_BUNDLE}" ) &&
-          ( "${PUBLISHING}" == "0" || -e "${STAGED_BUNDLE}" ) ]]; then
+    if is_published; then
+        printf 'Installed successfully: %s\n' "${DEST_BUNDLE}"
+        rm -rf "${STAGING_DIR}" || printf 'warning: could not remove %s\n' "${STAGING_DIR}" >&2
+        exit 0
+    fi
+    if [[ -e "${PREVIOUS_BUNDLE}" || -L "${PREVIOUS_BUNDLE}" ]]; then
         if ! move_exclusive "${PREVIOUS_BUNDLE}" "${DEST_BUNDLE}"; then
             printf 'error: could not put the previous app back at %s; it was kept at %s\n' "${DEST_BUNDLE}" "${PREVIOUS_BUNDLE}" >&2
             return
@@ -156,6 +166,4 @@ fi
 codesign --verify --deep --strict --verbose=2 "${STAGED_BUNDLE}" || \
     die "staged bundle failed code signature verification: ${STAGED_BUNDLE}"
 PUBLISHING=1
-move_exclusive "${STAGED_BUNDLE}" "${DEST_BUNDLE}" || die "could not move the new app into place"
-
-printf 'Installed successfully: %s\n' "${DEST_BUNDLE}"
+move_exclusive "${STAGED_BUNDLE}" "${DEST_BUNDLE}" || is_published || die "could not move the new app into place"
