@@ -145,16 +145,20 @@ package final class FanController {
 
         // Track the attempted fan even if the transport fails after applying
         // a write. An incomplete recovery can then report its actual readback.
+        enum HoldCancelled: Error { case clientEndedRequest }
         targetConfirmation = nil
         targets[index] = applied
         do {
             try hardware.hold(index, rpm: applied) {
-                guard !cancelled() else { throw FanControlError.rejected("The control request ended.") }
+                guard !cancelled() else { throw HoldCancelled.clientEndedRequest }
                 if let reason = self.checkTemperature(fresh: false, revertOnTrip: false), belowMaximum {
                     throw FanControlError.rejected(reason)
                 }
             }
             return applied
+        } catch HoldCancelled.clientEndedRequest {
+            disconnected()
+            throw FanControlError.rejected("The control request ended.")
         } catch {
             automaticRevert("Manual control stopped: \(error.localizedDescription)")
             throw error
@@ -177,7 +181,7 @@ package final class FanController {
     }
 
     package func setAllAuto() throws {
-        heartbeat()
+        // The client already asked for Auto, so an expired lease is not a separate revert.
         try restoreAutomatic()
     }
 
