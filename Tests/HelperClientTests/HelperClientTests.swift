@@ -35,18 +35,24 @@ final class HelperClientTests: XCTestCase {
             XCTAssertTrue(command.contains("/bin/launchctl bootout \"$service\""))
         }
         let verified = try XCTUnwrap(install.range(of: "/usr/bin/plutil -lint")).lowerBound
+        let check = try XCTUnwrap(install.range(of: "\"$helper_stage\" --check")).lowerBound
         let backUpHelper = try XCTUnwrap(install.range(of: "/bin/cp -p \"$helper\" \"$helper_backup\"")).lowerBound
         let backUpPlist = try XCTUnwrap(install.range(of: "/bin/cp -p \"$plist\" \"$plist_backup\"")).lowerBound
         let stop = try XCTUnwrap(install.range(of: "\nstop_service\n")).lowerBound
         let moveHelper = try XCTUnwrap(install.range(of: "/bin/mv -fh \"$helper_stage\" \"$helper\"")).lowerBound
         let movePlist = try XCTUnwrap(install.range(of: "/bin/mv -fh \"$plist_stage\" \"$plist\"")).lowerBound
         let bootstrap = try XCTUnwrap(install.range(of: "\n/bin/launchctl bootstrap system \"$plist\"\n")).lowerBound
-        XCTAssertLessThan(verified, backUpHelper)
+        let start = try XCTUnwrap(install.range(of: "if ! service_starts; then")).lowerBound
+        let commit = try XCTUnwrap(install.range(of: "\nreplacing=''", options: .backwards)).lowerBound
+        XCTAssertLessThan(verified, check)
+        XCTAssertLessThan(check, backUpHelper)
         XCTAssertLessThan(backUpHelper, backUpPlist)
         XCTAssertLessThan(backUpPlist, stop)
         XCTAssertLessThan(stop, moveHelper)
         XCTAssertLessThan(moveHelper, movePlist)
         XCTAssertLessThan(movePlist, bootstrap)
+        XCTAssertLessThan(bootstrap, start)
+        XCTAssertLessThan(start, commit)
         XCTAssertTrue(install.contains("/usr/bin/install -o root -g wheel -m 0755"))
         XCTAssertTrue(install.contains("/usr/sbin/chown root:wheel \"$plist_stage\""))
         XCTAssertTrue(install.contains("/bin/chmod 0644 \"$plist_stage\""))
@@ -62,6 +68,29 @@ final class HelperClientTests: XCTestCase {
         XCTAssertEqual(decoded["Label"] as? String, label)
         XCTAssertEqual(decoded["ProgramArguments"] as? [String], [helper])
         XCTAssertEqual(decoded["MachServices"] as? [String: Bool], [FanControlIdentifiers.helperMachServiceName: true])
+    }
+
+    func testTheRealHelperGivesTheAnswerTheInstallerExpects() throws {
+        let helper = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+            .appendingPathComponent(FanControlIdentifiers.helperExecutableName)
+        guard FileManager.default.isExecutableFile(atPath: helper.path) else {
+            throw XCTSkip("The helper wasn't built with the tests.")
+        }
+        let process = Process()
+        let (output, errors) = (Pipe(), Pipe())
+        process.executableURL = helper
+        process.arguments = ["--check"]
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        let answer = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let reason = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        XCTAssertFalse(reason.contains("Usage") || reason.contains("root"), reason)
+        // A virtual Mac has no fan controller to read.
+        guard process.terminationStatus == 0 else { throw XCTSkip(reason) }
+        let install = HelperInstallation.installCommand(sourcePath: "/Test/FanControlHelper", sha256: "a")
+        XCTAssertTrue(install.contains("\nexpected_answer='\(answer.trimmingCharacters(in: .newlines))'\n"), answer)
     }
 
     func testAdministratorCancellationMapping() {

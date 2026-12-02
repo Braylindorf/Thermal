@@ -137,8 +137,9 @@ actor HelperSession {
         try await Task.detached(priority: .userInitiated) { try HelperInstallation.install(source: source) }.value
         resetConnection()
 
-        // launchd registers first, then spawns the helper on demand.
-        let deadline = ContinuousClock.now + .seconds(12)
+        // The installer saw it run. If it has left again by now, launchd can hold back its next
+        // start for ten seconds.
+        let deadline = ContinuousClock.now + .seconds(20)
         var lastFailure = "The installed helper did not answer."
         repeat {
             do {

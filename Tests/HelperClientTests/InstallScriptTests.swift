@@ -44,6 +44,90 @@ final class InstallScriptTests: XCTestCase {
         try assertNewHelperInstalled(mac)
     }
 
+    // MARK: Trying the new helper first
+
+    func testNewHelperIsCheckedBeforeTheOldOneIsTouched() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        let result = try mac.install()
+        XCTAssertEqual(result.status, 0, result.errors)
+        XCTAssertEqual(mac.checks, ["installed: \(old.helper), running: \(old.helper)"])
+    }
+
+    func testAHelperThatFailsItsCheckChangesNothing() throws {
+        for outcome in ["fail", "another version", "nothing", "crash", "hang"] {
+            let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+            let before = try mac.files()
+            try mac.set("check-outcome", outcome)
+            let result = try mac.install()
+            XCTAssertNotEqual(result.status, 0, outcome)
+            XCTAssertTrue(result.errors.contains("nothing was changed"), result.errors)
+            XCTAssertEqual(mac.checks.count, 1, outcome)
+            XCTAssertEqual(try mac.files(), before, outcome)
+            XCTAssertEqual(mac.launchctlCalls, [], "the old helper was left alone")
+            XCTAssertEqual(mac.runningHelper, old.helper, outcome)
+        }
+    }
+
+    func testAChangedSourceIsNeverRun() throws {
+        let mac = try ScriptSandbox()
+        XCTAssertNotEqual(try mac.install(sha256: String(repeating: "0", count: 64)).status, 0)
+        XCTAssertEqual(mac.checks, [])
+    }
+
+    func testAFailedFirstInstallRemovesTheDirectoryItMade() throws {
+        for outcome in ["fail", "pass"] {
+            let mac = try ScriptSandbox()
+            try mac.removeHelperDirectory()
+            try mac.set("check-outcome", outcome)
+            let result = try mac.install()
+            XCTAssertEqual(result.status == 0, outcome == "pass", result.errors)
+            XCTAssertEqual(mac.hasHelperDirectory, outcome == "pass")
+            XCTAssertEqual(try mac.files().count, outcome == "pass" ? 2 : 0)
+        }
+    }
+
+    // MARK: Seeing it run
+
+    func testAHelperThatLaunchdRunsIsKept() throws {
+        // It leaves by itself when nothing needs it and stays while an app is connected. If
+        // launchd ever words its answer differently, the check beforehand has to do.
+        for behaviour in ["leaves", "stays", "starts late", "unknown wording"] {
+            let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+            try mac.set("new-helper", behaviour)
+            let result = try mac.install()
+            XCTAssertEqual(result.status, 0, "\(behaviour): \(result.errors)")
+            try assertNewHelperInstalled(mac)
+            XCTAssertEqual(mac.kickstarts, 1)
+        }
+    }
+
+    func testAHelperThatLaunchdCannotRunIsUndone() throws {
+        for behaviour in ["exits with an error", "fails late", "is killed", "exits and is started again", "never starts", "disappears"] {
+            let update = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+            let before = try update.files()
+            try update.set("new-helper", behaviour)
+            let result = try update.install()
+            XCTAssertNotEqual(result.status, 0, behaviour)
+            XCTAssertTrue(result.errors.contains("installation was undone"), result.errors)
+            XCTAssertEqual(try update.files(), before, behaviour)
+            XCTAssertEqual(update.runningHelper, old.helper, behaviour)
+            XCTAssertEqual(update.kickstarts, 1, "only the new helper is started by hand")
+        }
+
+        let unloaded = try ScriptSandbox(helper: old.helper, plist: old.plist)
+        let before = try unloaded.files()
+        try unloaded.set("new-helper", "exits with an error")
+        XCTAssertNotEqual(try unloaded.install().status, 0)
+        XCTAssertEqual(try unloaded.files(), before)
+        XCTAssertNil(unloaded.runningHelper, "it wasn't loaded before")
+
+        let first = try ScriptSandbox()
+        try first.set("new-helper", "exits with an error")
+        XCTAssertNotEqual(try first.install().status, 0)
+        XCTAssertEqual(try first.files(), [:])
+        XCTAssertNil(first.runningHelper)
+    }
+
     // MARK: Rolling back
 
     func testFailedUpdateRestoresAndRestartsThePreviousHelper() throws {
@@ -124,13 +208,15 @@ final class InstallScriptTests: XCTestCase {
 
     func testInterruptionsRollBackAndCannotStopTheRollback() throws {
         // The stand-in signals the script every time it runs, so during the restore as well.
-        for (signal, tool) in [("HUP", "mv"), ("INT", "mv"), ("TERM", "mv"), ("TERM", "bootstrap")] {
+        for (signal, tool) in [("HUP", "mv"), ("INT", "mv"), ("TERM", "mv"), ("TERM", "bootstrap"),
+                               ("TERM", "check"), ("TERM", "kickstart"), ("HUP", "sleep"), ("INT", "sleep"),
+                               ("TERM", "sleep")] {
             let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
             let before = try mac.files()
             try mac.set("signal-during-\(tool)", signal)
-            XCTAssertNotEqual(try mac.install().status, 0)
-            XCTAssertEqual(try mac.files(), before)
-            XCTAssertEqual(mac.runningHelper, old.helper)
+            XCTAssertNotEqual(try mac.install().status, 0, "\(signal) during \(tool)")
+            XCTAssertEqual(try mac.files(), before, "\(signal) during \(tool)")
+            XCTAssertEqual(mac.runningHelper, old.helper, "\(signal) during \(tool)")
         }
     }
 
@@ -242,7 +328,22 @@ private final class ScriptSandbox {
         var mode: Int
     }
 
-    static let newHelper = "new helper"
+    /// Runs from the directory it was staged in, as the real one would.
+    static let newHelper = """
+    #!/bin/sh
+    cd "${0%/*}/.." || exit 99
+    [ "$*" = --check ] && [ -z "${LEAKED:-}" ] || exit 64
+    echo "installed: $(cat 'PrivilegedHelperTools/\(FanControlIdentifiers.helperLabel)' 2>/dev/null), running: $(cat running 2>/dev/null)" >> checks
+    [ ! -e signal-during-check ] || kill -s "$(cat signal-during-check)" "$(cat script-pid)"
+    case "$(cat check-outcome 2>/dev/null)" in
+    fail) exit 1 ;;
+    'another version') echo '0.0.1 \(FanControlIdentifiers.helperProtocolVersion)' ;;
+    nothing) ;;
+    crash) kill -s SEGV $$ ;;
+    hang) exec /bin/sleep 60 ;;
+    *) echo '\(FanControlIdentifiers.helperVersion) \(FanControlIdentifiers.helperProtocolVersion)' ;;
+    esac
+    """
     let root: URL
     let helperName = (FanControlIdentifiers.helperInstallPath as NSString).lastPathComponent
     let plistName = (FanControlIdentifiers.helperPlistPath as NSString).lastPathComponent
@@ -272,6 +373,11 @@ private final class ScriptSandbox {
         echo "$*" >> calls
         service='system/\(FanControlIdentifiers.helperLabel)'
         case "$1" in
+        kickstart)
+          [ "$2" = "$service" ] && [ -e running ] || exit 113
+          echo 0 > started
+          [ "$(cat new-helper 2>/dev/null)" != disappears ] || rm -f running
+          [ ! -e signal-during-kickstart ] || kill -s "$(cat signal-during-kickstart)" "$PPID" ;;
         print)
           left=$(cat failing-prints 2>/dev/null || echo 0)
           if [ "$left" -gt 0 ]; then
@@ -283,7 +389,21 @@ private final class ScriptSandbox {
             left=$(($(cat checks-until-stopped) - 1))
             echo "$left" > checks-until-stopped
             [ "$left" -gt 0 ] || rm -f running stopping checks-until-stopped
-          fi ;;
+          fi
+          # How launchd words what became of the helper, some time passing with each question.
+          never='last exit code = (never exited)'
+          [ -e started ] || { echo "state = not running\n$never"; exit 0; }
+          age=$(($(cat started) + 1))
+          echo "$age" > started
+          case "$(cat new-helper 2>/dev/null):$age" in
+          'unknown wording':*) echo 'status: fine' ;;
+          stays:* | 'starts late':[4-7] | leaves:1 | 'fails late':1 | :[12]) echo "state = running\n$never" ;;
+          'starts late':[123] | 'never starts':*) echo "state = not running\n$never" ;;
+          'exits with an error':* | 'fails late':*) echo 'state = not running\nlast exit code = 78: EX_CONFIG' ;;
+          'exits and is started again':*) echo 'state = running\nlast exit code = 1' ;;
+          'is killed':*) echo 'state = not running\nlast terminating signal = Killed: 9' ;;
+          *) echo 'state = not running\nlast exit code = 0' ;;
+          esac ;;
         bootout)
           [ "$2" = "$service" ] && [ -e running ] || exit 113
           if [ -e checks-until-stopped ]; then
@@ -293,6 +413,7 @@ private final class ScriptSandbox {
           fi
           rm -f running ;;
         bootstrap)
+          rm -f started
           [ "$2" = system ] && [ -f "$3" ] && [ ! -e running ] || exit 37
           [ ! -e signal-during-bootstrap ] || kill -s "$(cat signal-during-bootstrap)" "$PPID"
           left=$(cat failing-bootstraps 2>/dev/null || echo 0)
@@ -319,7 +440,7 @@ private final class ScriptSandbox {
         exec /usr/bin/install "$@"
         """,
         "chown": "[ \"$1\" = root:wheel ] && [ -e \"$2\" ]",
-        "sleep": ":",
+        "sleep": "[ ! -e signal-during-sleep ] || kill -s \"$(cat signal-during-sleep)\" \"$PPID\"",
     ]
 
     /// Moves the production script into the sandbox, and refuses to run it if anything that
@@ -330,7 +451,8 @@ private final class ScriptSandbox {
                              ("install", "/usr/bin/install"), ("chown", "/usr/sbin/chown")] {
             moved = moved.replacingOccurrences(of: path, with: "\(root.path)/stubs/\(tool)")
         }
-        return moved
+        // Long enough for a slow Mac, too long for a test.
+        return moved.replacingOccurrences(of: "alarm 15;", with: "alarm 1;")
     }
 
     private func run(_ script: String) throws -> (status: Int32, errors: String) {
@@ -341,12 +463,12 @@ private final class ScriptSandbox {
                 throw FanControlError.installFailed("The script would use the real \(real).")
             }
         }
-        for count in ["calls", "moves"] { try? manager.removeItem(at: root.appendingPathComponent(count)) }
+        for count in ["calls", "moves", "checks", "started"] { try? manager.removeItem(at: root.appendingPathComponent(count)) }
         let process = Process()
         let errors = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", script]
-        process.environment = ["PATH": "/usr/bin:/bin"]
+        process.arguments = ["-c", "echo $$ > '\(root.path)/script-pid'\n" + script]
+        process.environment = ["PATH": "/usr/bin:/bin", "LEAKED": "from the app"]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = errors
         try process.run()
@@ -367,7 +489,7 @@ private final class ScriptSandbox {
         var found: [String: File] = [:]
         for directory in ["PrivilegedHelperTools", "LaunchDaemons"] {
             let url = root.appendingPathComponent(directory)
-            for name in try manager.contentsOfDirectory(atPath: url.path) {
+            for name in (try? manager.contentsOfDirectory(atPath: url.path)) ?? [] {
                 let path = url.appendingPathComponent(name).path
                 let attributes = try manager.attributesOfItem(atPath: path)
                 let isFile = attributes[.type] as? FileAttributeType == .typeRegular
@@ -383,10 +505,21 @@ private final class ScriptSandbox {
     var runningHelper: String? { state("running") }
     var launchctlCalls: [String] { (state("calls") ?? "").split(separator: "\n").map(String.init) }
     var bootstraps: Int { launchctlCalls.filter { $0.hasPrefix("bootstrap") }.count }
+    var kickstarts: Int { launchctlCalls.filter { $0.hasPrefix("kickstart") }.count }
+    /// What was installed and running each time the new helper was asked to check itself.
+    var checks: [String] { (state("checks") ?? "").split(separator: "\n").map(String.init) }
     var bootouts: Int { launchctlCalls.filter { $0.hasPrefix("bootout") }.count }
 
     func set(_ name: String, _ value: String) throws {
         try value.write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)
+    }
+
+    var hasHelperDirectory: Bool {
+        manager.fileExists(atPath: root.appendingPathComponent("PrivilegedHelperTools").path)
+    }
+
+    func removeHelperDirectory() throws {
+        try manager.removeItem(at: root.appendingPathComponent("PrivilegedHelperTools"))
     }
 
     func link(_ name: String, to target: URL) throws {

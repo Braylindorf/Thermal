@@ -236,8 +236,15 @@ private func selfTest(controller: FanController, reader: any SMCReading, stop: S
 
 private func run() throws {
     let arguments = Array(CommandLine.arguments.dropFirst())
-    guard arguments.isEmpty || arguments == ["--selftest"] else {
-        throw FanControlError.rejected("Usage: FanControlHelper [--selftest]")
+    guard arguments.isEmpty || arguments == ["--check"] || arguments == ["--selftest"] else {
+        throw FanControlError.rejected("Usage: FanControlHelper [--check | --selftest]")
+    }
+    if arguments == ["--check"] {
+        // The installer runs this on a new helper before it replaces the old one. It only
+        // reads, so it needs no root and can run beside a helper that is holding a fan.
+        _ = try SMCFanMonitor(reader: SMCConnection(), readsTarget: false).readFans()
+        print("\(FanControlIdentifiers.helperVersion) \(FanControlIdentifiers.helperProtocolVersion)")
+        return
     }
     guard geteuid() == 0 else { throw FanControlError.rejected("FanControlHelper requires root.") }
 

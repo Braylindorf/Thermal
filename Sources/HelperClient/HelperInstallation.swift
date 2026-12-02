@@ -37,10 +37,12 @@ enum HelperInstallation {
         """
         source=\(shellQuote(sourcePath))
         expected=\(shellQuote(sha256))
+        expected_answer=\(shellQuote("\(FanControlIdentifiers.helperVersion) \(FanControlIdentifiers.helperProtocolVersion)"))
         helper_stage=''
         plist_stage=''
         helper_backup=''
         plist_backup=''
+        made_dir=''
         was_loaded=''
         replacing=''
         put_back() {
@@ -74,13 +76,46 @@ enum HelperInstallation {
           for leftover in "$helper_stage" "$plist_stage" "$helper_backup" "$plist_backup"; do
             [ -z "$leftover" ] || /bin/rm -f "$leftover"
           done
+          # Only ever removes an empty directory.
+          [ -z "$made_dir" ] || [ "$code" -eq 0 ] || /bin/rmdir "$helper_dir"
           exit "$code"
+        }
+        # Whether launchd can run the helper it was just given. One that can't reach the SMC exits
+        # with an error at once, and one that nothing needs leaves by itself after two seconds, so
+        # a clean exit says as much as staying does. Being quick leaves it running for the app to
+        # connect to: launchd won't start it again within ten seconds.
+        service_starts() {
+          /bin/launchctl kickstart "$service" || :
+          tries=0
+          seen_running=0
+          while [ "$tries" -lt 30 ]; do
+            answer=$(/bin/launchctl print "$service" 2>&1) || answer=''
+            case "$answer" in
+              *'last exit code = 0'*) return 0 ;;
+              *'last exit code = (never exited)'*) ;;
+              *'last exit code = '* | *'last exit reason = '* | *'last terminating signal = '*) return 1 ;;
+            esac
+            case "$answer" in
+              *'state = running'*)
+                seen_running=$((seen_running + 1))
+                [ "$seen_running" -lt 2 ] || return 0 ;;
+            esac
+            tries=$((tries + 1))
+            /bin/sleep 0.5
+          done
+          # Apple may reword this answer, which says nothing against a helper that passed its
+          # check. launchd saying that it never ran, or that it is gone, does.
+          case "$answer" in
+            *'last exit code = (never exited)'*) return 1 ;;
+          esac
+          ! service_absent
         }
         trap cleanup EXIT
         trap 'exit 1' HUP INT TERM
         [ ! -d "$helper" ] && [ ! -d "$plist" ] || exit 1
         if [ ! -d "$helper_dir" ]; then
           /bin/mkdir -m 1755 "$helper_dir"
+          made_dir=1
           /usr/sbin/chown root:wheel "$helper_dir"
         fi
         helper_stage=$(/usr/bin/mktemp "${helper}.XXXXXXXX")
@@ -97,6 +132,15 @@ enum HelperInstallation {
         /usr/sbin/chown root:wheel "$plist_stage"
         /bin/chmod 0644 "$plist_stage"
         /usr/bin/plutil -lint "$plist_stage" >/dev/null
+        # Have the copy that would be installed show that it starts, reads this Mac's fans and is
+        # the version the app expects, while the old helper is still in place. It is verified and
+        # only root can change it by now. Nothing the app's environment holds may reach it, and
+        # the alarm outlives the exec to end a copy that hangs.
+        answer=$(/usr/bin/env -i /usr/bin/perl -e 'alarm 15; exec @ARGV or exit 1' "$helper_stage" --check < /dev/null) || answer=''
+        if [ "$answer" != "$expected_answer" ]; then
+          echo "The new helper did not pass its check, so nothing was changed." >&2
+          exit 1
+        fi
         # Back up beside the originals, where only root can write. Links are not followed:
         # this installer never made one, and what it points at may not be root's alone.
         if [ -f "$helper" ] && [ ! -L "$helper" ]; then
@@ -113,6 +157,10 @@ enum HelperInstallation {
         /bin/mv -fh "$helper_stage" "$helper"
         /bin/mv -fh "$plist_stage" "$plist"
         /bin/launchctl bootstrap system "$plist"
+        if ! service_starts; then
+          echo "macOS could not run the new helper, so the installation was undone." >&2
+          exit 1
+        fi
         replacing=''
         """
     }
