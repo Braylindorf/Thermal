@@ -93,9 +93,14 @@ done
 INFO_PLIST_SRC="${PROJECT_ROOT}/Support/Info.plist"
 ICON_SRC="${PROJECT_ROOT}/Support/AppIcon.icns"
 COMPOSER_SRC="${PROJECT_ROOT}/Support/AppIcon.icon"
+LEGAL_FILES=(LICENSE NOTICE)
 
 [[ -f "${INFO_PLIST_SRC}" ]] || die "missing ${INFO_PLIST_SRC}"
 [[ -f "${ICON_SRC}" ]] || die "missing ${ICON_SRC} (run scripts/make-icon.swift to generate it)"
+for legal_file in "${LEGAL_FILES[@]}"; do
+    [[ -f "${PROJECT_ROOT}/${legal_file}" && -s "${PROJECT_ROOT}/${legal_file}" ]] || \
+        die "missing or empty ${PROJECT_ROOT}/${legal_file} (every copy of the app must include it)"
+done
 
 SDK_VERSION="$(xcrun --show-sdk-version)"
 [[ "${SDK_VERSION}" =~ ^[0-9]+(\.[0-9]+)*$ ]] || die "could not determine active macOS SDK version"
@@ -174,6 +179,12 @@ fi
 
 # Preserve the hand-rendered small sizes in the standalone pre-Liquid Glass icon.
 cp -p "${ICON_SRC}" "${STAGING_BUNDLE}/Contents/Resources/AppIcon.icns"
+
+# Redistributed copies must carry the license and attribution, so the signature covers them.
+for legal_file in "${LEGAL_FILES[@]}"; do
+    cp -p "${PROJECT_ROOT}/${legal_file}" "${STAGING_BUNDLE}/Contents/Resources/${legal_file}"
+done
+
 printf 'APPL????' > "${STAGING_BUNDLE}/Contents/PkgInfo"
 
 plutil -lint "${STAGED_INFO_PLIST}" >/dev/null || die "bundled Info.plist failed plutil -lint"
