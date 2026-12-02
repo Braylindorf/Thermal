@@ -96,7 +96,7 @@ final class RecoveryTests: XCTestCase {
                     controller.tick()
                     XCTAssertEqual(smc.values[key]?.bytes, [0], key)
                     controller.tick()
-                    XCTAssertNil(controller.nextTickDelay(clientConnected: false), key)
+                    XCTAssertTrue(controller.canExitWhenIdle, key)
                 }
             }
         }
@@ -137,7 +137,7 @@ final class RecoveryTests: XCTestCase {
             XCTAssertEqual(smc.values[key]?.bytes, [0], key)
             smc.now = 6
             controller.tick()
-            XCTAssertNil(controller.nextTickDelay(clientConnected: false), key)
+            XCTAssertTrue(controller.canExitWhenIdle, key)
             XCTAssertNil(controller.state().lastAutomaticRevert?.id, key)
         }
     }
@@ -405,7 +405,7 @@ final class RecoveryTests: XCTestCase {
         }
         smc.now += 60
         controller.tick()
-        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+        XCTAssertTrue(controller.canExitWhenIdle)
     }
 
     func testImplausibleValueFromAHotSensorIsNotACoolReading() {
@@ -518,8 +518,27 @@ final class RecoveryTests: XCTestCase {
         unlocked.now = 2
         controller.tick()
         XCTAssertEqual(unlocked.values["Ftst"]?.bytes, [0])
-        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+        XCTAssertTrue(controller.canExitWhenIdle)
         XCTAssertNil(controller.state().lastAutomaticRevert?.id)
+    }
+
+    func testIdleHelperStaysUntilLaunchdWouldStartTheNextOneAtOnce() {
+        let smc = SimulatedSMC(hasUnlock: false)
+        smc.now = 100
+        let controller = smc.controller()
+        controller.start()
+        smc.now = 102
+        controller.tick()
+        controller.disconnected()
+        smc.now = 104
+        controller.tick()
+        XCTAssertTrue(controller.canExitWhenIdle)
+        smc.now = 109.9
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
+        // Being told to stop is another matter.
+        XCTAssertNil(controller.nextTickDelay(clientConnected: false, stopping: true))
+        smc.now = 110
+        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
     }
 
     func testFanlessMacStillLetsTheHelperExit() {
@@ -544,11 +563,11 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
         smc.now = 2
         controller.tick()
-        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+        XCTAssertTrue(controller.canExitWhenIdle)
         controller.disconnected()
         smc.now = 4
         controller.tick()
-        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+        XCTAssertTrue(controller.canExitWhenIdle)
         XCTAssertNil(controller.state().lastAutomaticRevert?.id)
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 1200)) {
             XCTAssertEqual($0.localizedDescription,
@@ -575,7 +594,7 @@ final class RecoveryTests: XCTestCase {
                 controller.tick()
             }
             XCTAssertEqual(smc.values["F0Md"]?.bytes, [0])
-            XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+            XCTAssertTrue(controller.canExitWhenIdle)
             XCTAssertNil(controller.state().lastAutomaticRevert?.id)
         }
     }
@@ -594,7 +613,7 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
         smc.now = 4
         controller.tick()
-        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+        XCTAssertTrue(controller.canExitWhenIdle)
     }
 
     func testMissingModeReadbackKeepsPreviouslyHeldFanPending() throws {
@@ -612,7 +631,7 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
         smc.now = 4
         controller.tick()
-        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+        XCTAssertTrue(controller.canExitWhenIdle)
     }
 
     func testListedSensorWhoseLookupKeepsMissingIsCheckedOnTheNextScan() {

@@ -66,7 +66,7 @@ final class ControlSimulationTests: XCTestCase {
                 }
                 await mac.time.advance(2) {}
                 XCTAssertTrue(mac.hardware.manual.isEmpty, "after running for \(runs) s")
-                await mac.time.advance(5) {}
+                await mac.time.advance(13) {}
                 XCTAssertFalse(mac.helper?.isRunning ?? true, "with nothing left to do")
                 let start = mac.helper?.startedAt
                 await mac.time.advance(30) {}
@@ -82,7 +82,7 @@ final class ControlSimulationTests: XCTestCase {
             Task { _ = await control.status() }
             await mac.time.advance(1) {}
             await control.disconnectIfIdle()
-            await mac.time.advance(5) {}
+            await mac.time.advance(13) {}
             XCTAssertFalse(mac.helper?.isRunning ?? true)
             let before = mac.time.newID()
             await mac.time.advance(120) {}

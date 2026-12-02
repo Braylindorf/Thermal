@@ -30,6 +30,10 @@ package final class FanController {
     private var cleanupPending = true
     /// Startup and disconnect recovery get a second check on a later tick.
     private var secondPassOwed = false
+    private var startedAt: TimeInterval = 0
+    /// launchd lets ten seconds pass between two starts of a program. A helper that left sooner would
+    /// keep whoever opens the panel again waiting, longer than the app waits for an answer.
+    private static let shortestRun: TimeInterval = 10
     private var lastCall: TimeInterval = 0
     private var lastThermalCheck = -Double.infinity
     private var lastCountedScan = -Double.infinity
@@ -68,7 +72,7 @@ package final class FanController {
     /// A nil delay means the daemon can exit.
     package func nextTickDelay(clientConnected: Bool, stopping: Bool = false) -> Int? {
         if stopping { return canExit ? nil : 2 }
-        if !clientConnected && canExitWhenIdle { return nil }
+        if !clientConnected && canExitWhenIdle { return clock() - startedAt < Self.shortestRun ? 2 : nil }
         if !canExit || secondPassOwed || (clientConnected && thermalFailsafe) { return 2 }
         // With fans back in Auto and no client, only a cooldown latch can keep the
         // daemon alive. Check infrequently so lingering heat or missing sensors are cheap.
@@ -79,6 +83,7 @@ package final class FanController {
     // decision: a leftover from a previous run, the app's own connection closing, or the
     // helper being stopped are not safety events, and the app may re-apply after them.
     package func start() {
+        startedAt = clock()
         returnToMacOS("Startup returned leftover fan control to macOS.")
         secondPassOwed = true
     }

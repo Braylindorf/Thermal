@@ -148,6 +148,8 @@ final class SimulatedHelper {
     let hardware: SimulatedHardware
     let time: VirtualTime
     let startedAt: TimeInterval
+    /// The same moment on the clock that runs on during sleep.
+    let launchedAt: TimeInterval
     private(set) var isRunning = true
     private(set) var client: SimulatedLink?
     private(set) var reverts: [Revert] = []
@@ -169,6 +171,7 @@ final class SimulatedHelper {
         lastCall = time.awake
         clientLeftAt = time.awake
         controller = FanController(hardware: hardware, clock: { time.now }, awakeClock: { time.awake })
+        launchedAt = time.now
         perform { $0.start() }
     }
 
@@ -234,6 +237,7 @@ final class SimulatedHelper {
         guard isRunning else { return }
         guard let interval = controller.nextTickDelay(clientConnected: client != nil) else {
             if !hardware.manual.isEmpty { violation("exited while fans were held: \(hardware.manual)") }
+            if time.now - launchedAt < SimulatedMac.startInterval { violation("left before launchd would start the next one at once") }
             return stop()
         }
         guard interval != tickInterval else { return }
@@ -532,7 +536,7 @@ final class SimulatedMac: @unchecked Sendable {
     private(set) var counts: [String: Int] = [:]
     private var hotSince: TimeInterval?
     /// launchd lets this much time pass between two starts of a program.
-    private static let startInterval: TimeInterval = 10
+    static let startInterval: TimeInterval = 10
     private var lastStart = -Double.infinity
 
     init(seed: UInt64) {
