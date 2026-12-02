@@ -140,7 +140,7 @@ final class IdleControlTests: XCTestCase {
             seed(store, intent: [0: .custom(rpm: 3200)])
             let h = Harness(store: store) { config in
                 config.backgroundInterval = 2
-                config.now = { Date(timeIntervalSinceReferenceDate: time.now) }
+                config.now = { testInstant(time.now) }
                 config.sleeper = { await time.wait($0) }
                 config.messageDuration = 0
             }

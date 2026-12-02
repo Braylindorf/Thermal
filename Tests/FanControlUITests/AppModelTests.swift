@@ -845,12 +845,12 @@ final class MenuBarItemTests: XCTestCase {
 
     func testOrdinaryReadingsNeverResizeTheItem() {
         var slot = ReadoutSlot()
-        let now = Date()
+        let now = ContinuousClock.now
         var widths = Set<CGFloat>()
         for (offset, text) in ["38°", "72°", "99°", "41°"].enumerated() {
             for manual in [false, true] {
                 let metrics = MenuBarImage.textMetrics(for: key(text, manual: manual))
-                let width = slot.width(actual: metrics.actual, reserved: metrics.reserved, now: now.addingTimeInterval(Double(offset)))
+                let width = slot.width(actual: metrics.actual, reserved: metrics.reserved, now: now + .seconds(Double(offset)))
                 widths.insert(MenuBarImage.make(key(text, manual: manual), textWidth: width, thickness: 22).size.width)
             }
         }
@@ -859,7 +859,7 @@ final class MenuBarItemTests: XCTestCase {
 
     func testAHotSpellWidensTheItemAndTheWidthComesBack() {
         var slot = ReadoutSlot()
-        let start = Date()
+        let start = ContinuousClock.now
         let normal = MenuBarImage.textMetrics(for: key("72°"))
         let hot = MenuBarImage.textMetrics(for: key("100°"))
         XCTAssertGreaterThan(hot.actual, hot.reserved)
@@ -868,17 +868,17 @@ final class MenuBarItemTests: XCTestCase {
         XCTAssertNil(slot.timeUntilShrink(now: start))
 
         // Three digits: wider at once.
-        XCTAssertEqual(slot.width(actual: hot.actual, reserved: hot.reserved, now: start.addingTimeInterval(1)), hot.actual)
+        XCTAssertEqual(slot.width(actual: hot.actual, reserved: hot.reserved, now: start + .seconds(1)), hot.actual)
 
         // Hovering around the boundary doesn't make the menu bar jiggle...
-        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: start.addingTimeInterval(5)), hot.actual)
-        XCTAssertEqual(slot.timeUntilShrink(now: start.addingTimeInterval(5)) ?? -1, ReadoutSlot.hold - 4, accuracy: 0.001)
+        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: start + .seconds(5)), hot.actual)
+        XCTAssertEqual(slot.timeUntilShrink(now: start + .seconds(5)) ?? -1, ReadoutSlot.hold - 4, accuracy: 0.001)
 
         // ...but once it has cooled for a while the extra width is given back, for good.
-        let later = start.addingTimeInterval(1 + ReadoutSlot.hold)
+        let later = start + .seconds(1 + ReadoutSlot.hold)
         XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: later), normal.reserved)
         XCTAssertNil(slot.timeUntilShrink(now: later))
-        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: later.addingTimeInterval(600)), normal.reserved)
+        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: later + .seconds(600)), normal.reserved)
     }
 
     func testAnchorFrameAlignsFlushWithHighlightPill() {

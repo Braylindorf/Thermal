@@ -339,7 +339,7 @@ final class RevertDeliveryTests: XCTestCase {
     func testACurveAlreadyWaitingForTheSliderThrottleCannotOutrunAKnownRevert() async {
         let throttle = Gate()
         let h = Harness { config in
-            config.now = { Date(timeIntervalSinceReferenceDate: 0) }
+            config.now = { testInstant(0) }
             config.sleeper = { seconds in
                 if seconds < 1 { await throttle.wait() }
             }

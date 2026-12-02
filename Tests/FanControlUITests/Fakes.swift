@@ -418,3 +418,7 @@ func seed(_ store: InMemoryPreferenceStore, settings: AppSettings? = nil, intent
     if let settings { coder.save(settings) }
     if let intent { coder.save(intent) }
 }
+
+/// A moment on the model's clock, in seconds from a fixed start.
+func testInstant(_ seconds: TimeInterval) -> ContinuousClock.Instant { testStart + .seconds(seconds) }
+private let testStart = ContinuousClock.now

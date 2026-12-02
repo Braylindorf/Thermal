@@ -80,7 +80,7 @@ final class StatusItemController: NSObject {
         guard force || key != renderedLabel else { return }
         if key.readout != renderedLabel?.readout || key.unit != renderedLabel?.unit { readoutSlot.reset() }
         let metrics = MenuBarImage.textMetrics(for: key)
-        let textWidth = readoutSlot.width(actual: metrics.actual, reserved: metrics.reserved, now: Date())
+        let textWidth = readoutSlot.width(actual: metrics.actual, reserved: metrics.reserved, now: .now)
         if key != renderedLabel || textWidth != renderedTextWidth {
             let image = MenuBarImage.make(key, textWidth: textWidth, thickness: NSStatusBar.system.thickness)
             button.image = image
@@ -93,7 +93,7 @@ final class StatusItemController: NSObject {
         // text fits again: while it is still too wide, the next change re-renders anyway.
         pendingShrink?.cancel()
         pendingShrink = nil
-        if let wait = readoutSlot.timeUntilShrink(now: Date()) {
+        if let wait = readoutSlot.timeUntilShrink(now: .now) {
             let work = DispatchWorkItem { [weak self] in self?.renderLabel(force: true) }
             pendingShrink = work
             DispatchQueue.main.asyncAfter(deadline: .now() + wait + 0.1, execute: work)
@@ -440,7 +440,7 @@ struct ReadoutSlot {
     static let hold: TimeInterval = 30
 
     private var extraWidth: CGFloat = 0
-    private var lastNeeded: Date?
+    private var lastNeeded: ContinuousClock.Instant?
     /// The latest text needed more than the reserved width.
     private var oversized = false
 
@@ -451,14 +451,14 @@ struct ReadoutSlot {
     }
 
     /// The width to draw with: never less than `reserved` or what the text needs right now.
-    mutating func width(actual: CGFloat, reserved: CGFloat, now: Date) -> CGFloat {
+    mutating func width(actual: CGFloat, reserved: CGFloat, now: ContinuousClock.Instant) -> CGFloat {
         if actual > reserved {
             extraWidth = max(extraWidth, actual)
             lastNeeded = now
             oversized = true
         } else {
             oversized = false
-            if let last = lastNeeded, now.timeIntervalSince(last) >= Self.hold { reset() }
+            if let last = lastNeeded, now - last >= .seconds(Self.hold) { reset() }
         }
         return max(actual, reserved, extraWidth)
     }
@@ -466,9 +466,9 @@ struct ReadoutSlot {
     /// Seconds until held extra width is due to be given back, or nil if there is nothing to
     /// give back yet: none is held, or the latest text still needs it (re-measuring that text
     /// would only push the deadline out again).
-    func timeUntilShrink(now: Date) -> TimeInterval? {
+    func timeUntilShrink(now: ContinuousClock.Instant) -> TimeInterval? {
         guard let last = lastNeeded, !oversized else { return nil }
-        return max(0, Self.hold - now.timeIntervalSince(last))
+        return max(0, Self.hold - (now - last) / .seconds(1))
     }
 }
 

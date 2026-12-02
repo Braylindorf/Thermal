@@ -445,7 +445,7 @@ final class ReadoutSlotTests: XCTestCase {
 
     func testAReadingThatStillNeedsTheExtraWidthNeverArmsTheShrink() {
         var slot = ReadoutSlot()
-        let start = Date()
+        let start = ContinuousClock.now
         let hot = metrics("100°")
         let normal = metrics("72°")
 
@@ -453,17 +453,17 @@ final class ReadoutSlotTests: XCTestCase {
         XCTAssertNil(slot.timeUntilShrink(now: start), "nothing to give back while the text needs it")
 
         // Re-measuring the same hot reading (what the shrink timer used to do) doesn't arm it.
-        let later = start.addingTimeInterval(ReadoutSlot.hold + 0.1)
+        let later = start + .seconds(ReadoutSlot.hold + 0.1)
         XCTAssertEqual(slot.width(actual: hot.actual, reserved: hot.reserved, now: later), hot.actual)
         XCTAssertNil(slot.timeUntilShrink(now: later))
 
         // Once the text fits, the hold counts from the last reading that needed the width...
-        let cooled = later.addingTimeInterval(5)
+        let cooled = later + .seconds(5)
         XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: cooled), hot.actual)
         XCTAssertEqual(slot.timeUntilShrink(now: cooled) ?? -1, ReadoutSlot.hold - 5, accuracy: 0.001)
 
         // ...and the width is given back when it runs out.
-        let due = later.addingTimeInterval(ReadoutSlot.hold)
+        let due = later + .seconds(ReadoutSlot.hold)
         XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: due), normal.reserved)
         XCTAssertNil(slot.timeUntilShrink(now: due))
     }

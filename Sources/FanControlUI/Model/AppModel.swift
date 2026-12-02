@@ -123,7 +123,8 @@ public struct ModelConfiguration: Sendable {
             clock: .continuous
         )
     }
-    public var now: @Sendable () -> Date = { Date() }
+    /// Not `Date`: setting the Mac's clock back would hold up everything that waits its turn.
+    public var now: @Sendable () -> ContinuousClock.Instant = { .now }
     /// Tells macOS not to throttle the app (App Nap would starve the helper's heartbeat) and
     /// returns what ends that again.
     public var beginActivity: @MainActor @Sendable () -> @MainActor () -> Void = {
@@ -298,7 +299,7 @@ public final class AppModel {
     /// We let the helper exit on purpose. Its next start doesn't make a refused speed worth retrying.
     @ObservationIgnored private var awaitingIdleReconnect = false
     /// An idle helper of another version is asked again at most once a minute.
-    @ObservationIgnored private var nextIdleHelperVersionCheck: Date?
+    @ObservationIgnored private var nextIdleHelperVersionCheck: ContinuousClock.Instant?
     /// A poll is reading fans and temperatures. The helper call has its own single flight.
     @ObservationIgnored private var isRefreshing = false
     /// The helper call (state or status) now running, shared by every poll that overlaps it,
@@ -344,7 +345,7 @@ public final class AppModel {
     /// Fans whose hand-back to macOS failed since the last poll. The readings that follow leave
     /// them to the next one, so a hand-back that keeps failing is retried at that pace.
     @ObservationIgnored private var failedHandBacks: Set<Int> = []
-    @ObservationIgnored private var reapplyTimes: [Date] = []
+    @ObservationIgnored private var reapplyTimes: [ContinuousClock.Instant] = []
     /// Fans whose speeds were set aside without being erased from the saved ones.
     @ObservationIgnored private var stillSaved: Set<Int> = []
     @ObservationIgnored private var messageTask: Task<Void, Never>?
@@ -378,7 +379,7 @@ public final class AppModel {
     @ObservationIgnored private(set) var currentOp: ControlOp? { didSet { publishRequests() } }
     /// The write the helper is working on right now.
     @ObservationIgnored private var inFlight: ControlOp?
-    @ObservationIgnored private var lastTargetSentAt: [Int: Date] = [:]
+    @ObservationIgnored private var lastTargetSentAt: [Int: ContinuousClock.Instant] = [:]
     /// Numbers the user's choices, to tell those made before a request from those made since.
     @ObservationIgnored private var choiceRevision = 0
     @ObservationIgnored private var latestChoiceByFan: [Int: Int] = [:]
@@ -538,6 +539,7 @@ public final class AppModel {
     public var canSaveCurrentAsPreset: Bool {
         controlAvailable
             && !fans.isEmpty
+            && !controlsUnlistedFan
             && hasCustomIntent
             && activePreset == nil
             && chosenPreset == nil
@@ -1199,7 +1201,7 @@ public final class AppModel {
         }
         guard canReconcile else { return }
         if case .needsUpdate = status {
-            nextIdleHelperVersionCheck = config.now().addingTimeInterval(60)
+            nextIdleHelperVersionCheck = config.now() + .seconds(60)
         } else {
             nextIdleHelperVersionCheck = nil
         }
@@ -1307,7 +1309,7 @@ public final class AppModel {
     /// Gives up on speeds that keep getting lost. They stay saved: this is no safety decision.
     private func countLoss() {
         let now = config.now()
-        reapplyTimes = reapplyTimes.filter { now.timeIntervalSince($0) < config.reapplyWindow } + [now]
+        reapplyTimes = reapplyTimes.filter { now - $0 < .seconds(config.reapplyWindow) } + [now]
         guard reapplyTimes.count > config.maxReapplies else { return }
         reapplyTimes = []
         setAside(intent, keepingSaved: true)
@@ -1603,7 +1605,9 @@ public final class AppModel {
     /// it. Like `editSensorCurve`, it does nothing once the fan has left its fixed speed.
     func editCustomSpeed(for fanIndex: Int, isFinal: Bool, _ change: (Double) -> Double = { $0 }) {
         guard let rpm = mode(for: fanIndex).customRPM else { return }
-        setCustomSpeed(change(Double(rpm)), for: fanIndex, isFinal: isFinal)
+        // A saved speed can lie outside the range the fan reports now; change the one the card shows.
+        let shown = fans.first { $0.index == fanIndex }?.clampedRPM(Double(rpm)) ?? rpm
+        setCustomSpeed(change(Double(shown)), for: fanIndex, isFinal: isFinal)
     }
 
     // MARK: - Saved Presets
@@ -1852,7 +1856,7 @@ public final class AppModel {
             currentOp = op
             queue.removeFirst()
             if case .target(let fan, _, true) = op, let last = lastTargetSentAt[fan] {
-                let wait = config.sliderThrottle - config.now().timeIntervalSince(last)
+                let wait = config.sliderThrottle - (config.now() - last) / .seconds(1)
                 if wait > 0 {
                     let choice = latestChoiceByFan[fan]
                     startOwedRefresh() // nothing is with the helper while this waits

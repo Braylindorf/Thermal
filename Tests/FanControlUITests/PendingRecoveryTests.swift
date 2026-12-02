@@ -203,7 +203,7 @@ final class PendingRecoveryTests: XCTestCase {
             var configuration = ModelConfiguration()
             configuration.beginActivity = { {} }
             configuration.sleeper = { await time.wait($0) }
-            configuration.now = { Date(timeIntervalSinceReferenceDate: time.now) }
+            configuration.now = { testInstant(time.now) }
             let model = AppModel(services: AppServices(fans: mac.hardware, temperatures: mac.hardware, control: control),
                                  store: store, loginItem: FakeLoginItem(), configuration: configuration)
             Task { await model.start() }

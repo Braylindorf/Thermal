@@ -100,7 +100,7 @@ Beyond those two files, Thermal writes only its own preferences (`dev.braylin.Th
 The privileged helper enforces all safety invariants itself, regardless of what the app or any other local process requests:
 
 - **Minimal surface:** Exposes only 4 XPC methods (`getState`, `setFanAuto`, `setFanTarget`, `setAllFansAuto`). It cannot write arbitrary SMC keys, touch files, or run commands.
-- **Hardware bounds:** Every target RPM is clamped to the fan's rated `F<n>Mn...F<n>Mx` range read fresh from the SMC. A fan without a valid range cannot be controlled.
+- **Hardware bounds:** Every target RPM is clamped to the fan's rated `F<n>Mn...F<n>Mx` range read fresh from the SMC. Without a valid range, Thermal can return a fan to Auto but cannot set a manual speed.
 - **Automatic fail-safe handback:** Fans return to macOS when the app quits or crashes, if heartbeats stop for 30 seconds, and when the helper shuts down. Before sleep, Thermal asks for every fan to return to macOS and holds sleep back for up to one second while that is confirmed. When every fan is on Auto, the panel is closed and nothing is left to watch, the app drops its XPC session and the helper exits completely.
 - **Thermal failsafe:** If any plausible SMC temperature sensor (`1–125 °C`) reaches **102 °C** while any fan is held below full speed (or if temperature readings become unavailable), every fan returns to macOS and lower speeds are refused until the Mac cools below **85 °C**. Full Blast is never overridden.
 

@@ -58,7 +58,7 @@ final class MenuBarReadoutRegressionTests: XCTestCase {
             (MenuBarReadout.temperature, "72°", "—"), (.both, "72° 1.6k", "— 1.6k")
         ] {
             var slot = ReadoutSlot()
-            let now = Date()
+            let now = ContinuousClock.now
             let normal = MenuBarImage.Key(manual: false, text: normalText, readout: readout, unit: .celsius)
             let normalMetrics = MenuBarImage.textMetrics(for: normal)
             let normalWidth = slot.width(actual: normalMetrics.actual, reserved: normalMetrics.reserved, now: now)

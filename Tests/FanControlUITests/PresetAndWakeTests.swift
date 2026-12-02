@@ -295,6 +295,27 @@ final class SavedPresetInEffectTests: XCTestCase {
         }
     }
 
+    func testNothingIsSavedAsAPresetWhileAFanItWouldLeaveOutIsHeld() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3200, for: 0, isFinal: true)
+        h.model.setCustomSpeed(3250, for: 1, isFinal: true)
+        await h.settle()
+        XCTAssertTrue(h.model.canSaveCurrentAsPreset)
+
+        h.fans.fans = [FakeFans.standard[0]]
+        await h.poll()
+        XCTAssertNotNil(h.model.forcedTargets[1])
+        XCTAssertFalse(h.model.canSaveCurrentAsPreset)
+        h.model.saveCurrentAsPreset(named: "Half")
+        XCTAssertTrue(h.model.settings.savedPresets.isEmpty)
+
+        h.fans.fans = FakeFans.standard
+        await h.poll()
+        h.model.saveCurrentAsPreset(named: "Both")
+        XCTAssertEqual(h.model.settings.savedPresets.map(\.modes), [[0: .custom(rpm: 3200), 1: .custom(rpm: 3250)]])
+    }
+
     func testFullBlastIsNotActiveWhileALowerSpeedIsOnItsWay() async {
         let h = Harness()
         await h.start()

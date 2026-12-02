@@ -346,12 +346,9 @@ struct SpeedControl: View {
     let model: AppModel
     let fan: FanReading
 
-    private var requested: Double {
-        model.mode(for: fan.index).customRPM.map(Double.init) ?? fan.lowestRPM
-    }
-
     var body: some View {
         let slider = CardSlider.speed(model: model, fan: fan)
+        let requested = slider.value.wrappedValue
         VStack(spacing: 4) {
             Slider(slider)
                 .controlSize(.small)

@@ -39,7 +39,7 @@ final class HandBackRecoveryTests: XCTestCase {
     }
 
     func testLongSleepWithCompletedHandBackDoesNotMaskAnUnseenWatchdogRevert() async {
-        let clock = TestDate()
+        let clock = TestClock()
         let h = Harness { $0.now = { clock.now } }
         await h.start()
         h.model.setCustomSpeed(3250, for: 0, isFinal: true)
@@ -56,7 +56,7 @@ final class HandBackRecoveryTests: XCTestCase {
     }
 
     func testAnAwakeWatchdogSurvivesALongSleepThatAlsoDelaysTheHandBack() async {
-        let clock = TestDate()
+        let clock = TestClock()
         let h = Harness { $0.now = { clock.now } }
         await h.start()
         h.model.setCustomSpeed(3250, for: 0, isFinal: true)
@@ -161,12 +161,12 @@ final class HandBackRecoveryTests: XCTestCase {
     }
 }
 
-private final class TestDate: @unchecked Sendable {
+private final class TestClock: @unchecked Sendable {
     private let lock = NSLock()
-    private var date = Date()
-    var now: Date { lock.withLock { date } }
+    private var instant = ContinuousClock.now
+    var now: ContinuousClock.Instant { lock.withLock { instant } }
 
     func advance(by interval: TimeInterval) {
-        lock.withLock { date.addTimeInterval(interval) }
+        lock.withLock { instant += .seconds(interval) }
     }
 }

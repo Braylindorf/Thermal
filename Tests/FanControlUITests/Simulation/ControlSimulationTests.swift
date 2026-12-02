@@ -590,7 +590,7 @@ final class ControlSimulation {
         let control = SimulatedControl(mac: mac)
         var configuration = ModelConfiguration()
         let time = time, activity = ActivityRecorder()
-        configuration.now = { Date(timeIntervalSinceReferenceDate: time.now) }
+        configuration.now = { testInstant(time.now) }
         configuration.beginActivity = { activity.begin() }
         configuration.sleeper = { await time.wait($0) }
         let model = AppModel(services: AppServices(fans: hardware, temperatures: hardware, control: control),

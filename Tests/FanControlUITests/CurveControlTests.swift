@@ -145,6 +145,21 @@ final class CardSliderTests: XCTestCase {
         await h.settle()
     }
 
+    func testASpeedSavedOutsideTheRatedRangeStepsFromWhereTheSliderShowsIt() async {
+        for (rpm, shown, step, stepped) in [(9000, 5779.0, AccessibilityAdjustmentDirection.decrement, 5675),
+                                            (500, 1200, .increment, 1300)] {
+            let store = InMemoryPreferenceStore()
+            seed(store, intent: [0: .custom(rpm: rpm)])
+            let h = Harness(store: store)
+            await h.start()
+            let speed = CardSlider.speed(model: h.model, fan: h.model.fans[0])
+            XCTAssertEqual(speed.value.wrappedValue, shown)
+            speed.adjust(step)
+            XCTAssertEqual(h.model.mode(for: 0), .custom(rpm: stepped))
+            await h.settle()
+        }
+    }
+
     func testTheSpeedSliderDragsStepsAndStaysInTheRatedRange() async {
         let h = await card(.custom(rpm: 3000))
         let speed = CardSlider.speed(model: h.model, fan: h.model.fans[0])
