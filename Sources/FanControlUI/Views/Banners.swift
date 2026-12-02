@@ -20,13 +20,21 @@ struct NoticeBanner: View {
             let control: String
             if !model.controlAvailable {
                 control = "The helper isn't answering, so fan speeds can't be changed right now."
-            } else if model.isRecovering {
-                control = "The helper is still returning the fans to Auto. Full Blast will work once that is done. Lower speeds return below \(resume)."
             } else {
-                let cooling = model.forcedTargets.isEmpty
-                    ? "macOS is managing the fans."
-                    : "Fans still held at full speed can stay there."
-                control = "\(cooling) Full Blast still works. Lower speeds return below \(resume)."
+                let recovering = model.isRecovering
+                let cooling: String
+                if recovering {
+                    cooling = "The helper is still returning the fans to Auto."
+                } else {
+                    cooling = model.forcedTargets.isEmpty
+                        ? "macOS is managing the fans."
+                        : "Fans still held at full speed can stay there."
+                }
+                let fullBlast = recovering ? "Full Blast will work once that is done." : "Full Blast still works."
+                var sentences = [cooling]
+                if model.unavailableReason(for: .fullBlast) == nil { sentences.append(fullBlast) }
+                sentences.append("Lower speeds return below \(resume).")
+                control = sentences.joined(separator: " ")
             }
             return ("thermometer.sun.fill", "Safety limit is on", "\(reading) \(control)", .orange)
         case .cooled:

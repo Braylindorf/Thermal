@@ -64,6 +64,21 @@ final class BannerCopyTests: XCTestCase {
         }
     }
 
+    func testFailsafeNoticeOmitsFullBlastWhenNoRangeIsUsable() async {
+        for recovering in [false, true] {
+            let h = await tooHot(recovering: recovering)
+            h.fans.fans = FakeFans.standard.map {
+                FanReading(index: $0.index, name: $0.name, currentRPM: $0.currentRPM,
+                           minRPM: 0, maxRPM: 0, targetRPM: nil, isForced: false)
+            }
+            await h.poll()
+
+            XCTAssertNotNil(h.model.unavailableReason(for: .fullBlast))
+            let control = recovering ? "The helper is still returning the fans to Auto." : "macOS is managing the fans."
+            XCTAssertEqual(banner(h).body, "The hottest sensor last read 104°C. \(control) Lower speeds return below 85°C.")
+        }
+    }
+
     /// Full Blast can be picked meanwhile. It is sent once the fans are back, and shown as on its way.
     func testFullBlastPickedWhileTheFansAreStillBeingReturnedShowsAsApplyingUntilItIs() async {
         let h = await tooHot(recovering: true)
