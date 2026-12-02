@@ -8,7 +8,7 @@ public protocol PreferenceStore: AnyObject {
     func set(_ data: Data?, forKey key: String)
 }
 
-/// The app's own UserDefaults domain (`dev.braylin.MacFanControl`), nothing else.
+/// The app's own UserDefaults domain (`dev.braylin.Thermal`), nothing else.
 public final class UserDefaultsPreferenceStore: PreferenceStore {
     private let defaults: UserDefaults
 
@@ -17,7 +17,7 @@ public final class UserDefaultsPreferenceStore: PreferenceStore {
     }
 
     /// The real app's domain. Inside the bundled app this is `.standard`; when the executable
-    /// runs unbundled (e.g. `swift run MacFanControl`) it still writes to the app's domain
+    /// runs unbundled (e.g. `swift run Thermal`) it still writes to the app's domain
     /// rather than one named after the bare executable.
     public static func appDomain() -> UserDefaultsPreferenceStore {
         if Bundle.main.bundleIdentifier == FanControlIdentifiers.appBundleID {

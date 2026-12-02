@@ -114,7 +114,7 @@ struct SettingsPage: View {
                     .controlCenterCapsuleGlass()
                 Spacer()
                 Button { NSApp.terminate(nil) } label: {
-                    Label("Quit Mac Fan Control", systemImage: "power")
+                    Label("Quit Thermal", systemImage: "power")
                         .labelStyle(CompactIconLabelStyle())
                 }
                 .nativeGlassButton()

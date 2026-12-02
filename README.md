@@ -1,65 +1,118 @@
-# Mac Fan Control
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Support/Logo/lockup-on-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="Support/Logo/lockup-on-light.svg">
+    <img alt="Thermal" src="Support/Logo/lockup-on-light.svg" height="56">
+  </picture>
+</p>
 
-A menu bar app for macOS that shows fan speeds and temperatures and lets you set fan speed safely.
+<p align="center">
+  <strong>A lightweight, native macOS menu bar fan controller and thermal monitor for Apple Silicon.</strong><br>
+  Zero third-party dependencies · Zero network calls · Native Control Center Liquid Glass UI · ~3.8 MB
+</p>
 
-- **Presets:** Silent (every fan at its rated minimum), Auto (macOS in control), Full Blast (every fan at its rated maximum).
-- **Per fan:** Auto, or Custom with a slider bounded to that fan's rated range.
-- **Temperatures:** CPU, GPU, storage and battery at a glance, with the full named sensor list on demand.
-- **Background:** no Dock icon; optional Launch at login; optional temperature or speed readout beside the icon.
+---
 
-Built and verified on a MacBook Pro (M1 Pro, 2 fans), macOS 27.2. No third-party dependencies.
+## Features
 
-## Build and run
+- **One-tap presets:** **Silent** (every fan at its rated minimum), **Auto** (macOS in control), and **Full Blast** (every fan at its rated maximum), plus up to **4 custom saved presets**.
+- **Per-fan control:** Switch each fan between **Auto**, **Fixed** (constant RPM slider bounded to that fan's rated range), or **Curve** (linear temperature-to-RPM ramp with hysteresis tied to CPU, GPU, Storage, Battery, Hottest, or any individual sensor).
+- **Linked fans:** On multi-fan Macs, toggle **Link all fans** to scale asymmetric fans proportionally or sync curves with one control.
+- **Temperatures at a glance:** Headline CPU, GPU, Storage, and Battery readings plus the full grouped sensor list on demand, with automatic **passively cooled Mac** support (MacBook Airs run cleanly as a temperature monitor with zero helper prompts).
+- **Zero-overhead idle:** No Dock icon, optional Launch at login, customizable menu bar readout (icon, chosen temperature sensor, fan speed, or both), and the root helper exits automatically (`0 MB RAM`, `0% CPU`) whenever fans are on Auto.
+
+---
+
+## Build & Install
+
+Requires macOS 14+ (native Liquid Glass UI on macOS 26+) and Xcode / Swift 6 toolchain.
 
 ```sh
-scripts/build-app.sh      # builds build/Mac Fan Control.app (ad-hoc signed)
-open "build/Mac Fan Control.app"
-scripts/install-app.sh    # optional: copies it to /Applications
+scripts/build-app.sh      # builds build/Thermal.app (ad-hoc signed)
+open "build/Thermal.app"
+scripts/install-app.sh    # optional: copies Thermal.app to /Applications
 ```
 
-Turn on **Launch at login** in the app's Settings after putting the app where it will live; macOS registers the app at its current location.
+> **Note on Gatekeeper & signing:** Release builds are currently ad-hoc signed (no Apple Developer ID). Building locally with `scripts/build-app.sh` works without Gatekeeper prompts. If you download a prebuilt archive from GitHub Releases, macOS Gatekeeper may quarantine it until cleared or built from source.
 
-`swift test` runs the test suites. `scripts/build-demo.sh --run` builds and runs the SDK-stamped interface against simulated hardware (native Liquid Glass on macOS 26+, no fan access, no helper). `swift run smcprobe --report` prints an anonymized hardware report of what the SMC exposes.
+Turn on **Launch at login** in Thermal's Settings after placing `Thermal.app` in `/Applications`; macOS registers the app at its current location.
 
-## What it touches on your Mac
+### Developer & Diagnostic Commands
 
-Reading fan speeds and temperatures needs no special rights. Changing fan speed needs root, so the first time you choose **Enable Fan Control…** macOS asks for your administrator password once and the app installs one small helper:
+```sh
+swift test                      # run all 6 unit test suites
+scripts/build-demo.sh --run     # run Thermal against simulated hardware (SDK-stamped Liquid Glass, no SMC/helper)
+swift run smcprobe --report     # print an anonymized SMC hardware report for your Mac
+scripts/release.sh              # build and package build/Thermal-<version>-<arch>.zip + SHA-256
+```
+
+---
+
+## Hardware Compatibility (Apple Silicon)
+
+Thermal supports the Apple Silicon SMC protocol across M1–M5 (including `Ftst` unlock handling for M3/M4/M5 `thermalmonitord` Mode 3 firmware, `F<n>ID` fan labels, and fanless MacBook Air detection).
+
+| Mac / Chip Family | Fan Topology | Status |
+| :--- | :--- | :--- |
+| MacBook Pro 14"/16" (M1 Pro) | 2 fans | **Verified on hardware** |
+| MacBook Air (M1–M5) | 0 fans (passively cooled) | Supported (temperature-only mode) — seeking confirmation |
+| MacBook Pro 13"/14" (M1–M5 base) | 1 fan | Supported — seeking confirmation |
+| MacBook Pro 14"/16" (M2/M3/M4/M5 Pro/Max) | 2 fans | Supported (`Ftst` unlock) — seeking confirmation |
+| Mac mini / 24" iMac (M1–M4) | 1–2 fans | Supported — seeking confirmation |
+| Mac Studio / Mac Pro (M1–M4) | 2+ fans | Supported (`F<n>ID` naming + scroll clamping) — seeking confirmation |
+
+Have another M-series Mac? Run `swift run smcprobe --report` and share the anonymized output via a **Hardware Compatibility Report** issue to help expand verified coverage.
+
+---
+
+## What It Touches on Your Mac
+
+Reading fan speeds and temperatures needs no special privileges. Changing fan speeds requires root, so the first time you choose **Enable Fan Control…** macOS asks for your administrator password once to install one minimal helper:
 
 | File | Purpose |
 | --- | --- |
-| `/Library/PrivilegedHelperTools/dev.braylin.MacFanControl.helper` | The helper (owned by root, not writable by anyone else) |
-| `/Library/LaunchDaemons/dev.braylin.MacFanControl.helper.plist` | Tells macOS to start the helper when the app asks for it |
+| `/Library/PrivilegedHelperTools/dev.braylin.Thermal.helper` | The helper (`root:wheel`, `0755`, not user-writable) |
+| `/Library/LaunchDaemons/dev.braylin.Thermal.helper.plist` | Lets `launchd` start the helper on demand when the app needs it |
 
-Beyond those two files the app writes only its own preferences (`dev.braylin.MacFanControl`) and, if you turn it on, its Launch at login entry. It makes no network connections.
+Beyond those two files, Thermal writes only its own preferences (`dev.braylin.Thermal`) and, if enabled, its Launch at login entry. It makes no network connections.
 
-**To remove everything:** Settings → Remove Helper… (deletes both files), turn off Launch at login, then delete the app. To clear preferences: `defaults delete dev.braylin.MacFanControl`.
+**To remove everything:** Settings → **Remove Helper…** (hands fans back to macOS and deletes both files), turn off Launch at login, then delete `Thermal.app`. To clear preferences: `defaults delete dev.braylin.Thermal`.
 
-## Safety rules
+---
 
-The helper enforces these itself, whatever the app (or any other program) asks for:
+## Safety Rules
 
-- It can only hand a fan to macOS or hold a fan at a speed. It cannot write anything else, touch files or run programs.
-- Every speed is limited to the fan's rated minimum and maximum, read from the hardware at the moment of the request. A fan whose range can't be read can't be controlled.
-- Fans return to macOS when the app quits or crashes, when the app is silent for 30 seconds, and when the helper stops. The helper exits when nothing needs it.
-- Thermal failsafe: if the hottest sensor reaches 102 °C while any fan is held below full speed, every fan returns to macOS and lower speeds are refused until it cools below 85 °C. Full Blast is never overridden, because nothing cools harder.
-- The app hands fans back before sleep and puts your speeds back on wake. After a failsafe it waits for you instead of re-applying.
+The privileged helper enforces all safety invariants itself, regardless of what the app or any other local process requests:
 
-The failsafe uses the hottest of every temperature sensor the hardware exposes, including unnamed ones, so its figure can be several degrees above the hottest named sensor in the panel.
+- **Minimal surface:** Exposes only 4 XPC methods (`getState`, `setFanAuto`, `setFanTarget`, `setAllFansAuto`). It cannot write arbitrary SMC keys, touch files, or run commands.
+- **Hardware bounds:** Every target RPM is clamped to the fan's rated `F<n>Mn...F<n>Mx` range read fresh from the SMC. A fan without a valid range cannot be controlled.
+- **Automatic fail-safe handback:** Fans return to macOS when the app quits or crashes, if heartbeats stop for 30 seconds, before sleep, and when the helper shuts down. When fans are on Auto and the panel is closed, the app drops its XPC session and the helper exits completely.
+- **Thermal failsafe:** If any plausible SMC temperature sensor (`1–125 °C`) reaches **102 °C** while any fan is held below full speed (or if temperature readings become unavailable), every fan returns to macOS and lower speeds are refused until the Mac cools below **85 °C**. Full Blast is never overridden.
 
-The app is ad-hoc signed (no Apple Developer ID), so the helper cannot verify that a caller is this app. It accepts one connection at a time from the logged-in user, and the rules above are what keep any caller harmless.
+See [SECURITY.md](SECURITY.md) for the full trust-boundary breakdown and vulnerability reporting process.
 
-## Layout
+---
 
-| Path | What it is |
+## Project Layout
+
+| Path | Role |
 | --- | --- |
-| `Sources/FanControlCore` | Shared models, protocols, the helper's interface and the safety constants |
-| `Sources/SMCKit` | Access to the Apple SMC (reads; fan writes used only by the helper) |
-| `Sources/FanHelperCore`, `Sources/FanControlHelper` | The helper's rules and the root daemon around them |
-| `Sources/HelperClient` | The app's connection to the helper, and install / remove |
-| `Sources/TemperatureKit` | Temperature sensor discovery and naming |
-| `Sources/FanControlUI` | The interface and the app model |
-| `Sources/MacFanControl` | The app executable: wires the real services into the interface |
-| `Sources/FanControlDemo`, `Sources/smcprobe` | Simulated-hardware demo; read-only diagnostic |
-| `scripts/`, `Support/` | App bundle build, install script, `Info.plist`, icon |
+| `Sources/FanControlCore` | Shared models, protocols, XPC interface, and safety constants |
+| `Sources/SMCKit` | Direct IOKit access to AppleSMC (reads; fan writes used only by the helper) |
+| `Sources/FanHelperCore`, `Sources/FanControlHelper` | Helper safety rules and the minimal root daemon |
+| `Sources/HelperClient` | App-side XPC client and helper install / uninstall |
+| `Sources/TemperatureKit` | Platform-aware Apple Silicon & Intel temperature discovery and naming |
+| `Sources/FanControlUI` | Menu bar status item, Liquid Glass panel, curves, presets, and app model |
+| `Sources/Thermal` | Real app executable wiring live services into `FanControlUI` |
+| `Sources/FanControlDemo`, `Sources/smcprobe` | Simulated-hardware demo; read-only SMC diagnostic CLI |
+| `scripts/`, `Support/` | App/demo/release build scripts, icon/logo generator, `Info.plist`, assets |
 
-The helper's version is `FanControlIdentifiers.helperVersion`. Change it whenever the helper's code changes, so the app offers to update the installed copy.
+---
+
+## Attribution, Forks & License
+
+Created by **Braylin**.
+
+Thermal is maintained as a solo project and is **not accepting pull requests**, but you are welcome to **fork** it for your own use or modifications under the [Apache License 2.0](LICENSE). Bug reports and `smcprobe --report` hardware compatibility reports are welcome via GitHub Issues.
+
+Per the Apache License 2.0, forks and redistributions must retain the original copyright notice and the [NOTICE](NOTICE) attribution file, note modifications made to files, and avoid using the **Thermal** name or logo to imply official endorsement.

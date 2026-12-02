@@ -4,10 +4,10 @@ import Foundation
 /// These are the ONLY locations outside the app bundle this product installs to.
 public enum FanControlIdentifiers {
     /// Bundle identifier of the menu bar app.
-    public static let appBundleID = "dev.braylin.MacFanControl"
+    public static let appBundleID = "dev.braylin.Thermal"
 
     /// launchd label and Mach service name of the privileged helper.
-    public static let helperLabel = "dev.braylin.MacFanControl.helper"
+    public static let helperLabel = "dev.braylin.Thermal.helper"
     public static let helperMachServiceName = helperLabel
 
     /// Where the helper binary is installed (root:wheel, not user-writable).
@@ -18,9 +18,9 @@ public enum FanControlIdentifiers {
     /// File name of the helper executable as built and as bundled in `Contents/MacOS/`.
     public static let helperExecutableName = "FanControlHelper"
     /// File name of the app executable as built and as bundled in `Contents/MacOS/`.
-    public static let appExecutableName = "MacFanControl"
-    /// Display name of the bundle: `Mac Fan Control.app`.
-    public static let appDisplayName = "Mac Fan Control"
+    public static let appExecutableName = "Thermal"
+    /// Display name of the bundle: `Thermal.app`.
+    public static let appDisplayName = "Thermal"
 
     /// The app's own version, shown in Settings. Keep it equal to `CFBundleShortVersionString`
     /// in `Support/Info.plist`; it is only read when the app runs without its bundle.

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds release binaries (unless prebuilt binaries are provided) and assembles
-# and ad-hoc signs `build/Mac Fan Control.app`.
+# and ad-hoc signs `build/Thermal.app`.
 #
 # Only writes inside the output directory and the SwiftPM scratch path.
 #
@@ -11,22 +11,22 @@ set -euo pipefail
 #   scripts/build-app.sh --output-dir build/icon-test
 #   SCRATCH_PATH=.build-custom scripts/build-app.sh
 #   scripts/build-app.sh --from-binaries /path/to/bin/dir
-#   scripts/build-app.sh --app-binary /path/to/MacFanControl --helper-binary /path/to/FanControlHelper
+#   scripts/build-app.sh --app-binary /path/to/Thermal --helper-binary /path/to/FanControlHelper
 #
 # Environment overrides:
 #   SCRATCH_PATH   SwiftPM scratch directory (default: <project>/.build-release)
-#   BINARIES_DIR   Directory containing prebuilt MacFanControl and FanControlHelper
-#   APP_BINARY     Path to prebuilt MacFanControl executable
+#   BINARIES_DIR   Directory containing prebuilt Thermal and FanControlHelper
+#   APP_BINARY     Path to prebuilt Thermal executable
 #   HELPER_BINARY  Path to prebuilt FanControlHelper executable
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
-APP_DISPLAY_NAME="Mac Fan Control"
-APP_EXECUTABLE="MacFanControl"
+APP_DISPLAY_NAME="Thermal"
+APP_EXECUTABLE="Thermal"
 HELPER_EXECUTABLE="FanControlHelper"
-EXPECTED_BUNDLE_ID="dev.braylin.MacFanControl"
-HELPER_IDENTIFIER="dev.braylin.MacFanControl.helper"
+EXPECTED_BUNDLE_ID="dev.braylin.Thermal"
+HELPER_IDENTIFIER="dev.braylin.Thermal.helper"
 
 SCRATCH_PATH="${SCRATCH_PATH:-"${PROJECT_ROOT}/.build-release"}"
 BINARIES_DIR="${BINARIES_DIR:-}"
@@ -47,7 +47,7 @@ Options:
   --output-dir <dir>       Destination for the app bundle (default: <project>/build)
   --scratch-path <dir>     SwiftPM scratch path (default: <project>/.build-release)
   --from-binaries <dir>    Assemble from already-built binaries in <dir>
-  --app-binary <path>      Path to prebuilt MacFanControl binary
+  --app-binary <path>      Path to prebuilt Thermal binary
   --helper-binary <path>   Path to prebuilt FanControlHelper binary
   -h, --help               Show this help message
 EOF

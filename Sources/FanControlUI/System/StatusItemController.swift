@@ -33,7 +33,7 @@ final class StatusItemController: NSObject {
         super.init()
         if let button = statusItem.button {
             button.imagePosition = .imageOnly
-            button.setAccessibilityLabel("Mac Fan Control")
+            button.setAccessibilityLabel("Thermal")
         }
         if #available(macOS 27.0, *) {
             // The menu bar runs the open/close session itself, so it keeps the item

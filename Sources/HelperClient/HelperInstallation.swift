@@ -58,9 +58,9 @@ enum HelperInstallation {
           echo "The bundled helper changed before installation." >&2
           exit 1
         fi
-        /bin/cat > "$plist_stage" <<'MAC_FAN_CONTROL_PLIST'
+        /bin/cat > "$plist_stage" <<'THERMAL_PLIST'
         \(launchdPlist)
-        MAC_FAN_CONTROL_PLIST
+        THERMAL_PLIST
         /usr/sbin/chown root:wheel "$plist_stage"
         /bin/chmod 0644 "$plist_stage"
         /usr/bin/plutil -lint "$plist_stage" >/dev/null

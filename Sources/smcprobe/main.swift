@@ -24,7 +24,7 @@ func printHardwareReport(_ connection: SMCConnection) {
     let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
     let platform = HardwarePlatform.current
 
-    print("# Mac Fan Control Hardware Report")
+    print("# Thermal Hardware Report")
     print("")
     print("- **Model:** \(model)")
     print("- **CPU:** \(cpu)")

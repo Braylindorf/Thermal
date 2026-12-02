@@ -29,10 +29,10 @@ public final class SystemLoginItem: LoginItemControlling {
     private var unavailableReason: String? {
         let bundle = Bundle.main
         guard bundle.bundleURL.pathExtension == "app" else {
-            return "Available when Mac Fan Control runs from its app bundle."
+            return "Available when Thermal runs from its app bundle."
         }
         guard bundle.bundleIdentifier == FanControlIdentifiers.appBundleID else {
-            return "Available only in the installed Mac Fan Control app."
+            return "Available only in the installed Thermal app."
         }
         return nil
     }

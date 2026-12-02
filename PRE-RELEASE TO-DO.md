@@ -117,27 +117,22 @@ Features that users consistently expect from a top-tier Mac fan controller (Macs
 ## Phase 4 — Public Open-Source & GitHub Distribution Readiness (P1/P2)
 
 ### 4.1 Naming & branding check
-- [ ] **Decide on final public name:** CrystalIDEA's established product is called **"Macs Fan Control"**. Shipping publicly as **"Mac Fan Control"** risks user confusion, broken search discoverability, and potential trademark friction.
-  - If renaming (e.g., *Breeze*, *Vane*, *Mistral*, *Turbine*, *Fresco*, etc.): update bundle ID, helper label, `Info.plist`, `Support/Logo/*`, `README.md`, and migration/cleanup notes before v1.0 public launch (much harder to change after users have `/Library/LaunchDaemons/...` installed!).
+- [x] **Decided on final public name:** Rebranded from "Mac Fan Control" to **Thermal** (`Thermal.app`, `dev.braylin.Thermal`, `dev.braylin.Thermal.helper`, `Sources/Thermal`, regenerated `Support/Logo/*` SVG/PNG lockups via `scripts/make-icon.swift`).
 
 ### 4.2 Repository hygiene & open-source files
-- [ ] Add a `LICENSE` file (e.g., MIT or GPL-3.0 — none exists in the repo yet).
-- [ ] Add `SECURITY.md` explaining the privileged helper's trust boundary, why it has no arbitrary SMC write surface, and how to report vulnerabilities responsibly.
-- [ ] Add `CONTRIBUTING.md` + GitHub Issue templates:
-  - Bug report template
-  - **"Submit Hardware Report (M1/M2/M3/M4/M5)"** template asking for `swift run smcprobe --report` output so you can build a verified compatibility matrix quickly.
-- [ ] Add GitHub Actions CI (`.github/workflows/ci.yml`) running on `macos-15` / latest macOS runner: `swift test` + `scripts/build-app.sh` verification on every PR.
-- [ ] Clean up `README.md`:
-  - Add fresh, high-res Light + Dark Liquid Glass screenshots (captured cleanly against a neutral wallpaper, without personal windows behind clear glass!).
-  - Add a **Hardware Compatibility Matrix** table clearly marking what is *Verified* (M1 Pro) vs. *Supported / Seeking Confirmation* (M1/M2/M3/M4/M5 variants, Mac mini, iMac, Mac Studio, Mac Pro, MacBook Air).
-  - Document the ad-hoc signing / Gatekeeper caveat honestly (or notarization status once signed).
+- [x] Added `LICENSE` (Apache License 2.0 — requires preserving copyright & `NOTICE` attribution on forks and protects the Thermal name/trademark) and `NOTICE` (`Copyright 2026 Braylin`).
+- [x] Added `SECURITY.md` explaining the privileged helper's trust boundary, why it has no arbitrary SMC write surface, and how to report vulnerabilities privately via GitHub Security Advisories.
+- [x] Documented solo-maintainer / no-PR / fork-friendly policy in `README.md` and `.github/ISSUE_TEMPLATE/config.yml`, plus GitHub Issue templates:
+  - `.github/ISSUE_TEMPLATE/bug_report.yml`
+  - `.github/ISSUE_TEMPLATE/hardware_report.yml` (requesting `swift run smcprobe --report` output for M1–M5 verification)
+- [x] Added GitHub Actions CI (`.github/workflows/ci.yml`) running `swift test` and `scripts/build-app.sh` on `macos-15`.
+- [x] Updated `README.md` with adaptive light/dark Thermal logo lockup, feature overview, Hardware Compatibility Matrix, Gatekeeper/ad-hoc note, and attribution/fork terms.
+- [ ] Optional: capture clean promotional Light + Dark screenshots of **Thermal** against a neutral wallpaper (without personal windows behind clear glass) to embed in `README.md`.
 
 ### 4.3 Code signing, notarization & installation UX
-- [ ] **Gatekeeper reality check:** Ad-hoc signed `.app` bundles downloaded from GitHub Releases trigger macOS Gatekeeper quarantine errors for non-technical users.
-  - **Best path (if you have an Apple Developer account):** Sign with a Developer ID Application certificate, notarize via `notarytool`, staple the ticket, and migrate helper installation to `SMAppService.daemon` (modern macOS 13+ native approval without `osascript` shell scripting, plus full code-signature client verification via `NSXPCConnection.setCodeSigningRequirement(...)`!).
-  - **Fallback path (no Developer ID):** Document `scripts/build-app.sh` / Homebrew build-from-source formula clearly, and explain why the helper enforces strict hardware bounds & console-UID checks instead of publisher signature checks.
-- [ ] **Distribution:** Create a repeatable release script (`scripts/release.sh` producing a `.dmg` or `.zip` + SHA-256 checksums) and optionally a Homebrew Cask tap.
-- [ ] **Uninstall / Reset cleanliness:** Verify that quitting, removing the helper via Settings, and deleting the `.app` leaves zero orphaned processes or files.
+- [x] Created `scripts/release.sh` to build `build/Thermal.app` (with optional `SIGNING_IDENTITY` Developer ID support), archive `Thermal-<version>-<arch>.zip`, and generate a `.sha256` checksum.
+- [ ] **Optional (when/if you get an Apple Developer ID):** Sign with Developer ID Application, notarize via `notarytool`, staple, migrate helper install to `SMAppService.daemon` + `NSXPCConnection.setCodeSigningRequirement(...)`, and publish a Homebrew Cask.
+- [ ] **Local cleanup on your Mac:** Before installing `Thermal.app`, remove the old `dev.braylin.MacFanControl.helper` (via the old app's Settings → Remove Helper…) and delete old `/Applications/Mac Fan Control.app` so only `Thermal` is installed.
 
 ---
 

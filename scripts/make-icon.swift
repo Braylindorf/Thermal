@@ -282,7 +282,7 @@ private func fitted(_ path: CGPath, in rect: CGRect) -> CGPath {
     return path.copy(using: &transform)!
 }
 
-private let appName = "Mac Fan Control"
+private let appName = "Thermal"
 
 private func wordmarkOutline() throws -> CGPath {
     let font = CTFontCreateWithName("HelveticaNeue-Medium" as CFString, 54, nil)

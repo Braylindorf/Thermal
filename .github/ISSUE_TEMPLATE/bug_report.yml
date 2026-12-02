@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Thermal
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please include your Mac model and macOS version so it can be reproduced.
+  - type: input
+    id: mac_model
+    attributes:
+      label: Mac model & chip
+      placeholder: e.g. MacBook Pro 14-inch (M3 Pro)
+    validations:
+      required: true
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS version
+      placeholder: e.g. macOS 26.2 / macOS 15.4
+    validations:
+      required: true
+  - type: input
+    id: thermal_version
+    attributes:
+      label: Thermal version
+      placeholder: e.g. 1.0.3
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and how to reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: smcprobe
+    attributes:
+      label: Hardware report (optional, helpful for fan/sensor issues)
+      description: Output of `swift run smcprobe --report`
+      render: markdown

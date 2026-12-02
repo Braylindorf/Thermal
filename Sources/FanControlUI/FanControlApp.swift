@@ -1,7 +1,7 @@
 import AppKit
 import FanControlCore
 
-/// Entry point used by the real executable (`MacFanControl`) and by `FanControlDemo`.
+/// Entry point used by the real executable (`Thermal`) and by `FanControlDemo`.
 public enum FanControlApp {
     /// Starts the menu bar app: a status item with a glass panel, no Dock icon, no main window.
     @MainActor

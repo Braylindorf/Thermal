@@ -1,7 +1,7 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// Mac Fan Control — no third-party dependencies, by design.
+// Thermal — no third-party dependencies, by design.
 //
 // Target map (who talks to what):
 //   FanControlCore   Frozen contract: models, protocols, XPC interface, identifiers. No IOKit.
@@ -12,10 +12,10 @@ import PackageDescription
 //   TemperatureKit   Temperature sensor discovery and naming on top of SMCReading.
 //   FanControlUI     Menu bar status item, glass panel with SwiftUI content, app model. Depends only on the contract.
 //   FanControlDemo   Runs the UI against simulated hardware (no SMC, no helper).
-//   MacFanControl    The real app executable: wires live services into FanControlUI.
+//   Thermal          The real app executable: wires live services into FanControlUI.
 //   smcprobe         Read-only SMC diagnostic CLI.
 let package = Package(
-    name: "MacFanControl",
+    name: "Thermal",
     platforms: [.macOS(.v14)],
     targets: [
         .target(name: "FanControlCore"),
@@ -27,7 +27,7 @@ let package = Package(
         .target(name: "FanControlUI", dependencies: ["FanControlCore"]),
         .executableTarget(name: "FanControlDemo", dependencies: ["FanControlCore", "FanControlUI"]),
         .executableTarget(
-            name: "MacFanControl",
+            name: "Thermal",
             dependencies: ["FanControlCore", "SMCKit", "HelperClient", "TemperatureKit", "FanControlUI"]
         ),
         .executableTarget(name: "smcprobe", dependencies: ["FanControlCore", "SMCKit", "TemperatureKit"]),

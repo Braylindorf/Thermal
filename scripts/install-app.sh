@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs `build/Mac Fan Control.app` into `/Applications/Mac Fan Control.app`.
+# Installs `build/Thermal.app` into `/Applications/Thermal.app`.
 # Intended to be run directly by the Mac's owner after `scripts/build-app.sh`.
 #
 # Safety guarantees:
 # - Validates the built bundle's Info.plist, CFBundleIdentifier, and signature first.
-# - Refuses to overwrite anything at `/Applications/Mac Fan Control.app` unless it is
-#   a real directory bundle whose CFBundleIdentifier is `dev.braylin.MacFanControl`.
-# - Quits a running copy of `dev.braylin.MacFanControl` cleanly before replacing it.
+# - Refuses to overwrite anything at `/Applications/Thermal.app` unless it is
+#   a real directory bundle whose CFBundleIdentifier is `dev.braylin.Thermal`.
+# - Quits a running copy of `dev.braylin.Thermal` cleanly before replacing it.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
-APP_DISPLAY_NAME="Mac Fan Control"
-EXPECTED_BUNDLE_ID="dev.braylin.MacFanControl"
+APP_DISPLAY_NAME="Thermal"
+EXPECTED_BUNDLE_ID="dev.braylin.Thermal"
 
 SRC_BUNDLE="${PROJECT_ROOT}/build/${APP_DISPLAY_NAME}.app"
 DEST_DIR="/Applications"
@@ -57,7 +57,7 @@ fi
 [[ -w "${DEST_DIR}" ]] || \
     die "${DEST_DIR} is not writable by $(id -un); cannot install without write access to ${DEST_DIR}"
 
-# 3. Quit any running instance of Mac Fan Control cleanly before replacing it.
+# 3. Quit any running instance of Thermal cleanly before replacing it.
 is_app_running() {
     local running
     running="$(osascript -e "application id \"${EXPECTED_BUNDLE_ID}\" is running" 2>/dev/null || echo "false")"

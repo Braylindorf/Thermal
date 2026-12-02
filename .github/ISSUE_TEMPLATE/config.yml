@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Want to modify Thermal?
+    url: https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/fork-a-repo
+    about: Thermal is a solo-maintained project and is not accepting pull requests, but you are welcome to fork it under the Apache 2.0 license.

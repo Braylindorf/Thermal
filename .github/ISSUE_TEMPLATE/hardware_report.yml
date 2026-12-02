@@ -1,0 +1,44 @@
+name: Hardware Compatibility Report
+description: Share an anonymized smcprobe report from your Apple Silicon Mac to help verify M1–M5 support
+labels: ["hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help expand Thermal's verified Apple Silicon support matrix by running:
+        ```sh
+        swift run smcprobe --report
+        ```
+        The output is read-only and anonymized (model ID, chip name, fan keys, and temperature sensors — no serial numbers or personal data).
+  - type: input
+    id: mac_model
+    attributes:
+      label: Mac model & chip
+      placeholder: e.g. MacBook Pro 16-inch (M4 Max) or Mac mini (M4)
+    validations:
+      required: true
+  - type: dropdown
+    id: fan_control_result
+    attributes:
+      label: Did manual fan control work?
+      options:
+        - Yes — presets, fixed speed, and curves work
+        - Partially — some quirks (describe below)
+        - No — fan control failed or was rejected
+        - Passively cooled Mac (MacBook Air — temperature monitoring only)
+        - Read-only report only (did not install helper)
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: smcprobe --report output
+      description: Paste the full output of `swift run smcprobe --report`
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional notes (optional)
+      placeholder: Any quirks with sleep/wake, sensor names, or spin-up delay (Ftst unlock).
