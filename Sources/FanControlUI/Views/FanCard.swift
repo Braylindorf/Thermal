@@ -267,6 +267,74 @@ struct RangeBar: View {
     }
 }
 
+/// What a slider on a fan's card shows and does, whether it is dragged, clicked on its track or
+/// stepped by VoiceOver.
+@MainActor
+struct CardSlider {
+    let range: ClosedRange<Double>
+    let value: Binding<Double>
+    /// Saves what dragging has arrived at.
+    let commit: () -> Void
+    /// Moves one step up or down and saves it.
+    let step: (_ up: Bool) -> Void
+
+    static func speed(model: AppModel, fan: FanReading) -> CardSlider {
+        let (lowest, highest) = (fan.lowestRPM, fan.highestRPM)
+        return CardSlider(
+            range: lowest...max(highest, lowest + 1),
+            value: Binding(
+                get: { min(max(model.mode(for: fan.index).customRPM.map(Double.init) ?? lowest, lowest), highest) },
+                set: { value in model.editCustomSpeed(for: fan.index, isFinal: false) { _ in value } }
+            ),
+            commit: { model.editCustomSpeed(for: fan.index, isFinal: true) },
+            step: { up in model.editCustomSpeed(for: fan.index, isFinal: true) { $0 + (up ? 100 : -100) } }
+        )
+    }
+
+    static func rampStart(model: AppModel, fan: FanReading, curve: SensorCurve) -> CardSlider {
+        CardSlider(
+            range: SensorCurve.minAllowedTempC...(SensorCurve.maxAllowedTempC - SensorCurve.minimumSpanC),
+            value: Binding(
+                get: { curve.minTempC },
+                set: { value in model.editSensorCurve(for: fan.index, isFinal: false) { $0.setStart(value) } }
+            ),
+            commit: { model.editSensorCurve(for: fan.index, isFinal: true) },
+            step: { up in model.editSensorCurve(for: fan.index, isFinal: true) { $0.setStart($0.minTempC + (up ? 1 : -1)) } }
+        )
+    }
+
+    static func fullSpeed(model: AppModel, fan: FanReading, curve: SensorCurve) -> CardSlider {
+        CardSlider(
+            range: (SensorCurve.minAllowedTempC + SensorCurve.minimumSpanC)...SensorCurve.maxAllowedTempC,
+            value: Binding(
+                get: { curve.maxTempC },
+                set: { value in model.editSensorCurve(for: fan.index, isFinal: false) { $0.setFull(value) } }
+            ),
+            commit: { model.editSensorCurve(for: fan.index, isFinal: true) },
+            step: { up in model.editSensorCurve(for: fan.index, isFinal: true) { $0.setFull($0.maxTempC + (up ? 1 : -1)) } }
+        )
+    }
+
+    func editingChanged(_ editing: Bool) {
+        if !editing { commit() }
+    }
+
+    /// Takes the place of a slider's own VoiceOver step, which is a tenth of the whole range.
+    func adjust(_ direction: AccessibilityAdjustmentDirection) {
+        switch direction {
+        case .increment: step(true)
+        case .decrement: step(false)
+        @unknown default: break
+        }
+    }
+}
+
+private extension Slider where Label == EmptyView, ValueLabel == EmptyView {
+    @MainActor init(_ slider: CardSlider) {
+        self.init(value: slider.value, in: slider.range, onEditingChanged: { slider.editingChanged($0) })
+    }
+}
+
 /// The Custom speed slider: bounded to exactly the rated range, throttled while dragging,
 /// final value always sent on release.
 struct SpeedControl: View {
@@ -278,27 +346,16 @@ struct SpeedControl: View {
     }
 
     var body: some View {
+        let slider = CardSlider.speed(model: model, fan: fan)
         VStack(spacing: 4) {
-            Slider(
-                value: Binding(
-                    get: { min(max(requested, fan.lowestRPM), fan.highestRPM) },
-                    set: { value in model.editCustomSpeed(for: fan.index, isFinal: false) { _ in value } }
-                ),
-                in: fan.lowestRPM...max(fan.highestRPM, fan.lowestRPM + 1),
-                onEditingChanged: { editing in
-                    if !editing { model.editCustomSpeed(for: fan.index, isFinal: true) }
-                }
-            )
-            .controlSize(.small)
-            .frame(height: Theme.speedBandHeight)
-            // While too warm, only full speed is accepted, so there is nothing to drag to.
-            .disabled(model.failsafeActive)
-            .accessibilityLabel("\(fan.name) custom speed")
-            .accessibilityValue("\(Format.rpm(requested)) rpm")
-            .accessibilityAdjustableAction { direction in
-                let step = direction == .increment ? 100.0 : -100.0
-                model.editCustomSpeed(for: fan.index, isFinal: true) { $0 + step }
-            }
+            Slider(slider)
+                .controlSize(.small)
+                .frame(height: Theme.speedBandHeight)
+                // While too warm, only full speed is accepted, so there is nothing to drag to.
+                .disabled(model.failsafeActive)
+                .accessibilityLabel("\(fan.name) custom speed")
+                .accessibilityValue("\(Format.rpm(requested)) rpm")
+                .accessibilityAdjustableAction { slider.adjust($0) }
 
             HStack(alignment: .firstTextBaseline) {
                 Text(Format.rpm(fan.lowestRPM))
@@ -331,6 +388,8 @@ struct CurveControl: View {
 
     var body: some View {
         let choices = CurveSensorChoices(readings: model.temperatures, selected: curve.sensor)
+        let rampStart = CardSlider.rampStart(model: model, fan: fan, curve: curve)
+        let fullSpeed = CardSlider.fullSpeed(model: model, fan: fan, curve: curve)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Picker("Sensor", selection: Binding(
@@ -379,25 +438,12 @@ struct CurveControl: View {
                 }
                 .font(.caption)
 
-                Slider(
-                    value: Binding(
-                        get: { curve.minTempC },
-                        set: { value in model.editSensorCurve(for: fan.index, isFinal: false) { $0.setStart(value) } }
-                    ),
-                    in: SensorCurve.minAllowedTempC...(SensorCurve.maxAllowedTempC - SensorCurve.minimumSpanC),
-                    onEditingChanged: { editing in
-                        if !editing { model.editSensorCurve(for: fan.index, isFinal: true) }
-                    }
-                )
-                .controlSize(.small)
-                .disabled(model.failsafeActive)
-                .accessibilityLabel("Start ramp temperature")
-                .accessibilityValue(Format.temperatureSpoken(curve.minTempC, unit: unit))
-                // Takes the place of the slider's own step, which is a tenth of the whole range.
-                .accessibilityAdjustableAction { direction in
-                    let step = direction == .increment ? 1.0 : -1.0
-                    model.editSensorCurve(for: fan.index, isFinal: true) { $0.setStart($0.minTempC + step) }
-                }
+                Slider(rampStart)
+                    .controlSize(.small)
+                    .disabled(model.failsafeActive)
+                    .accessibilityLabel("Start ramp temperature")
+                    .accessibilityValue(Format.temperatureSpoken(curve.minTempC, unit: unit))
+                    .accessibilityAdjustableAction { rampStart.adjust($0) }
             }
 
             VStack(spacing: 4) {
@@ -411,24 +457,12 @@ struct CurveControl: View {
                 }
                 .font(.caption)
 
-                Slider(
-                    value: Binding(
-                        get: { curve.maxTempC },
-                        set: { value in model.editSensorCurve(for: fan.index, isFinal: false) { $0.setFull(value) } }
-                    ),
-                    in: (SensorCurve.minAllowedTempC + SensorCurve.minimumSpanC)...SensorCurve.maxAllowedTempC,
-                    onEditingChanged: { editing in
-                        if !editing { model.editSensorCurve(for: fan.index, isFinal: true) }
-                    }
-                )
-                .controlSize(.small)
-                .disabled(model.failsafeActive)
-                .accessibilityLabel("Full speed temperature")
-                .accessibilityValue(Format.temperatureSpoken(curve.maxTempC, unit: unit))
-                .accessibilityAdjustableAction { direction in
-                    let step = direction == .increment ? 1.0 : -1.0
-                    model.editSensorCurve(for: fan.index, isFinal: true) { $0.setFull($0.maxTempC + step) }
-                }
+                Slider(fullSpeed)
+                    .controlSize(.small)
+                    .disabled(model.failsafeActive)
+                    .accessibilityLabel("Full speed temperature")
+                    .accessibilityValue(Format.temperatureSpoken(curve.maxTempC, unit: unit))
+                    .accessibilityAdjustableAction { fullSpeed.adjust($0) }
             }
         }
     }

@@ -93,6 +93,85 @@ final class SliderEditTests: XCTestCase {
     }
 }
 
+/// Everything the sliders on a card do, called the way SwiftUI calls them. The card's slider is
+/// made once and used throughout, because callbacks can follow each other with no redraw between.
+@MainActor
+final class CardSliderTests: XCTestCase {
+    private func saved(_ h: Harness) -> FanMode? { PreferencesCoder(store: h.store).loadIntent()[0] }
+
+    private func card(_ mode: FanMode) async -> Harness {
+        let h = Harness()
+        await h.start()
+        h.model.setMode(mode, for: 0)
+        await h.settle()
+        return h
+    }
+
+    func testDraggingAThresholdAppliesItAndReleasingSavesIt() async {
+        let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 90)
+        let h = await card(.sensorBased(curve))
+        let start = CardSlider.rampStart(model: h.model, fan: h.model.fans[0], curve: curve)
+        let full = CardSlider.fullSpeed(model: h.model, fan: h.model.fans[0], curve: curve)
+        XCTAssertEqual([start.value.wrappedValue, full.value.wrappedValue], [50, 90])
+        XCTAssertEqual([start.range, full.range], [30...95, 35...100])
+
+        start.editingChanged(true)
+        start.value.wrappedValue = 55
+        start.value.wrappedValue = 60
+        XCTAssertEqual(h.model.mode(for: 0).sensorCurve?.minTempC, 60)
+        XCTAssertEqual(saved(h), .sensorBased(curve), "not until it is released")
+        start.editingChanged(false)
+        XCTAssertEqual(saved(h)?.sensorCurve?.minTempC, 60, "and then where it was released")
+
+        full.value.wrappedValue = 80
+        full.editingChanged(false)
+        XCTAssertEqual(saved(h), .sensorBased(SensorCurve(sensor: .group(.cpu), minTempC: 60, maxTempC: 80)))
+        await h.settle()
+    }
+
+    func testAVoiceOverStepMovesAThresholdOneDegreeAndSavesIt() async {
+        let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 90)
+        let h = await card(.sensorBased(curve))
+        let start = CardSlider.rampStart(model: h.model, fan: h.model.fans[0], curve: curve)
+        let full = CardSlider.fullSpeed(model: h.model, fan: h.model.fans[0], curve: curve)
+        start.adjust(.increment)
+        start.adjust(.increment)
+        XCTAssertEqual(saved(h)?.sensorCurve?.minTempC, 52, "steps add up")
+        start.adjust(.decrement)
+        full.adjust(.decrement)
+        XCTAssertEqual(saved(h), .sensorBased(SensorCurve(sensor: .group(.cpu), minTempC: 51, maxTempC: 89)))
+        full.adjust(.increment)
+        XCTAssertEqual(saved(h)?.sensorCurve?.maxTempC, 90)
+        await h.settle()
+    }
+
+    func testTheSpeedSliderDragsStepsAndStaysInTheRatedRange() async {
+        let h = await card(.custom(rpm: 3000))
+        let speed = CardSlider.speed(model: h.model, fan: h.model.fans[0])
+        XCTAssertEqual(speed.range, 1200...5779)
+        XCTAssertEqual(speed.value.wrappedValue, 3000)
+        speed.value.wrappedValue = 3500
+        XCTAssertEqual(speed.value.wrappedValue, 3500)
+        XCTAssertEqual(saved(h), .custom(rpm: 3000))
+        speed.editingChanged(false)
+        XCTAssertEqual(saved(h), .custom(rpm: 3500))
+        speed.adjust(.increment)
+        speed.adjust(.increment)
+        speed.adjust(.decrement)
+        XCTAssertEqual(saved(h), .custom(rpm: 3600))
+
+        for (end, up) in [(5779, true), (1200, false)] {
+            speed.value.wrappedValue = Double(end)
+            speed.editingChanged(false)
+            speed.adjust(up ? .increment : .decrement)
+            XCTAssertEqual(saved(h), .custom(rpm: end))
+        }
+        await h.settle()
+        XCTAssertEqual(h.control.forced[0], 1200)
+        XCTAssertEqual(h.control.targetCalls.last?.rpm, 1200)
+    }
+}
+
 /// The real controls, in a window that is never put on screen, worked through the same
 /// accessibility actions VoiceOver uses. Setting a slider's value runs its editing callbacks
 /// with no redraw in between, exactly like a click on the track.
@@ -121,14 +200,17 @@ final class CurveControlTests: XCTestCase {
         self.window = window
         host.layoutSubtreeIfNeeded()
         Self.setAssistiveTree(true)
-        try await Task.sleep(for: .milliseconds(150))
         var found: [NSObject] = []
         func visit(_ element: Any, depth: Int) {
             guard let element = element as? NSObject, depth < 12 else { return }
             if element.value(forKey: "accessibilityRole") as? String == NSAccessibility.Role.slider.rawValue { found.append(element) }
             for child in element.value(forKey: "accessibilityChildren") as? [Any] ?? [] { visit(child, depth: depth + 1) }
         }
-        visit(host, depth: 0)
+        await waitUntil {
+            found = []
+            visit(host, depth: 0)
+            return !found.isEmpty
+        }
         if found.isEmpty { throw XCTSkip("No accessibility tree offscreen here") }
         return found
     }
