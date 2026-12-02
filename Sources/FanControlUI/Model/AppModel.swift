@@ -1318,7 +1318,7 @@ public final class AppModel {
         case .silent, .fullBlast:
             var newIntent: [Int: FanMode] = [:]
             for fan in fans {
-                guard let rpm = fan.clampedRPM(preset == .silent ? fan.minRPM : fan.maxRPM) else { continue }
+                guard let rpm = Self.speed(of: preset, for: fan) else { continue }
                 newIntent[fan.index] = .custom(rpm: rpm)
             }
             intent = newIntent
@@ -1331,6 +1331,23 @@ public final class AppModel {
                     enqueue(.auto(fan: fan.index))
                 }
             }
+            // Unlike a saved preset, it is worth having for the other fans alone: full speed cools.
+            let skipped = fans.filter { newIntent[$0.index] == nil }.map(\.name)
+            if !skipped.isEmpty {
+                let names = skipped.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+                show(skipped.count == 1
+                    ? "\(names) is on Auto because its speed range can't be read."
+                    : "\(names) are on Auto because their speed ranges can't be read.", kind: .info)
+            }
+        }
+    }
+
+    /// The speed a preset sets this fan to: nil for Auto, or without a usable rated range.
+    private static func speed(of preset: FanPreset, for fan: FanReading) -> Int? {
+        switch preset {
+        case .silent: return fan.ratedLowerRPM
+        case .auto: return nil
+        case .fullBlast: return fan.ratedUpperRPM
         }
     }
 

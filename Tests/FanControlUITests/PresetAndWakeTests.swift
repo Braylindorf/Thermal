@@ -301,7 +301,7 @@ final class SavedPresetInEffectTests: XCTestCase {
 }
 
 @MainActor
-final class SavedPresetUnreadableRangeTests: XCTestCase {
+final class UnreadableRangeTests: XCTestCase {
     private func withoutRange(_ fan: FanReading) -> FanReading {
         FanReading(index: fan.index, name: fan.name, currentRPM: fan.currentRPM, minRPM: 0, maxRPM: 0,
                    targetRPM: nil, isForced: fan.isForced)
@@ -325,6 +325,47 @@ final class SavedPresetUnreadableRangeTests: XCTestCase {
             XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [0: .custom(rpm: 3250)])
             XCTAssertEqual(h.control.forced, [0: 3250])
             XCTAssertTrue(h.control.targetCalls.isEmpty)
+        }
+    }
+
+    /// Full Blast and Silent still cool with the fans that can be set.
+    func testFullBlastAndSilentSayWhichFanTheyCannotSet() async {
+        for (preset, rpm) in [(FanPreset.fullBlast, 5779), (.silent, 1200)] {
+            // The other fan was on Auto all along, or held until its range could no longer be read.
+            for wasHeld in [false, true] {
+                let h = Harness()
+                await h.start()
+                if wasHeld { h.model.setCustomSpeed(3000, for: 1, isFinal: true) }
+                await h.settle()
+                h.fans.fans[1] = withoutRange(FakeFans.standard[1])
+                await h.poll()
+                h.model.applyPreset(preset)
+                XCTAssertEqual(h.model.message?.text, "Right Fan is on Auto because its speed range can't be read.")
+                XCTAssertEqual(h.model.message?.kind, .info)
+                await h.settle()
+                XCTAssertEqual(h.control.forced, [0: rpm])
+                XCTAssertNotNil(h.model.message)
+            }
+        }
+    }
+
+    func testEveryFanAPresetCannotSetIsNamed() async {
+        let h = Harness()
+        let third = FanReading(index: 2, name: "Rear Fan", currentRPM: 900, minRPM: 0, maxRPM: 0, targetRPM: nil, isForced: false)
+        h.fans.fans = [FakeFans.standard[0], withoutRange(FakeFans.standard[1]), third]
+        await h.start()
+        h.model.applyPreset(.fullBlast)
+        XCTAssertEqual(h.model.message?.text, "Right Fan and Rear Fan are on Auto because their speed ranges can't be read.")
+        await h.settle()
+    }
+
+    func testPresetsThatSetEveryFanSayNothing() async {
+        let h = Harness()
+        await h.start()
+        for preset in FanPreset.allCases {
+            h.model.applyPreset(preset)
+            await h.settle()
+            XCTAssertNil(h.model.message)
         }
     }
 
