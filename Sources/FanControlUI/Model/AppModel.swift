@@ -652,14 +652,18 @@ public final class AppModel {
             && forcedTargets.isEmpty
             && !hasCustomIntent
             && !isSending
+            && helperRefreshTask == nil
             && !failsafeActive
             && !failsafeTookControl
     }
 
     private func disconnectHelperIfIdle() {
         guard helperCanSleep else { return }
-        let control = services.control
-        Task { await control.disconnectIfIdle() }
+        Task {
+            // Something may have needed the helper between asking and getting here.
+            guard helperCanSleep else { return }
+            await services.control.disconnectIfIdle()
+        }
     }
 
     public func setPanelOpen(_ open: Bool) {
@@ -737,7 +741,7 @@ public final class AppModel {
         // During background polls when every fan is on Auto and the panel is closed, skip
         // waking the helper so the root daemon stays exited at zero RAM/CPU.
         let helperTask: Task<Void, Never>?
-        if !waitingForHelper && helperCanSleep && helperRefreshTask == nil {
+        if !waitingForHelper && helperCanSleep {
             helperTask = nil
         } else {
             helperTask = helperRefreshTask ?? startHelperRefresh()
@@ -766,6 +770,8 @@ public final class AppModel {
             await self?.refreshHelper()
             self?.helperRefreshTask = nil
             self?.startOwedRefresh()
+            // The panel may have closed while the helper was answering.
+            self?.disconnectHelperIfIdle()
         }
         helperRefreshTask = task
         return task

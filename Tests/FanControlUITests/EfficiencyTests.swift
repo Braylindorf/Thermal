@@ -197,6 +197,8 @@ final class PollCadenceTests: XCTestCase {
         // Opening the panel wakes the helper immediately; closing it on Auto disconnects again.
         h.model.setPanelOpen(true)
         h.model.stopPolling()
+        // The loop's last poll may still be running, with the panel's own read owed after it.
+        await waitUntil { h.control.stateCallCount > 0 }
         await h.settle()
         XCTAssertGreaterThan(h.control.stateCallCount, 0)
 

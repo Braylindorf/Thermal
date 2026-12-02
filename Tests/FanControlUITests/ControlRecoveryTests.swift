@@ -482,3 +482,52 @@ final class MissingReadingsTests: XCTestCase {
         XCTAssertNil(h.control.forced[0])
     }
 }
+
+@MainActor
+final class IdleDisconnectTests: XCTestCase {
+    func testClosingThePanelLetsARefreshFinishBeforeTheHelperGoes() async {
+        let h = Harness()
+        await h.start()
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+
+        h.control.stateDelayNanoseconds = 400_000_000
+        h.control.clearCalls()
+        let poll = Task { await h.model.refresh() }
+        let deadline = Date().addingTimeInterval(1)
+        while h.control.stateCallCount == 0 && Date() < deadline { try? await Task.sleep(nanoseconds: 1_000_000) }
+        h.model.setPanelOpen(false)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(h.control.disconnectCount, 0, "the helper is still answering")
+
+        await poll.value
+        await h.settle()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(h.control.cutOffReads, 0)
+        XCTAssertGreaterThan(h.control.disconnectCount, 0, "and is let go once it has")
+        XCTAssertEqual(h.control.count(.status), 0)
+    }
+
+    /// The poll loop doesn't wait for the helper, so nothing but the reply itself is left to
+    /// let it go.
+    func testALateReplyToAPollThatDidNotWaitStillLetsTheHelperGo() async {
+        let h = Harness { config in
+            config.foregroundInterval = 0.005
+            config.sleeper = { seconds in try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+        }
+        await h.start()
+        h.control.stateDelayNanoseconds = 400_000_000
+        h.model.setPanelOpen(true)
+        let deadline = Date().addingTimeInterval(1)
+        while h.model.temperatures.isEmpty && Date() < deadline { try? await Task.sleep(nanoseconds: 1_000_000) }
+        h.model.stopPolling()
+        h.control.clearCalls()
+        h.model.setPanelOpen(false)
+        XCTAssertFalse(h.model.helperCanSleep)
+        await h.settle()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(h.control.cutOffReads, 0)
+        XCTAssertGreaterThan(h.control.disconnectCount, 0)
+    }
+}
