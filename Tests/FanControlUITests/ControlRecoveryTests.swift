@@ -338,6 +338,76 @@ final class CurveEndpointTests: XCTestCase {
     }
 }
 
+@MainActor
+final class RevertIdentityTests: XCTestCase {
+    private let reason = "The SMC no longer confirmed the requested fan state."
+
+    private func held(_ configure: (Harness) -> Void = { _ in }) async -> Harness {
+        let h = Harness()
+        configure(h)
+        await h.start()
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+        await h.poll()
+        h.control.clearCalls()
+        return h
+    }
+
+    func testASecondRevertWithTheSameWordingIsRespectedToo() async {
+        let h = await held()
+        h.control.dropControl(reason: reason, id: "first")
+        await h.poll()
+        XCTAssertEqual(h.model.notice, .reverted(reason: reason))
+
+        h.model.restoreSuspendedSettings()
+        await h.settle()
+        await h.poll()
+        XCTAssertEqual(h.control.forced[0], 3000)
+        h.control.clearCalls()
+
+        h.control.dropControl(reason: reason, id: "second")
+        await h.poll(3)
+        XCTAssertTrue(h.control.targetCalls.isEmpty, "the helper's decision isn't fought")
+        XCTAssertEqual(h.model.notice, .reverted(reason: reason))
+        XCTAssertEqual(h.model.suspendedIntent?[0], .custom(rpm: 3000))
+    }
+
+    func testARevertFromBeforeThisSessionDoesNotExplainALaterLoss() async {
+        // Already there at first contact, with and without an ID (older helpers).
+        for id in ["old", nil] as [String?] {
+            let h = await held { $0.control.dropControl(reason: "Client heartbeat timed out.", id: id) }
+            XCTAssertNil(h.model.notice)
+            h.control.dropControl(reason: "Client heartbeat timed out.", id: id)
+            await h.poll()
+            XCTAssertEqual(h.control.targetCalls.map(\.rpm), [3000], "a benign loss, re-applied")
+            XCTAssertNil(h.model.notice)
+        }
+    }
+
+    func testAHelperRestartClearsTheIDAndIsABenignLoss() async {
+        let h = await held { $0.control.dropControl(reason: "Old.", id: "old") }
+        h.control.dropControl(reason: nil)
+        await h.poll()
+        XCTAssertEqual(h.control.forced[0], 3000)
+        XCTAssertNil(h.model.notice)
+
+        // The restarted helper's own first revert still counts, even in the same words.
+        h.control.clearCalls()
+        h.control.dropControl(reason: "Old.", id: "new")
+        await h.poll(2)
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(h.model.notice, .reverted(reason: "Old."))
+    }
+
+    func testAnUpdatedHelpersRevertCountsAfterAnOlderOneReportedTheSameWords() async {
+        let h = await held { $0.control.dropControl(reason: "Same.") }
+        h.control.dropControl(reason: "Same.", id: "new")
+        await h.poll(2)
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(h.model.notice, .reverted(reason: "Same."))
+    }
+}
+
 /// A curve whose temperatures stop coming.
 @MainActor
 final class MissingReadingsTests: XCTestCase {

@@ -263,6 +263,7 @@ public final class AppModel {
     /// The interval the poll loop is sleeping through right now (nil while it isn't sleeping).
     @ObservationIgnored private var loopInterval: TimeInterval?
     @ObservationIgnored private var lastSeenRevertReason: String?
+    @ObservationIgnored private var lastSeenRevertID: String?
     /// The helper came back after being away while some fans' last write had failed.
     @ObservationIgnored private var failedFansDeserveARetry = false
     /// Fans whose hand-back to macOS just failed: the reading that follows leaves them to the
@@ -872,10 +873,15 @@ public final class AppModel {
 
         // A snapshot taken while a write was in flight may predate that write.
         let trustworthy = !isSending && generationAtStart == controlGeneration
-        // Only a snapshot that is acted on counts as having seen the helper's revert reason.
-        // Otherwise a poll that overlaps a write would use the reason up, and the next poll
+        // Only a snapshot that is acted on counts as having seen the helper's revert.
+        // Otherwise a poll that overlaps a write would use the revert up, and the next poll
         // would mistake the helper's own decision for a benign loss and re-apply over it.
-        defer { if trustworthy { lastSeenRevertReason = state.lastAutomaticRevertReason } }
+        defer {
+            if trustworthy {
+                lastSeenRevertReason = state.lastAutomaticRevertReason
+                lastSeenRevertID = state.lastAutomaticRevertID
+            }
+        }
         if trustworthy { forcedTargets = state.forcedTargets }
 
         if state.thermalFailsafeActive {
@@ -899,7 +905,7 @@ public final class AppModel {
         let retryFailed = failedFansDeserveARetry && !failedFans.isEmpty
         failedFansDeserveARetry = false
         if lost || retryFailed {
-            if let reason = state.lastAutomaticRevertReason, reason != lastSeenRevertReason {
+            if let reason = unseenRevertReason(in: state) {
                 // The helper decided this itself. Respect it; don't fight.
                 suspend(with: .reverted(reason: reason))
                 return
@@ -916,6 +922,15 @@ public final class AppModel {
         where mode(for: index) == .auto || (mode(for: index).isSensorBased && failedFans.contains(index)) {
             handBack(index)
         }
+    }
+
+    /// Why the helper returned fans to macOS on its own, if that happened since the last
+    /// snapshot acted on. The ID tells two reverts with the same wording apart; helpers too old
+    /// to send one only have the wording to go by.
+    private func unseenRevertReason(in state: HelperState) -> String? {
+        guard let reason = state.lastAutomaticRevertReason else { return nil }
+        let seen = state.lastAutomaticRevertID.map { $0 == lastSeenRevertID } ?? (reason == lastSeenRevertReason)
+        return seen ? nil : reason
     }
 
     /// Returns a fan to macOS on the app's own initiative.

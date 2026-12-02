@@ -967,6 +967,7 @@ final class DemoServicesTests: XCTestCase {
         XCTAssertTrue(hot.thermalFailsafeActive)
         XCTAssertTrue(hot.forcedTargets.isEmpty)
         XCTAssertNotNil(hot.lastAutomaticRevertReason)
+        XCTAssertNotNil(hot.lastAutomaticRevertID)
         do {
             _ = try await services.control.setTarget(fanIndex: 0, rpm: 3000)
             XCTFail("failsafe should refuse manual control")

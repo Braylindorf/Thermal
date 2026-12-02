@@ -39,6 +39,7 @@ final class DemoMachine: @unchecked Sendable {
     private var lastHeartbeat = Date()
     private var failsafeActive = false
     private var lastRevertReason: String?
+    private var lastRevertID: String?
     private var outcome: DemoInstallOutcome = .succeed
     /// Base temperature of the hottest sensor, before per-sensor offsets.
     private var coreTemperature: Double = 58
@@ -115,11 +116,13 @@ final class DemoMachine: @unchecked Sendable {
         }) {
             for i in fans.indices { fans[i].forcedTarget = nil }
             lastRevertReason = "Your Mac reached \(Int(FanSafetyLimits.thermalFailsafeCelsius)) °C, so fans were returned to macOS."
+            lastRevertID = UUID().uuidString
         }
         if fans.contains(where: { $0.forcedTarget != nil }),
            now.timeIntervalSince(lastHeartbeat) > FanSafetyLimits.watchdogTimeout {
             for i in fans.indices { fans[i].forcedTarget = nil }
             lastRevertReason = "The app stopped checking in for \(Int(FanSafetyLimits.watchdogTimeout)) seconds, so fans were returned to macOS."
+            lastRevertID = UUID().uuidString
         }
 
         // Fans spin towards their target with some inertia.
@@ -196,7 +199,8 @@ final class DemoMachine: @unchecked Sendable {
                 helperVersion: FanControlIdentifiers.helperVersion,
                 protocolVersion: FanControlIdentifiers.helperProtocolVersion,
                 forcedTargets: targets, thermalFailsafeActive: failsafeActive,
-                hottestCelsius: hottest, lastAutomaticRevertReason: lastRevertReason
+                hottestCelsius: hottest, lastAutomaticRevertReason: lastRevertReason,
+                lastAutomaticRevertID: lastRevertID
             )
         }
     }
@@ -244,6 +248,7 @@ final class DemoMachine: @unchecked Sendable {
         withLock {
             for i in fans.indices { fans[i].forcedTarget = nil }
             lastRevertReason = nil
+            lastRevertID = nil
             failsafeActive = false
         }
     }
