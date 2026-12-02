@@ -135,6 +135,48 @@ final class PollCadenceTests: XCTestCase {
         XCTAssertEqual(slow.model.pollInterval, 30)
     }
 
+    /// A saved speed is sent as soon as the fans can be read, so the app keeps looking for that.
+    func testSavedSpeedsKeepTheAppLookingForFansItCannotRead() async {
+        for mode in [FanMode.custom(rpm: 3000), .sensorBased(SensorCurve())] {
+            let store = InMemoryPreferenceStore()
+            seed(store, settings: AppSettings(readout: .iconOnly), intent: [0: mode])
+            let h = Harness(store: store) { config in
+                config.backgroundInterval = 2
+                config.idleInterval = 10
+            }
+            h.fans.error = .hardwareUnavailable("Fan read failed.")
+            await h.start()
+            XCTAssertEqual(h.model.pollInterval, 2, "never read yet")
+
+            h.fans.error = nil
+            await h.poll()
+            XCTAssertNotNil(h.control.forced[0])
+            h.fans.error = .hardwareUnavailable("Fan read failed.")
+            h.control.dropControl(reason: nil)
+            await h.poll()
+            XCTAssertEqual(h.model.forcedTargets, [:])
+            XCTAssertEqual(h.model.pollInterval, 2, "no longer readable")
+
+            h.model.applyPreset(.auto)
+            await h.settle()
+            XCTAssertEqual(h.model.pollInterval, 10, "nothing to send")
+        }
+
+        // Without fans there is nothing to wait for, whatever was saved.
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(readout: .iconOnly), intent: [0: .custom(rpm: 3000)])
+        let fanless = Harness(store: store) { config in
+            config.backgroundInterval = 2
+            config.idleInterval = 10
+        }
+        fanless.fans.fans = []
+        await fanless.start()
+        XCTAssertEqual(fanless.model.pollInterval, 10)
+        fanless.fans.error = .hardwareUnavailable("Fan read failed.")
+        await fanless.poll()
+        XCTAssertEqual(fanless.model.pollInterval, 10)
+    }
+
     func testTheLoopPicksUpAFasterIntervalAtOnce() async {
         let recorder = SleepRecorder()
         let h = Harness { config in

@@ -611,7 +611,9 @@ public final class AppModel {
 
     public var pollInterval: TimeInterval {
         // Also for a speed that can't be worked out yet, so that it is sent soon after it can be.
-        let needsHeartbeat = anyFanForced || latestFans.contains { wantsSpeed(for: $0.index) } || isSending
+        // While the fans can't be read, any of the user's choices may be one of those.
+        let fansToSet = latestFans.isEmpty && !isFanless ? Array(intent.keys) : latestFans.map(\.index)
+        let needsHeartbeat = anyFanForced || fansToSet.contains(where: wantsSpeed) || isSending
         let showsReadout = isFanless ? settings.readout.showsTemperature : (settings.readout != .iconOnly)
         var interval: TimeInterval
         if isPanelOpen {
