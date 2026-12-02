@@ -349,7 +349,7 @@ struct SettingsPage: View {
                 }
             }
             .animation(reduceMotion ? nil : Motion.control, value: confirmingRemoval)
-        } else {
+        } else if model.helperStatus == .notInstalled {
             Text("Nothing is installed. Enable fan control from the main panel when you want to change fan speeds.")
                 .font(.caption)
                 .foregroundStyle(.supporting)
