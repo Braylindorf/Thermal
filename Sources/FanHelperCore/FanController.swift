@@ -10,7 +10,8 @@ package protocol FanHardware: AnyObject {
     func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws
     func setAuto(_ index: Int) throws -> Bool
     func clearUnlock() throws -> Bool
-    func temperatureScan() -> (hottest: (key: String, celsius: Double)?, hadReadFailure: Bool)
+    func temperatureScan(including needed: Set<String>)
+        -> (hottest: (key: String, celsius: Double)?, readings: [String: Double])
 }
 
 extension SMCFanHardware: FanHardware {}
@@ -32,6 +33,13 @@ package final class FanController {
     // any fan below its rated maximum. Full speed is always allowed: it is the most
     // cooling the hardware can give, so overriding it could only make things worse.
     private var thermalFailsafe = false
+    /// Sensors whose last reading was at or above the resume temperature. The latch stays until
+    /// each one reads below it, or has gone unanswered for `hotSensorPatience` of the cooldown.
+    private var hotSensors: [String: (celsius: Double, unanswered: TimeInterval)] = [:]
+    private static let hotSensorPatience: TimeInterval = 30
+    /// The most one missed reading can add, so that checks a minute apart or a Mac waking
+    /// from sleep still need several misses to give up on a sensor.
+    private static let longestUnansweredStep: TimeInterval = 10
     private var revertCount = 0
     private var thermalRevertCount = 0
     private var revertReason: String?
@@ -95,7 +103,8 @@ package final class FanController {
         return HelperState(helperVersion: FanControlIdentifiers.helperVersion,
                            protocolVersion: FanControlIdentifiers.helperProtocolVersion,
                            forcedTargets: confirmed, thermalFailsafeActive: thermalFailsafe,
-                           hottestCelsius: hottest?.celsius, lastAutomaticRevertReason: revertReason,
+                           hottestCelsius: (unansweredHotSensor ?? hottest)?.celsius,
+                           lastAutomaticRevertReason: revertReason,
                            lastAutomaticRevertID: lastAutomaticRevertID)
     }
 
@@ -196,15 +205,14 @@ package final class FanController {
     @discardableResult
     private func checkTemperature(fresh: Bool, revertOnTrip: Bool = true) -> String? {
         if fresh || clock() - lastThermalCheck >= 2 {
-            let scan = hardware.temperatureScan()
+            // A cooldown waits for its hot sensors, so it reads them even when they are dormant.
+            let scan = hardware.temperatureScan(including: thermalFailsafe ? Set(hotSensors.keys) : [])
             hottest = scan.hottest.flatMap { $0.celsius.isFinite ? $0 : nil }
-            lastThermalCheck = clock()
-            if let hottest {
-                if hottest.celsius < FanSafetyLimits.thermalResumeCelsius && !scan.hadReadFailure {
-                    thermalFailsafe = false
-                } else if hottest.celsius >= FanSafetyLimits.thermalFailsafeCelsius {
-                    thermalFailsafe = true
-                }
+            let checkedAt = clock()
+            updateHotSensors(scan.readings, elapsed: checkedAt - lastThermalCheck)
+            lastThermalCheck = checkedAt
+            if let hottest, hottest.celsius < FanSafetyLimits.thermalFailsafeCelsius {
+                if hotSensors.isEmpty { thermalFailsafe = false }
             } else {
                 thermalFailsafe = true
             }
@@ -216,10 +224,33 @@ package final class FanController {
         return thermalFailsafe ? temperatureRefusal : nil
     }
 
+    private func updateHotSensors(_ readings: [String: Double], elapsed: TimeInterval) {
+        for (key, celsius) in readings {
+            hotSensors[key] = celsius >= FanSafetyLimits.thermalResumeCelsius ? (celsius, 0) : nil
+        }
+        // A scan that nothing answered doesn't count against any one sensor.
+        guard thermalFailsafe, !readings.isEmpty else { return }
+        for (key, sensor) in hotSensors where readings[key] == nil {
+            let unanswered = sensor.unanswered + min(elapsed, Self.longestUnansweredStep)
+            hotSensors[key] = unanswered < Self.hotSensorPatience ? (sensor.celsius, unanswered) : nil
+        }
+    }
+
+    /// The hottest sensor the latch is waiting for while every sensor that answers is cool.
+    private var unansweredHotSensor: (key: String, celsius: Double)? {
+        guard thermalFailsafe, let hottest, hottest.celsius < FanSafetyLimits.thermalResumeCelsius else { return nil }
+        return hotSensors.max { $0.value.celsius < $1.value.celsius }.map { ($0.key, $0.value.celsius) }
+    }
+
     private var temperatureRefusal: String {
         let resume = String(format: "%.0f", FanSafetyLimits.thermalResumeCelsius)
         guard let hottest else {
             return "Temperature readings are unavailable, so only Auto or full speed is allowed."
+        }
+        if let sensor = unansweredHotSensor {
+            let last = String(format: "%.0f", sensor.celsius)
+            let patience = String(format: "%.0f", Self.hotSensorPatience)
+            return "Still cooling down (\(sensor.key) last read \(last) °C and isn't answering). Speeds below full are available again once it reads under \(resume) °C or stays silent for \(patience) seconds."
         }
         let now = String(format: "%.0f", hottest.celsius)
         if hottest.celsius >= FanSafetyLimits.thermalFailsafeCelsius {

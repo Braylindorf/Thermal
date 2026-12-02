@@ -479,6 +479,38 @@ final class SMCKitTests: XCTestCase {
         XCTAssertTrue(smc.reads.contains("Tzer"), "woken sensor returns to hot scan")
     }
 
+    func testDormantSensorIsReadWhenAskedForAndWakesWhenItAnswers() {
+        let smc = FakeSMC()
+        smc.values = ["TC0P": float("TC0P", 65), "TG0P": float("TG0P", 104), "Tsen": float("Tsen", 128)]
+        smc.unreadableValues = ["TG0P"]
+        let hardware = smc.hardware()
+        for _ in 0..<3 { _ = hardware.temperatureScan() }
+        smc.reads.removeAll()
+
+        XCTAssertEqual(hardware.temperatureScan(including: ["TG0P"]).readings, ["TC0P": 65])
+        XCTAssertEqual(smc.reads.sorted(), ["TC0P", "TG0P"])
+        XCTAssertEqual(hardware.temperatureScan().readings, ["TC0P": 65])
+        XCTAssertEqual(smc.reads.sorted(), ["TC0P", "TC0P", "TG0P"])
+        smc.unreadableValues = []
+        XCTAssertEqual(hardware.temperatureScan(including: ["TG0P"]).hottest?.celsius, 104)
+        XCTAssertEqual(hardware.temperatureScan().readings, ["TC0P": 65, "TG0P": 104])
+    }
+
+    func testOutageLeavesSensorsOnEveryScanAndDormantOnesDormant() {
+        let smc = FakeSMC()
+        smc.values = ["TC0P": float("TC0P", 65), "TG0P": float("TG0P", 104), "Tsen": float("Tsen", 128)]
+        let hardware = smc.hardware()
+        for _ in 0..<3 { _ = hardware.temperatureScan() }
+        smc.unreadableValues = ["TC0P", "TG0P"]
+        for _ in 0..<5 { XCTAssertNil(hardware.temperatureScan().hottest) }
+        smc.unreadableValues = ["TG0P"]
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 65)
+        smc.unreadableValues = []
+        smc.reads.removeAll()
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 104)
+        XCTAssertEqual(smc.reads.sorted(), ["TC0P", "TG0P"])
+    }
+
     func testTemperatureScanRetriesUnreadableMetadataAndValues() {
         let smc = FakeSMC()
         smc.values = ["TC0P": float("TC0P", 65), "TG0P": float("TG0P", 95)]

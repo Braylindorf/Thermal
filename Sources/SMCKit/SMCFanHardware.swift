@@ -140,37 +140,42 @@ package final class SMCFanHardware {
         return true
     }
 
-    package func temperatureScan() -> (hottest: (key: String, celsius: Double)?, hadReadFailure: Bool) {
+    /// Reads every sensor except the dormant ones, plus any the caller still needs an answer from.
+    package func temperatureScan(including needed: Set<String> = [])
+        -> (hottest: (key: String, celsius: Double)?, readings: [String: Double]) {
         thermalScanCount += 1
         discoverTemperatureKeys()
-        let dormant = dormantTemperatureKeys
+        let skipped = dormantTemperatureKeys.subtracting(needed)
         var hottest: (key: String, celsius: Double)?
-        var hadReadFailure = false
+        var readings: [String: Double] = [:]
+        var unusable: [String] = []
 
-        func sample(_ key: String, isDormant: Bool) {
-            let reading = try? readRegister(key)
-            if let temperature = reading?.doubleValue,
+        func sample(_ key: String) {
+            if let temperature = (try? readRegister(key))?.doubleValue,
                FanSafetyLimits.isPlausibleCelsius(temperature) {
                 unusableTemperatureStreak[key] = 0
-                if isDormant { dormantTemperatureKeys.remove(key) }
+                dormantTemperatureKeys.remove(key)
+                readings[key] = temperature
                 if temperature > (hottest?.celsius ?? -Double.infinity) {
                     hottest = (key, temperature)
                 }
-            } else if !isDormant {
-                if reading == nil { hadReadFailure = true }
-                let streak = (unusableTemperatureStreak[key] ?? 0) + 1
-                unusableTemperatureStreak[key] = streak
-                if streak >= Self.dormantThreshold {
-                    dormantTemperatureKeys.insert(key)
-                }
+            } else {
+                unusable.append(key)
             }
         }
 
-        for key in temperatureKeys where !dormant.contains(key) { sample(key, isDormant: false) }
-        if !dormant.isEmpty && (hottest == nil || thermalScanCount % Self.dormantRecheckInterval == 0) {
-            for key in temperatureKeys where dormant.contains(key) { sample(key, isDormant: true) }
+        for key in temperatureKeys where !skipped.contains(key) { sample(key) }
+        if !skipped.isEmpty && (hottest == nil || thermalScanCount % Self.dormantRecheckInterval == 0) {
+            for key in temperatureKeys where skipped.contains(key) { sample(key) }
         }
-        return (hottest, hadReadFailure)
+        for key in unusable where !dormantTemperatureKeys.contains(key) {
+            // When nothing answers, the SMC is out, which says nothing about any one sensor. Give
+            // each extra scans to come back, so one that heated up is read as soon as it answers.
+            let streak = hottest == nil ? -Self.dormantRecheckInterval : (unusableTemperatureStreak[key] ?? 0) + 1
+            unusableTemperatureStreak[key] = streak
+            if streak >= Self.dormantThreshold { dormantTemperatureKeys.insert(key) }
+        }
+        return (hottest, readings)
     }
 
     private func discoverTemperatureKeys() {
