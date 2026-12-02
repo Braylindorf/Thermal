@@ -80,13 +80,15 @@ fail() {
 }
 
 shopt -s nullglob
-for TEST_CASE in success bad-signature collision swapped signal-during signal-after signal-group; do
+for TEST_CASE in success argument bad-signature collision swapped signal-during signal-after signal-group; do
     export TEST_CASE
     rm -rf "${THERMAL_INSTALL_DIR}"
     mkdir "${THERMAL_INSTALL_DIR}"
     make_bundle "${TEST_DEST}" previous
     status=0
-    /bin/bash "${temp}/scripts/install-app.sh" > "${temp}/output" 2>&1 || status=$?
+    arguments=()
+    [[ "${TEST_CASE}" != argument ]] || arguments=(--help)
+    /bin/bash "${temp}/scripts/install-app.sh" ${arguments[@]+"${arguments[@]}"} > "${temp}/output" 2>&1 || status=$?
     staging=("${THERMAL_INSTALL_DIR}"/.Thermal.installing.*)
     case "${TEST_CASE}" in
         success | signal-*)
@@ -95,6 +97,10 @@ for TEST_CASE in success bad-signature collision swapped signal-during signal-af
             [[ "$(/usr/bin/grep -c "^Installed successfully: ${TEST_DEST}$" "${temp}/output")" == 1 ]] ||
                 fail "expected one line saying that the new app was installed"
             [[ "${#staging[@]}" == 0 ]] || fail "staging should be cleaned up"
+            ;;
+        argument)
+            [[ "${status}" != 0 && "$(cat "${TEST_DEST}/Contents/Resources/version")" == previous ]] ||
+                fail "expected an argument to be refused and nothing installed"
             ;;
         bad-signature)
             [[ "${status}" != 0 && "$(cat "${TEST_DEST}/Contents/Resources/version")" == previous ]] ||

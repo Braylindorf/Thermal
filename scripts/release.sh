@@ -7,6 +7,8 @@ set -euo pipefail
 #   scripts/release.sh
 #   SIGNING_IDENTITY="Developer ID Application: ..." scripts/release.sh
 
+[[ $# -eq 0 ]] || { printf 'error: this script takes no arguments\n' >&2; exit 1; }
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 INFO_PLIST="${PROJECT_ROOT}/Support/Info.plist"

@@ -32,6 +32,8 @@ die() {
     exit 1
 }
 
+[[ $# -eq 0 ]] || die "this script takes no arguments (set THERMAL_INSTALL_DIR to install elsewhere)"
+
 read_bundle_id() {
     local plist_path="$1/Contents/Info.plist"
     [[ -f "${plist_path}" ]] || return 1
