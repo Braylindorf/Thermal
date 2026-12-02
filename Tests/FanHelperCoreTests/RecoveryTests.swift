@@ -128,6 +128,82 @@ final class RecoveryTests: XCTestCase {
         }
     }
 
+    func testReconnectDuringCooldownCannotHoldBelowFullSpeed() throws {
+        let smc = SimulatedSMC(hasUnlock: true)
+        let controller = smc.controller()
+        controller.start()
+        _ = try controller.setTarget(0, rpm: 1200)
+        smc.values["Tp01"]?.bytes = SimulatedSMC.float(104)
+        smc.now += 2
+        controller.tick()
+        XCTAssertTrue(controller.state().thermalFailsafeActive)
+        controller.disconnected()
+        XCTAssertEqual(smc.values["F0Md"]?.bytes, [0])
+        XCTAssertFalse(controller.canExitWhenIdle)
+
+        smc.values["Tp01"]?.bytes = SimulatedSMC.float(94)
+        smc.now += 60
+        controller.tick()
+        XCTAssertFalse(controller.canExitWhenIdle)
+        XCTAssertTrue(controller.state().thermalFailsafeActive)
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 1200))
+        XCTAssertEqual(try controller.setTarget(0, rpm: 6000), 6000)
+    }
+
+    func testIdleFailsafeSurvivesUnreadableTemperaturesUntilBelowResume() throws {
+        let smc = SimulatedSMC(hasUnlock: false)
+        let controller = smc.controller()
+        controller.start()
+        _ = try controller.setTarget(0, rpm: 1200)
+        smc.failure = { command, key in
+            command == .read && key.hasPrefix("Tp") ? (kIOReturnNotReady, 0) : nil
+        }
+        smc.now += 2
+        controller.tick()
+        controller.disconnected()
+        XCTAssertEqual(smc.values["F0Md"]?.bytes, [0])
+        XCTAssertEqual(controller.tickInterval(clientConnected: false), 60)
+        XCTAssertEqual(controller.tickInterval(clientConnected: true), 2)
+
+        smc.now += 3 * 60 * 60
+        controller.tick()
+        XCTAssertFalse(controller.canExitWhenIdle)
+        XCTAssertTrue(controller.state().thermalFailsafeActive)
+        smc.failure = { _, _ in nil }
+        smc.values["Tp01"]?.bytes = SimulatedSMC.float(85)
+        smc.now += 60
+        controller.tick()
+        XCTAssertFalse(controller.canExitWhenIdle)
+        smc.values["Tp01"]?.bytes = SimulatedSMC.float(84)
+        smc.now += 60
+        controller.tick()
+        XCTAssertTrue(controller.canExitWhenIdle)
+        XCTAssertFalse(controller.state().thermalFailsafeActive)
+    }
+
+    func testHotShutdownExitsAsSoonAsAutoIsConfirmed() throws {
+        let smc = SimulatedSMC(hasUnlock: false)
+        smc.values["Tp01"]?.bytes = SimulatedSMC.float(104)
+        let controller = smc.controller()
+        controller.start()
+        XCTAssertEqual(try controller.setTarget(0, rpm: 6000), 6000)
+        smc.failNext(.write, "F0Md", (kIOReturnNotReady, 0))
+        controller.shutdown()
+        XCTAssertFalse(controller.canExit)
+        XCTAssertEqual(controller.tickInterval(clientConnected: false), 2)
+        smc.now += 2
+        var temperatureReads = 0
+        smc.failure = { command, key in
+            if command == .read && key.hasPrefix("Tp") { temperatureReads += 1 }
+            return nil
+        }
+        controller.tick(stopping: true)
+        XCTAssertTrue(controller.canExit)
+        XCTAssertFalse(controller.canExitWhenIdle)
+        XCTAssertEqual(smc.values["F0Md"]?.bytes, [0])
+        XCTAssertEqual(temperatureReads, 0)
+    }
+
     func testFanlessMacStillLetsTheHelperExit() {
         let smc = SimulatedSMC(hasUnlock: false)
         for key in ["FNum", "F0Md", "F0Mn", "F0Mx", "F0Tg"] { smc.values[key] = nil }

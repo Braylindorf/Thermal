@@ -45,7 +45,14 @@ package final class FanController {
     }
 
     package var canExit: Bool { targets.isEmpty && !cleanupPending }
-    package var needsFrequentTicks: Bool { !canExit || thermalFailsafe }
+    package var canExitWhenIdle: Bool { canExit && !thermalFailsafe }
+
+    package func tickInterval(clientConnected: Bool) -> Int {
+        if !canExit || (clientConnected && thermalFailsafe) { return 2 }
+        // With fans back in Auto and no client, only a cooldown latch can keep the
+        // daemon alive. Check infrequently so lingering heat or missing sensors are cheap.
+        return clientConnected ? 30 : 60
+    }
 
     // Housekeeping reverts are logged but not reported to the app as the helper's own
     // decision: a leftover from a previous run, the app's own connection closing, or the
@@ -56,8 +63,9 @@ package final class FanController {
 
     package func shutdown() { automaticRevert("Helper shutting down.", reportToClient: false) }
 
-    package func tick() {
+    package func tick(stopping: Bool = false) {
         if cleanupPending { completePendingCleanup() }
+        guard !stopping else { return }
         expireLease()
         if !targets.isEmpty || thermalFailsafe {
             _ = checkTemperature(fresh: false)

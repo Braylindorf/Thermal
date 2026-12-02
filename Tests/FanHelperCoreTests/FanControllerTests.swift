@@ -50,32 +50,32 @@ final class FanControllerTests: XCTestCase {
         XCTAssertTrue(smc.targets.isEmpty)
     }
 
-    func testFrequentTicksFollowCleanupHeldFansAndFailsafe() throws {
+    func testConnectedTickIntervalFollowsCleanupHeldFansAndFailsafe() throws {
         let smc = FakeHardware()
         let clock = FakeClock()
         let controller = FanController(hardware: smc, clock: { clock.now })
-        XCTAssertTrue(controller.needsFrequentTicks)
+        XCTAssertEqual(controller.tickInterval(clientConnected: true), 2)
 
         smc.failAuto = [0]
         controller.start()
-        XCTAssertTrue(controller.needsFrequentTicks)
+        XCTAssertEqual(controller.tickInterval(clientConnected: true), 2)
         smc.failAuto = []
         controller.tick()
-        XCTAssertFalse(controller.needsFrequentTicks)
+        XCTAssertEqual(controller.tickInterval(clientConnected: true), 30)
 
         _ = try controller.setTarget(0, rpm: 3200)
-        XCTAssertTrue(controller.needsFrequentTicks)
+        XCTAssertEqual(controller.tickInterval(clientConnected: true), 2)
         try controller.setAllAuto()
-        XCTAssertFalse(controller.needsFrequentTicks)
+        XCTAssertEqual(controller.tickInterval(clientConnected: true), 30)
 
         smc.hottest = FanSafetyLimits.thermalFailsafeCelsius
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 3200))
         XCTAssertTrue(controller.canExit)
-        XCTAssertTrue(controller.needsFrequentTicks)
+        XCTAssertEqual(controller.tickInterval(clientConnected: true), 2)
         smc.hottest = FanSafetyLimits.thermalResumeCelsius - 1
         clock.now = 2
         controller.tick()
-        XCTAssertFalse(controller.needsFrequentTicks)
+        XCTAssertEqual(controller.tickInterval(clientConnected: true), 30)
     }
 
     func testTickAndStateShareRecentConfirmationUntilItExpires() throws {
@@ -117,7 +117,7 @@ final class FanControllerTests: XCTestCase {
         XCTAssertThrowsError(try controller.setTarget(1, rpm: 3400))
         XCTAssertEqual(smc.events, ["hold 0 3200"])
         XCTAssertEqual(controller.state().forcedTargets, [:])
-        XCTAssertTrue(controller.needsFrequentTicks)
+        XCTAssertFalse(controller.canExit)
     }
 
     func testRegressionTargetRequestCannotReenterManualAfterReclaimOrWatchdog() throws {

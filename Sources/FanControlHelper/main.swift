@@ -35,6 +35,7 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
     private let controller: FanController
     private let stop: StopFlag
     private var session: Session?
+    private var shuttingDown = false
     private lazy var timer = DispatchSource.makeTimerSource(queue: queue)
     private var tickInterval: Int?
 
@@ -69,6 +70,7 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
             connection.invalidationHandler = { [weak accepted] in accepted?.end() }
             connection.interruptionHandler = { [weak accepted] in accepted?.end() }
             connection.resume()
+            updateTimer()
             return true
         }
     }
@@ -96,17 +98,18 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
     func remove(_ client: Session) {
         queue.async {
             guard self.session === client else { return }
-            self.controller.disconnected()
+            if !self.shuttingDown { self.controller.disconnected() }
             self.session = nil
             client.connection?.invalidate()
-            self.updateTimer(checkExitSoon: self.controller.canExit)
+            self.updateTimer(checkExitSoon: !self.shuttingDown && self.controller.canExitWhenIdle)
         }
     }
 
     private func tick() {
-        if let session, !Self.isConsoleUser(session.uid) { session.end() }
-        controller.tick()
-        if controller.canExit && (session == nil || stop.isSet) { exit(EXIT_SUCCESS) }
+        if !shuttingDown, let session, !Self.isConsoleUser(session.uid) { session.end() }
+        controller.tick(stopping: shuttingDown)
+        let readyToExit = shuttingDown ? controller.canExit : session == nil && controller.canExitWhenIdle
+        if readyToExit { exit(EXIT_SUCCESS) }
         updateTimer()
     }
 
@@ -118,7 +121,7 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
             timer.schedule(deadline: .now() + 2, leeway: .milliseconds(100))
             return
         }
-        let interval = controller.needsFrequentTicks ? 2 : 30
+        let interval = controller.tickInterval(clientConnected: session != nil && !shuttingDown)
         // Keep the current deadline on routine requests so they cannot delay
         // watchdog or thermal checks.
         guard interval != tickInterval else { return }
@@ -130,6 +133,8 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
 
     func shutdown() {
         queue.async {
+            guard !self.shuttingDown else { return }
+            self.shuttingDown = true
             self.controller.shutdown()
             if self.controller.canExit { exit(EXIT_SUCCESS) }
             self.updateTimer()
