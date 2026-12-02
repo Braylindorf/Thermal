@@ -80,35 +80,10 @@ enum HelperInstallation {
           [ -z "$made_dir" ] || [ "$code" -eq 0 ] || /bin/rmdir "$helper_dir"
           exit "$code"
         }
-        # Whether launchd can run the helper it was just given. One that can't reach the SMC exits
-        # with an error at once, and one that nothing needs leaves by itself after two seconds, so
-        # a clean exit says as much as staying does. Being quick leaves it running for the app to
-        # connect to: launchd won't start it again within ten seconds.
-        service_starts() {
-          /bin/launchctl kickstart "$service" || :
-          tries=0
-          seen_running=0
-          while [ "$tries" -lt 30 ]; do
-            answer=$(/bin/launchctl print "$service" 2>&1) || answer=''
-            case "$answer" in
-              *'last exit code = 0'*) return 0 ;;
-              *'last exit code = (never exited)'*) ;;
-              *'last exit code = '* | *'last exit reason = '* | *'last terminating signal = '*) return 1 ;;
-            esac
-            case "$answer" in
-              *'state = running'*)
-                seen_running=$((seen_running + 1))
-                [ "$seen_running" -lt 2 ] || return 0 ;;
-            esac
-            tries=$((tries + 1))
-            /bin/sleep 0.5
-          done
-          # Apple may reword this answer, which says nothing against a helper that passed its
-          # check. launchd saying that it never ran, or that it is gone, does.
-          case "$answer" in
-            *'last exit code = (never exited)'*) return 1 ;;
-          esac
-          ! service_absent
+        # Has the new helper speak for itself, from where only root can change it. Nothing the app's
+        # environment holds may reach it, and the alarm outlives the exec to end one that hangs.
+        ask() {
+          /usr/bin/env -i /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 1' "$@" < /dev/null
         }
         trap cleanup EXIT
         trap 'exit 1' HUP INT QUIT TERM
@@ -133,10 +108,8 @@ enum HelperInstallation {
         /bin/chmod 0644 "$plist_stage"
         /usr/bin/plutil -lint "$plist_stage" >/dev/null
         # Have the copy that would be installed show that it starts, reads this Mac's fans and is
-        # the version the app expects, while the old helper is still in place. It is verified and
-        # only root can change it by now. Nothing the app's environment holds may reach it, and
-        # the alarm outlives the exec to end a copy that hangs.
-        answer=$(/usr/bin/env -i /usr/bin/perl -e 'alarm 15; exec @ARGV or exit 1' "$helper_stage" --check < /dev/null) || answer=''
+        # the version the app expects, while the old helper is still in place.
+        answer=$(ask 15 "$helper_stage" --check) || answer=''
         if [ "$answer" != "$expected_answer" ]; then
           echo "The new helper did not pass its check, so nothing was changed." >&2
           exit 1
@@ -157,8 +130,13 @@ enum HelperInstallation {
         /bin/mv -fh "$helper_stage" "$helper"
         /bin/mv -fh "$plist_stage" "$plist"
         /bin/launchctl bootstrap system "$plist"
-        if ! service_starts; then
-          echo "macOS could not run the new helper, so the installation was undone." >&2
+        # The old helper is let go only once launchd has started the new one and it has answered
+        # over its Mach service, as the user at the screen: this becomes them, since the helper
+        # turns root away. It gives up by itself after 20 seconds, and leaves the helper running
+        # for the app to connect to.
+        answer=$(ask 25 "$helper" --probe) || answer=''
+        if [ "$answer" != "$expected_answer" ]; then
+          echo "The new helper did not answer, so the installation was undone." >&2
           exit 1
         fi
         replacing=''
@@ -204,8 +182,8 @@ enum HelperInstallation {
         # Only launchd saying it has no such service counts: any other failure to answer says
         # nothing about whether the helper is still there.
         service_absent() {
-          answer=$(/bin/launchctl print "$service" 2>&1) && return 1 || code=$?
-          [ "$code" -ne 113 ] || return 0
+          answer=$(/bin/launchctl print "$service" 2>&1) && return 1 || refusal=$?
+          [ "$refusal" -ne 113 ] || return 0
           case "$answer" in
             *'Could not find service'*) return 0 ;;
           esac

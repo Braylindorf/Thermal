@@ -42,7 +42,7 @@ final class HelperClientTests: XCTestCase {
         let moveHelper = try XCTUnwrap(install.range(of: "/bin/mv -fh \"$helper_stage\" \"$helper\"")).lowerBound
         let movePlist = try XCTUnwrap(install.range(of: "/bin/mv -fh \"$plist_stage\" \"$plist\"")).lowerBound
         let bootstrap = try XCTUnwrap(install.range(of: "\n/bin/launchctl bootstrap system \"$plist\"\n")).lowerBound
-        let start = try XCTUnwrap(install.range(of: "if ! service_starts; then")).lowerBound
+        let probe = try XCTUnwrap(install.range(of: "\"$helper\" --probe")).lowerBound
         let commit = try XCTUnwrap(install.range(of: "\nreplacing=''", options: .backwards)).lowerBound
         XCTAssertLessThan(verified, check)
         XCTAssertLessThan(check, backUpHelper)
@@ -51,8 +51,8 @@ final class HelperClientTests: XCTestCase {
         XCTAssertLessThan(stop, moveHelper)
         XCTAssertLessThan(moveHelper, movePlist)
         XCTAssertLessThan(movePlist, bootstrap)
-        XCTAssertLessThan(bootstrap, start)
-        XCTAssertLessThan(start, commit)
+        XCTAssertLessThan(bootstrap, probe)
+        XCTAssertLessThan(probe, commit)
         XCTAssertTrue(install.contains("/usr/bin/install -o root -g wheel -m 0755"))
         XCTAssertTrue(install.contains("/usr/sbin/chown root:wheel \"$plist_stage\""))
         XCTAssertTrue(install.contains("/bin/chmod 0644 \"$plist_stage\""))
