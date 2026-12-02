@@ -13,6 +13,7 @@ final class StatusItemController: NSObject {
     private let model: AppModel
     private let statusItem: NSStatusItem
     private lazy var panel = GlassPanel(rootView: PanelView(model: model))
+    private var usesExpandedInterface = false
 
     private var clickMonitor: Any?
     private var resignObserver: NSObjectProtocol?
@@ -35,12 +36,17 @@ final class StatusItemController: NSObject {
             button.imagePosition = .imageOnly
             button.setAccessibilityLabel("Thermal")
         }
+        // AppKit's framework version distinguishes SDKs even when swiftc is newer.
+        #if compiler(>=6.4) && canImport(AppKit, _version: 2700)
         if #available(macOS 27.0, *) {
             // The menu bar runs the open/close session itself, so it keeps the item
             // highlighted while the panel is showing and includes it in keyboard navigation.
             // Setting `highlight(true)` on the button no longer draws anything on macOS 27.
             statusItem.expandedInterfaceDelegate = self
-        } else if let button = statusItem.button {
+            usesExpandedInterface = true
+        }
+        #endif
+        if !usesExpandedInterface, let button = statusItem.button {
             button.target = self
             button.action = #selector(toggle(_:))
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
@@ -96,7 +102,7 @@ final class StatusItemController: NSObject {
 
     // MARK: Panel
 
-    /// Before macOS 27 the item toggles the panel through target/action.
+    /// Toggles the panel through target/action when expanded sessions are unavailable.
     @objc private func toggle(_ sender: Any?) {
         if panel.isVisible {
             close()
@@ -112,7 +118,7 @@ final class StatusItemController: NSObject {
         let anchorFrame = Self.anchorFrame(for: button, in: buttonWindow)
         let screen = buttonWindow.screen ?? NSScreen.main
         panel.show(below: anchorFrame, on: screen)
-        if #unavailable(macOS 27.0) { button.highlight(true) }
+        if !usesExpandedInterface { button.highlight(true) }
         model.setPanelOpen(true)
         let openedAt = ProcessInfo.processInfo.systemUptime
 
@@ -150,10 +156,12 @@ final class StatusItemController: NSObject {
     private func close(auto: Bool = false) {
         guard panel.isVisible else { return }
         if auto { lastAutoClose = ProcessInfo.processInfo.systemUptime }
+        #if compiler(>=6.4) && canImport(AppKit, _version: 2700)
         if #available(macOS 27.0, *), let session = statusItem.expandedInterfaceSession {
             session.cancel() // the menu bar answers with statusItemDidEndExpandedInterfaceSession
             return
         }
+        #endif
         dismissPanel()
     }
 
@@ -164,7 +172,7 @@ final class StatusItemController: NSObject {
         if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
         resignObserver = nil
         panel.orderOut(nil)
-        if #unavailable(macOS 27.0) { statusItem.button?.highlight(false) }
+        if !usesExpandedInterface { statusItem.button?.highlight(false) }
         model.setPanelOpen(false)
     }
 
@@ -211,6 +219,7 @@ final class StatusItemController: NSObject {
     static let menuBarPillSidePadding: CGFloat = 10
 }
 
+#if compiler(>=6.4) && canImport(AppKit, _version: 2700)
 @available(macOS 27.0, *)
 extension StatusItemController: @MainActor NSStatusItemExpandedInterfaceDelegate {
     func statusItem(_ statusItem: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
@@ -221,6 +230,7 @@ extension StatusItemController: @MainActor NSStatusItemExpandedInterfaceDelegate
         dismissPanel()
     }
 }
+#endif
 
 /// A borderless transparent panel holding floating Control Center-style Liquid Glass modules.
 ///

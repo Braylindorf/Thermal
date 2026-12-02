@@ -144,6 +144,8 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.glassRevealAlpha) private var glassRevealAlpha
 
     func body(content: Content) -> some View {
+        // SwiftUI's framework version 7 starts with the macOS 26 SDK.
+        #if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
         if #available(macOS 26.0, *) {
             if interactive {
                 let glass: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
@@ -172,27 +174,35 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
                     }
             }
         } else {
-            content
-                .background {
-                    LegacyGlassSurface()
-                        .overlay {
-                            if let tint {
-                                shape.fill(tint)
-                            }
-                        }
-                        .clipShape(shape)
-                }
-                .overlay {
-                    shape.strokeBorder(
-                        Color.primary.opacity(contrast == .increased ? 0.5 : (colorScheme == .dark ? 0.16 : 0.1)),
-                        lineWidth: contrast == .increased ? 1 : 0.5
-                    )
-                }
-                .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+            legacySurface(content: content)
         }
+        #else
+        legacySurface(content: content)
+        #endif
+    }
+
+    private func legacySurface(content: Content) -> some View {
+        content
+            .background {
+                LegacyGlassSurface()
+                    .overlay {
+                        if let tint {
+                            shape.fill(tint)
+                        }
+                    }
+                    .clipShape(shape)
+            }
+            .overlay {
+                shape.strokeBorder(
+                    Color.primary.opacity(contrast == .increased ? 0.5 : (colorScheme == .dark ? 0.16 : 0.1)),
+                    lineWidth: contrast == .increased ? 1 : 0.5
+                )
+            }
+            .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
     }
 }
 
+#if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
 @available(macOS 26.0, *)
 private struct NativeGlassBackdrop: NSViewRepresentable {
     let cornerRadius: CGFloat?
@@ -243,6 +253,7 @@ private final class AutoRadiusGlassEffectView: NSGlassEffectView {
         }
     }
 }
+#endif
 
 private struct LegacyGlassSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {

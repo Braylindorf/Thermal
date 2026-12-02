@@ -23,9 +23,9 @@ struct ControlCenterIconButtonStyle: ButtonStyle {
 }
 
 extension View {
-    /// Applies Apple's native Liquid Glass button style on macOS 26+, falling back to
-    /// standard bordered buttons on earlier macOS versions.
+    /// Uses native Liquid Glass when both the SDK and runtime support it.
     @ViewBuilder func nativeGlassButton(prominent: Bool = false) -> some View {
+        #if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
         if #available(macOS 26.0, *) {
             if prominent {
                 buttonStyle(.glassProminent)
@@ -35,11 +35,18 @@ extension View {
                     .buttonBorderShape(.capsule)
             }
         } else {
-            if prominent {
-                buttonStyle(.borderedProminent)
-            } else {
-                buttonStyle(.bordered)
-            }
+            borderedButton(prominent: prominent)
+        }
+        #else
+        borderedButton(prominent: prominent)
+        #endif
+    }
+
+    @ViewBuilder private func borderedButton(prominent: Bool) -> some View {
+        if prominent {
+            buttonStyle(.borderedProminent)
+        } else {
+            buttonStyle(.bordered)
         }
     }
 }
