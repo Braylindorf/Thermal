@@ -30,7 +30,7 @@ public enum FanControlIdentifiers {
     /// reports a different value, the app offers to update it.
     public static let helperVersion = "1.0.4"
     /// Bumped only when the XPC interface changes incompatibly.
-    public static let helperProtocolVersion = 1
+    public static let helperProtocolVersion = 2
 }
 
 /// Safety constants. The helper enforces these; the UI only mirrors them.
@@ -38,8 +38,8 @@ public enum FanSafetyLimits {
     /// While any fan is under manual control, the app must talk to the helper at least
     /// this often (any call counts). `FanControlService.state()` is the usual heartbeat.
     public static let heartbeatInterval: TimeInterval = 5
-    /// If the helper hears nothing for this long while a fan is forced, it returns
-    /// every fan to macOS automatic control.
+    /// If the helper hears nothing for this long while the Mac is awake and a fan is forced, it
+    /// returns every fan to macOS automatic control.
     public static let watchdogTimeout: TimeInterval = 30
     /// Hottest-sensor temperature at which the helper stops holding any fan below its
     /// rated maximum and hands every fan back to macOS. Set just above the ~98 °C that

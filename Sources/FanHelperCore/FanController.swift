@@ -19,7 +19,11 @@ extension SMCFanHardware: FanHardware {}
 // The daemon (and the self-test) owns this controller on one serial queue.
 package final class FanController {
     private let hardware: any FanHardware
+    /// Runs on while the Mac sleeps, so whatever was read before is old after it.
     private let clock: () -> TimeInterval
+    /// Stands still while the Mac sleeps. A client can't check in then, so only the time it could
+    /// have done so counts against it.
+    private let awakeClock: () -> TimeInterval
     private let logger = Logger(subsystem: FanControlIdentifiers.helperLabel, category: "control")
     private var targets: [Int: Int] = [:]
     private var targetConfirmation: (checkedAt: TimeInterval, targets: [Int: Int])?
@@ -43,18 +47,19 @@ package final class FanController {
     /// The most one missed reading can add, so that checks a minute apart or a Mac waking
     /// from sleep still need several misses to give up on a sensor.
     private static let longestUnansweredStep: TimeInterval = 10
-    private var revertCount = 0
-    private var thermalRevertCount = 0
-    private var revertReason: String?
-    private var lastAutomaticRevertID: String?
+    /// The last time this helper took the fans back on its own. Every speed is checked against it.
+    private(set) var lastRevert: AutomaticRevert?
 
-    package init(hardware: any FanHardware, clock: (() -> TimeInterval)? = nil) {
+    /// With only `clock` given, the Mac never sleeps.
+    package init(hardware: any FanHardware, clock: (() -> TimeInterval)? = nil, awakeClock: (() -> TimeInterval)? = nil) {
         self.hardware = hardware
-        let start = ContinuousClock.now
-        self.clock = clock ?? {
-            let elapsed = start.duration(to: .now).components
-            return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-        }
+        self.clock = clock ?? Self.seconds(on: ContinuousClock())
+        self.awakeClock = awakeClock ?? clock ?? Self.seconds(on: SuspendingClock())
+    }
+
+    private static func seconds<C: Clock>(on clock: C) -> () -> TimeInterval where C.Duration == Duration {
+        let start = clock.now
+        return { start.duration(to: clock.now) / .seconds(1) }
     }
 
     package var canExit: Bool { targets.isEmpty && !cleanupPending }
@@ -74,16 +79,16 @@ package final class FanController {
     // decision: a leftover from a previous run, the app's own connection closing, or the
     // helper being stopped are not safety events, and the app may re-apply after them.
     package func start() {
-        automaticRevert("Startup returned leftover fan control to macOS.", reportToClient: false)
+        returnToMacOS("Startup returned leftover fan control to macOS.")
         secondPassOwed = true
     }
 
     package func disconnected() {
-        automaticRevert("Client disconnected.", reportToClient: false)
+        returnToMacOS("Client disconnected.")
         secondPassOwed = true
     }
 
-    package func shutdown() { automaticRevert("Helper shutting down.", reportToClient: false) }
+    package func shutdown() { returnToMacOS("Helper shutting down.") }
 
     package func tick(stopping: Bool = false) {
         if cleanupPending {
@@ -107,33 +112,29 @@ package final class FanController {
                            protocolVersion: FanControlIdentifiers.helperProtocolVersion,
                            forcedTargets: confirmed, thermalFailsafeActive: thermalFailsafe,
                            hottestCelsius: (unansweredHotSensor ?? hottest)?.celsius,
-                           lastAutomaticRevertReason: revertReason,
-                           lastAutomaticRevertID: lastAutomaticRevertID)
+                           lastAutomaticRevert: lastRevert)
     }
 
-    package func setTarget(_ index: Int, rpm: Int, cancelled: () -> Bool = { false }) throws -> Int {
-        let revertsAtEntry = (all: revertCount, thermal: thermalRevertCount)
-        // A revert during this request ends it: the caller doesn't know its fans were handed
-        // back. Full speed after a thermal revert is the exception, being the most cooling
-        // there is and exactly what a user reaches for when the Mac gets hot.
-        func requireNoRevert(allowingThermal: Bool) throws {
-            let reverts = revertCount - revertsAtEntry.all
-            let allowed = allowingThermal ? thermalRevertCount - revertsAtEntry.thermal : 0
-            guard reverts == allowed else {
-                throw FanControlError.rejected(revertReason ?? "Fan control was returned to macOS.")
+    /// `lastSeenRevertID` is the last revert the client has acted on. It is checked again after
+    /// each step that can itself revert, because the client can't have seen that one either.
+    package func setTarget(_ index: Int, rpm: Int, lastSeenRevertID: String?,
+                           cancelled: () -> Bool = { false }) throws -> Int {
+        func requireSeen(atRatedMaximum: Bool) throws {
+            if let lastRevert, lastRevert.refuses(seenID: lastSeenRevertID, atRatedMaximum: atRatedMaximum) {
+                throw FanControlError.revertNotSeen(lastRevert.reason)
             }
             guard !cleanupPending else {
                 throw FanControlError.rejected("Automatic control has not been confirmed for every fan.")
             }
         }
         heartbeat()
-        guard !cancelled() else { throw FanControlError.rejected("The control request ended.") }
-        try requireNoRevert(allowingThermal: true)
+        guard !cancelled() else { throw FanControlError.requestEnded }
+        // Whether this is the rated maximum isn't known yet, and can only help after a thermal revert.
+        try requireSeen(atRatedMaximum: true)
         try validateIndex(index)
         // Confirm previous targets before any further write. Never reassert
         // manual mode automatically if macOS reclaimed it.
         _ = confirmedTargets(fresh: true)
-        try requireNoRevert(allowingThermal: true)
         let range = try hardware.ratedRange(index)
         guard let rated = FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max) else {
             throw FanControlError.rejected("Fan \(index + 1) has an unusable rated speed range.")
@@ -141,29 +142,32 @@ package final class FanController {
         let applied = min(max(rpm, rated.lowerBound), rated.upperBound)
         let belowMaximum = applied < rated.upperBound
         let thermalRefusal = checkTemperature(fresh: true)
-        try requireNoRevert(allowingThermal: !belowMaximum)
+        try requireSeen(atRatedMaximum: !belowMaximum)
         if let reason = thermalRefusal, belowMaximum {
             throw FanControlError.rejected(reason)
         }
 
         // Track the attempted fan even if the transport fails after applying
         // a write. An incomplete recovery can then report its actual readback.
-        enum HoldCancelled: Error { case clientEndedRequest }
+        enum HoldStopped: Error { case clientEndedRequest, tooHot(String) }
         targetConfirmation = nil
         targets[index] = applied
         do {
             try hardware.hold(index, rpm: applied) {
-                guard !cancelled() else { throw HoldCancelled.clientEndedRequest }
+                guard !cancelled() else { throw HoldStopped.clientEndedRequest }
                 if let reason = self.checkTemperature(fresh: false, revertOnTrip: false), belowMaximum {
-                    throw FanControlError.rejected(reason)
+                    throw HoldStopped.tooHot(reason)
                 }
             }
             return applied
-        } catch HoldCancelled.clientEndedRequest {
+        } catch HoldStopped.clientEndedRequest {
             disconnected()
-            throw FanControlError.rejected("The control request ended.")
+            throw FanControlError.requestEnded
+        } catch HoldStopped.tooHot(let reason) {
+            automaticRevert(.thermal, reason)
+            throw FanControlError.rejected(reason)
         } catch {
-            automaticRevert("Manual control stopped: \(error.localizedDescription)")
+            automaticRevert(.hardware, "Manual control stopped: \(error.localizedDescription)")
             throw error
         }
     }
@@ -178,7 +182,7 @@ package final class FanController {
             targets.removeValue(forKey: index)
             if targets.isEmpty { _ = try hardware.clearUnlock() }
         } catch {
-            automaticRevert("Could not confirm automatic control: \(error.localizedDescription)")
+            automaticRevert(.hardware, "Could not confirm automatic control: \(error.localizedDescription)")
             throw error
         }
     }
@@ -192,15 +196,12 @@ package final class FanController {
         // A late call cannot extend an already expired lease.
         expireLease()
         if !targets.isEmpty { _ = checkTemperature(fresh: false) }
-        lastCall = clock()
+        lastCall = awakeClock()
     }
 
     private func expireLease() {
-        // A pending cleanup is already handing these fans back. Reporting it again as a
-        // timeout would make an ordinary disconnect look like a safety event to the next client.
-        guard !cleanupPending, !targets.isEmpty,
-              clock() - lastCall >= FanSafetyLimits.watchdogTimeout else { return }
-        automaticRevert("Client heartbeat timed out.")
+        guard !targets.isEmpty, awakeClock() - lastCall >= FanSafetyLimits.watchdogTimeout else { return }
+        automaticRevert(.clientWentQuiet, "Client heartbeat timed out.")
     }
 
     private func validateIndex(_ index: Int) throws {
@@ -228,12 +229,11 @@ package final class FanController {
             } else {
                 thermalFailsafe = true
             }
-            if thermalFailsafe && holdsFanBelowMaximum, revertOnTrip {
-                thermalRevertCount += 1
-                automaticRevert(temperatureRefusal)
-            }
         }
-        return thermalFailsafe ? temperatureRefusal : nil
+        guard thermalFailsafe else { return nil }
+        // Also catches a trip during a hold, which leaves the other fans to the next check.
+        if revertOnTrip, holdsFanBelowMaximum { automaticRevert(.thermal, temperatureRefusal) }
+        return temperatureRefusal
     }
 
     private func updateHotSensors(_ readings: [String: Double], elapsed: TimeInterval) {
@@ -294,7 +294,7 @@ package final class FanController {
         for (index, expected) in targets {
             do {
                 if let actual = try hardware.manualTarget(index) {
-                    confirmed[index] = actual
+                    confirmed[index] = cleanupPending ? actual : expected
                     let range = try hardware.ratedRange(index)
                     guard FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max) != nil else {
                         unexpected = true
@@ -312,21 +312,31 @@ package final class FanController {
             }
         }
         if unexpected && !cleanupPending {
-            automaticRevert("The SMC no longer confirmed the requested fan state.")
+            automaticRevert(.hardware, "The SMC no longer confirmed the requested fan state.")
             return cleanupPending ? confirmedTargets(fresh: true) : [:]
         }
         if !cleanupPending { targetConfirmation = (checkedAt, confirmed) }
         return confirmed
     }
 
-    private func automaticRevert(_ reason: String, reportToClient: Bool = true) {
-        revertCount += 1
+    /// The helper's own decision, which the client has to act on before it may set another speed.
+    private func automaticRevert(_ cause: AutomaticRevert.Cause, _ reason: String) {
+        // A pending cleanup is already handing these fans back. Another reason for it would make
+        // an ordinary disconnect look like a safety event to the next client.
+        guard !cleanupPending else { return }
+        if returnToMacOS(reason) { lastRevert = AutomaticRevert(cause: cause, reason: reason) }
+    }
+
+    /// True unless every fan was on Auto already.
+    @discardableResult
+    private func returnToMacOS(_ reason: String) -> Bool {
         do {
-            if try restoreAutomatic() { record(reason, reportToClient: reportToClient) }
+            guard try restoreAutomatic() else { return false }
         } catch {
-            record(reason, reportToClient: reportToClient)
             logger.error("Automatic fan recovery pending: \(error.localizedDescription, privacy: .public)")
         }
+        logger.notice("\(reason, privacy: .public)")
+        return true
     }
 
     private func completePendingCleanup() {
@@ -385,13 +395,5 @@ package final class FanController {
         if let firstError { throw firstError }
         cleanupPending = false
         return changed
-    }
-
-    private func record(_ reason: String, reportToClient: Bool) {
-        if reportToClient {
-            revertReason = reason
-            lastAutomaticRevertID = UUID().uuidString
-        }
-        logger.notice("\(reason, privacy: .public)")
     }
 }

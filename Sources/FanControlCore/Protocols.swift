@@ -51,6 +51,8 @@ extension TemperatureMonitoring {
 ///
 /// Rules every implementation honours:
 /// - Speeds are clamped by the helper to the fan's rated range; the applied value is returned.
+/// - The helper decides when fans go back to macOS, and takes no speed from an app that hasn't
+///   acted on its latest such decision.
 /// - While any fan is forced, call `state()` at least every `FanSafetyLimits.heartbeatInterval`
 ///   seconds; if the helper stops hearing from the app it returns all fans to automatic.
 /// - When the app's connection goes away (quit, crash), the helper returns all fans to automatic.
@@ -66,7 +68,9 @@ public protocol FanControlService: Sendable {
     /// Hands one fan back to macOS.
     func setAuto(fanIndex: Int) async throws
     /// Forces one fan to a speed. Returns the RPM actually applied after clamping.
-    func setTarget(fanIndex: Int, rpm: Int) async throws -> Int
+    /// `lastSeenRevertID` is the last `AutomaticRevert` the caller has acted on, nil before any.
+    /// Throws `FanControlError.revertNotSeen` if the helper has taken the fans back since.
+    func setTarget(fanIndex: Int, rpm: Int, lastSeenRevertID: String?) async throws -> Int
     /// Hands every fan back to macOS.
     func setAllAuto() async throws
     /// Releases any open helper connection when nothing needs it, so the root daemon can exit.

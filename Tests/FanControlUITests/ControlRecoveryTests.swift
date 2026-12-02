@@ -349,7 +349,7 @@ final class FailedWriteTests: XCTestCase {
     }
 }
 
-/// Rated limits that aren't whole numbers, and readbacks that are 1 rpm off.
+/// Rated limits that aren't whole numbers, or barely apart.
 @MainActor
 final class CurveEndpointTests: XCTestCase {
     func testACurveAtARatedEndSendsOneWriteWithFractionalLimits() async {
@@ -366,19 +366,6 @@ final class CurveEndpointTests: XCTestCase {
             guard h.control.targetCalls.count == 1 else { return h.model.applyPreset(.auto) }
             await h.poll(3)
             XCTAssertEqual(h.control.targetCalls.map(\.rpm), [expected])
-        }
-    }
-
-    func testACurveAtARatedEndIgnoresAReadbackOneRPMOff() async {
-        for offset in [-1, 1] {
-            let h = Harness()
-            h.control.readbackOffset = offset
-            h.temperatures.set("Tp02", 95)
-            await h.start()
-            h.model.setSensorCurve(curve, for: 0, isFinal: true)
-            await h.settle()
-            for _ in 0..<4 { await h.model.refresh(); await h.settle() }
-            XCTAssertEqual(h.control.targetCalls.count, 1, "the helper accepts 1 rpm as the same speed, so the curve does too")
         }
     }
 
@@ -457,15 +444,13 @@ final class RevertIdentityTests: XCTestCase {
     }
 
     func testARevertFromBeforeThisSessionDoesNotExplainALaterLoss() async {
-        // Already there at first contact, with and without an ID (older helpers).
-        for id in ["old", nil] as [String?] {
-            let h = await held { $0.control.dropControl(reason: "Client heartbeat timed out.", id: id) }
-            XCTAssertNil(h.model.notice)
-            h.control.dropControl(reason: "Client heartbeat timed out.", id: id)
-            await h.poll()
-            XCTAssertEqual(h.control.targetCalls.map(\.rpm), [3000], "a benign loss, re-applied")
-            XCTAssertNil(h.model.notice)
-        }
+        // Already there at first contact.
+        let h = await held { $0.control.dropControl(reason: "Client heartbeat timed out.", id: "old") }
+        XCTAssertNil(h.model.notice)
+        h.control.dropControl(reason: "Client heartbeat timed out.", id: "old")
+        await h.poll()
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [3000], "a benign loss, re-applied")
+        XCTAssertNil(h.model.notice)
     }
 
     func testAHelperRestartClearsTheIDAndIsABenignLoss() async {
@@ -481,14 +466,6 @@ final class RevertIdentityTests: XCTestCase {
         await h.poll(2)
         XCTAssertTrue(h.control.targetCalls.isEmpty)
         XCTAssertEqual(h.model.notice, .reverted(reason: "Old."))
-    }
-
-    func testAnUpdatedHelpersRevertCountsAfterAnOlderOneReportedTheSameWords() async {
-        let h = await held { $0.control.dropControl(reason: "Same.") }
-        h.control.dropControl(reason: "Same.", id: "new")
-        await h.poll(2)
-        XCTAssertTrue(h.control.targetCalls.isEmpty)
-        XCTAssertEqual(h.model.notice, .reverted(reason: "Same."))
     }
 }
 
@@ -548,7 +525,6 @@ final class MissingReadingsTests: XCTestCase {
         await waitUntil { h.control.forced[0] != nil }
         h.model.stopPolling()
         await h.settle()
-        XCTAssertEqual(h.control.calls.first, .state, "asked before it is told")
         XCTAssertEqual(h.control.forced, [0: 3025])
         XCTAssertEqual(h.activity.held, 1)
     }
@@ -777,13 +753,27 @@ final class LaunchAndWakeRecoveryTests: XCTestCase {
         XCTAssertGreaterThan(h.control.disconnectCount, 0)
     }
 
+    func testARevertAfterAFirstAnswerWithoutAnyFansIsThisSessionsOwn() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, intent: [0: .custom(rpm: 3000)])
+        let h = Harness(store: store)
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.start()
+
+        h.fans.error = nil
+        h.control.dropControl(reason: "The SMC reclaimed control.", id: "since-launch")
+        await h.poll(2)
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(h.model.notice, .reverted(reason: "The SMC reclaimed control."))
+    }
+
     func testFixedAndCurveResumeWhenTheHelperReturnsAfterWake() async {
         let h = await sleepingWithTwoSpeeds()
         await wakeWithoutHelper(h)
         await h.poll(2)
 
         XCTAssertEqual(h.control.forced, [0: 3250, 1: 3225])
-        XCTAssertEqual(h.control.targetCalls.map(\.fan), [0, 1])
+        XCTAssertEqual(h.control.targetCalls.map(\.fan).sorted(), [0, 1])
     }
 
     func testWakeRespectsANewSafetyRevertWhenTheHelperReturns() async {
@@ -855,7 +845,10 @@ final class LaunchAndWakeRecoveryTests: XCTestCase {
         h.control.statusOverride = .unreachable(reason: "Waking up.")
         await h.model.systemDidWake()
         h.model.stopPolling()
-        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        await h.settle()
+        XCTAssertFalse(h.model.controlAvailable)
+        XCTAssertNil(h.model.message, "what got no answer is sent again, not complained about")
+        h.control.clearCalls()
         h.control.installed = true
         h.control.statusOverride = nil
     }

@@ -174,6 +174,17 @@ final class PollCadenceTests: XCTestCase {
         await h.settle()
     }
 
+    /// A helper that crashed leaves it like that, and the next one returns it.
+    func testAFanLeftInManualModeKeepsTheAppAskingForTheHelper() async {
+        let h = Harness()
+        await h.start()
+        XCTAssertTrue(h.model.helperCanSleep)
+        h.fans.fans = [FanReading(index: 0, name: "Left Fan", currentRPM: 1500, minRPM: 1200, maxRPM: 5779,
+                                  targetRPM: nil, isForced: true), FakeFans.standard[1]]
+        await h.poll()
+        XCTAssertFalse(h.model.helperCanSleep)
+    }
+
     func testIdleBackgroundLoopSkipsHelperAndDisconnectsOnAuto() async {
         let h = Harness { config in
             config.foregroundInterval = 0.005

@@ -79,21 +79,47 @@ final class CoreContractTests: XCTestCase {
         XCTAssertNil(fan(1e30, 2e30).ratedUpperRPM)
     }
 
-    func testHelperStateDecodesWithAndWithoutARevertID() throws {
-        let old = #"{"helperVersion":"1.0.2","protocolVersion":1,"forcedTargets":{},"thermalFailsafeActive":false,"lastAutomaticRevertReason":"x"}"#
-        let decoded = try JSONDecoder().decode(HelperState.self, from: Data(old.utf8))
-        XCTAssertEqual(decoded.lastAutomaticRevertReason, "x")
-        XCTAssertNil(decoded.lastAutomaticRevertID)
+    /// The app and the helper read each other's state whatever their versions, so that an update
+    /// can be offered instead of an error.
+    func testHelperStateIsReadableAcrossVersions() throws {
+        let released = #"{"helperVersion":"1.0.3","protocolVersion":1,"forcedTargets":{},"thermalFailsafeActive":false,"lastAutomaticRevertReason":"x","lastAutomaticRevertID":"A"}"#
+        let decoded = try JSONDecoder().decode(HelperState.self, from: Data(released.utf8))
+        XCTAssertEqual(decoded.helperVersion, "1.0.3")
+        XCTAssertEqual(decoded.protocolVersion, 1)
+        XCTAssertNil(decoded.lastAutomaticRevert)
 
-        var new = decoded
-        new.lastAutomaticRevertID = "A"
-        XCTAssertEqual(try JSONDecoder().decode(HelperState.self, from: JSONEncoder().encode(new)), new)
+        /// What version 1.0.3 of the app decodes.
+        struct ReleasedState: Decodable {
+            var helperVersion: String
+            var protocolVersion: Int
+            var forcedTargets: [Int: Int]
+            var thermalFailsafeActive: Bool
+            var hottestCelsius: Double?
+            var lastAutomaticRevertReason: String?
+        }
+        var current = decoded
+        current.protocolVersion = FanControlIdentifiers.helperProtocolVersion
+        current.lastAutomaticRevert = AutomaticRevert(cause: .hardware, reason: "x")
+        let data = try JSONEncoder().encode(current)
+        XCTAssertEqual(try JSONDecoder().decode(HelperState.self, from: data), current)
+        XCTAssertNotEqual(try JSONDecoder().decode(ReleasedState.self, from: data).protocolVersion, 1)
+    }
+
+    func testOnlyFullSpeedGetsPastARevertTheAppHasNotSeen() {
+        for cause in [AutomaticRevert.Cause.thermal, .clientWentQuiet, .hardware] {
+            let revert = AutomaticRevert(id: "new", cause: cause, reason: "x")
+            XCTAssertFalse(revert.refuses(seenID: "new", atRatedMaximum: false))
+            XCTAssertTrue(revert.refuses(seenID: "old", atRatedMaximum: false))
+            XCTAssertTrue(revert.refuses(seenID: nil, atRatedMaximum: false))
+            XCTAssertEqual(revert.refuses(seenID: "old", atRatedMaximum: true), cause != .thermal)
+        }
     }
 
     func testHelperStateRoundTripsThroughJSON() throws {
         let state = HelperState(
             helperVersion: "1.0.0", protocolVersion: 1, forcedTargets: [0: 2400, 1: 5779],
-            thermalFailsafeActive: true, hottestCelsius: 96.5, lastAutomaticRevertReason: "too hot")
+            thermalFailsafeActive: true, hottestCelsius: 96.5,
+            lastAutomaticRevert: AutomaticRevert(cause: .thermal, reason: "too hot"))
         let data = try JSONEncoder().encode(state)
         XCTAssertEqual(try JSONDecoder().decode(HelperState.self, from: data), state)
     }

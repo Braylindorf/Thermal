@@ -146,8 +146,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var _installed: Bool
     private var _forced: [Int: Int] = [:]
     private var _failsafe = false
-    private var _reason: String?
-    private var _revertID: String?
+    private var _revert: AutomaticRevert?
     private var _statusOverride: HelperStatus?
     private var _installError: FanControlError?
     private var _targetError: FanControlError?
@@ -157,7 +156,6 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var _statusGate: Gate?
     private var _stateGate: Gate?
     private var _writeGate: Gate?
-    private var _readbackOffset = 0
     private var _outstandingReads = 0
     private var _cutOffReads = 0
     var ranges: [Int: (Double, Double)] = [0: (1200, 5779), 1: (1200, 6241)]
@@ -173,7 +171,6 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     var installed: Bool { get { locked { _installed } } set { locked { _installed = newValue } } }
     var forced: [Int: Int] { get { locked { _forced } } set { locked { _forced = newValue } } }
     var failsafe: Bool { get { locked { _failsafe } } set { locked { _failsafe = newValue } } }
-    var reason: String? { get { locked { _reason } } set { locked { _reason = newValue } } }
     var statusOverride: HelperStatus? { get { locked { _statusOverride } } set { locked { _statusOverride = newValue } } }
     var installError: FanControlError? { get { locked { _installError } } set { locked { _installError = newValue } } }
     var targetError: FanControlError? { get { locked { _targetError } } set { locked { _targetError = newValue } } }
@@ -187,8 +184,6 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     var stateGate: Gate? { get { locked { _stateGate } } set { locked { _stateGate = newValue } } }
     /// Holds each write before the helper acts on it.
     var writeGate: Gate? { get { locked { _writeGate } } set { locked { _writeGate = newValue } } }
-    /// Added to every held speed `state()` reports: firmware may read back 1 rpm off.
-    var readbackOffset: Int { get { locked { _readbackOffset } } set { locked { _readbackOffset = newValue } } }
     /// State reads that were still waiting for an answer when the app let the helper go.
     var cutOffReads: Int { locked { _cutOffReads } }
 
@@ -203,9 +198,8 @@ final class FakeControl: FanControlService, @unchecked Sendable {
 
     private var currentState: HelperState {
         locked {
-            HelperState(helperVersion: "1.0.0", protocolVersion: 1, forcedTargets: _forced.mapValues { $0 + _readbackOffset },
-                        thermalFailsafeActive: _failsafe, hottestCelsius: 70, lastAutomaticRevertReason: _reason,
-                        lastAutomaticRevertID: _revertID)
+            HelperState(helperVersion: "1.0.0", protocolVersion: 1, forcedTargets: _forced,
+                        thermalFailsafeActive: _failsafe, hottestCelsius: 70, lastAutomaticRevert: _revert)
         }
     }
 
@@ -248,7 +242,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
         locked { _forced[fanIndex] = nil }
     }
 
-    func setTarget(fanIndex: Int, rpm: Int) async throws -> Int {
+    func setTarget(fanIndex: Int, rpm: Int, lastSeenRevertID: String?) async throws -> Int {
         record(.setTarget(fanIndex, rpm))
         await writeGate?.wait()
         try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
@@ -257,12 +251,18 @@ final class FakeControl: FanControlService, @unchecked Sendable {
             return _nextTargetError ?? _targetErrors[fanIndex] ?? _targetError
         }
         if let error { throw error }
+        guard installed else { throw FanControlError.helperUnreachable("Not answering.") }
         let range = ranges[fanIndex] ?? (0, 10_000)
         // Like the real helper: whole speeds inside the rated range only.
         guard let whole = FanSafetyLimits.wholeRPMRange(min: range.0, max: range.1) else { throw FanControlError.rejected("Bad range") }
         let applied = min(max(rpm, whole.lowerBound), whole.upperBound)
-        // Like the real helper: while too hot, only a fan's rated maximum is accepted.
-        if failsafe && Double(applied) < range.1.rounded(.down) { throw FanControlError.rejected("Too hot") }
+        // Like the real helper: nothing from an app that has missed a revert, and only a fan's
+        // rated maximum while too hot.
+        let isFull = Double(applied) >= range.1.rounded(.down)
+        if let revert = locked({ _revert }), revert.refuses(seenID: lastSeenRevertID, atRatedMaximum: isFull) {
+            throw FanControlError.revertNotSeen(revert.reason)
+        }
+        if failsafe && !isFull { throw FanControlError.rejected("Too hot") }
         locked { _forced[fanIndex] = applied }
         return applied
     }
@@ -282,12 +282,13 @@ final class FakeControl: FanControlService, @unchecked Sendable {
         }
     }
 
-    /// The helper restarts (or reverts) behind the app's back.
-    func dropControl(reason: String?, id: String? = nil, failsafe: Bool = false) {
+    /// The helper reverts behind the app's back, or restarts if there is no reason. It is the
+    /// same revert as before when the ID is.
+    func dropControl(reason: String?, id: String = UUID().uuidString,
+                     cause: AutomaticRevert.Cause? = nil, failsafe: Bool = false) {
         locked {
             _forced = [:]
-            _reason = reason
-            _revertID = id
+            _revert = reason.map { AutomaticRevert(id: id, cause: cause ?? (failsafe ? .thermal : .hardware), reason: $0) }
             _failsafe = failsafe
         }
     }

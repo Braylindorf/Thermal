@@ -29,13 +29,37 @@ final class OverlappingControlTests: XCTestCase {
     func testACancelledRequestCanBeRetriedWhenTheHelperAnswers() async {
         let h = Harness()
         await h.start()
-        h.control.nextTargetError = .rejected("The control request ended.")
+        h.control.nextTargetError = .requestEnded
         h.model.setCustomSpeed(3250, for: 0, isFinal: true)
         await h.settle()
 
         XCTAssertEqual(h.control.targetCalls.map(\.rpm), [3250, 3250])
         XCTAssertEqual(h.control.forced, [0: 3250])
         XCTAssertNil(h.model.suspendedIntent)
+    }
+
+    func testASavedPresetReplacesASpeedThatIsStillOnItsWay() async {
+        let h = Harness()
+        await h.start()
+        let write = Gate()
+        h.control.writeGate = write
+        h.model.setCustomSpeed(3250, for: 0, isFinal: true)
+        await waitUntil { write.waiting == 1 }
+        h.model.applySavedPreset(SavedPreset(name: "Full", modes: [0: .custom(rpm: 5779)]))
+        write.open()
+        await h.settle()
+        XCTAssertEqual(h.control.forced, [0: 5779])
+    }
+
+    func testADragThatEndsWhileTheFansAreUnreadableIsSaved() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3250, for: 0, isFinal: false)
+        await h.settle()
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.poll()
+        h.model.setCustomSpeed(3250, for: 0, isFinal: true)
+        XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [0: .custom(rpm: 3250)])
     }
 
     func testAnOlderRefusalDoesNotMarkTheNewerCurveFailed() async {

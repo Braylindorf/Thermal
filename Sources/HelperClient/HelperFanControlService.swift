@@ -11,8 +11,8 @@ public final class HelperFanControlService: FanControlService {
     public func uninstall() async throws { try await client.uninstall() }
     public func state() async throws -> HelperState { try await client.state() }
     public func setAuto(fanIndex: Int) async throws { try await client.setAuto(fanIndex) }
-    public func setTarget(fanIndex: Int, rpm: Int) async throws -> Int {
-        try await client.setTarget(fanIndex, rpm: rpm)
+    public func setTarget(fanIndex: Int, rpm: Int, lastSeenRevertID: String?) async throws -> Int {
+        try await client.setTarget(fanIndex, rpm: rpm, lastSeenRevertID: lastSeenRevertID)
     }
     public func setAllAuto() async throws { try await client.setAllAuto() }
     public func disconnectIfIdle() async { await client.disconnectIfIdle() }
@@ -117,11 +117,13 @@ actor HelperSession {
         }
     }
 
-    func setTarget(_ index: Int, rpm: Int) async throws -> Int {
+    func setTarget(_ index: Int, rpm: Int, lastSeenRevertID: String?) async throws -> Int {
         try beginControl()
         defer { outstandingControls -= 1 }
         return try await request(timeout: 12) { proxy, finish in
-            proxy.setFanTarget(index, rpm: rpm) { applied, reason in finish(Self.reply(applied, reason)) }
+            proxy.setFanTarget(index, rpm: rpm, lastSeenRevertID: lastSeenRevertID) { applied, refusal, reason in
+                finish(reason.map { .failure((TargetRefusal(rawValue: refusal) ?? .rejected).error($0)) } ?? .success(applied))
+            }
         }
     }
 

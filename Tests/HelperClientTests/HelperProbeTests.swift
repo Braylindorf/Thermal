@@ -204,7 +204,7 @@ private final class ScriptedHelper: NSObject, NSXPCListenerDelegate, FanHelperXP
         case .answer(let version, let protocolVersion):
             reply(try? JSONEncoder().encode(HelperState(
                 helperVersion: version, protocolVersion: protocolVersion, forcedTargets: [:],
-                thermalFailsafeActive: false, hottestCelsius: nil, lastAutomaticRevertReason: nil
+                thermalFailsafeActive: false, hottestCelsius: nil
             )))
         case .answerNothing: reply(nil)
         case .leave: NSXPCConnection.current()?.invalidate()
@@ -213,6 +213,6 @@ private final class ScriptedHelper: NSObject, NSXPCListenerDelegate, FanHelperXP
     }
 
     func setFanAuto(_ fanIndex: Int, reply: @escaping (String?) -> Void) { XCTFail("The probe only reads") }
-    func setFanTarget(_ fanIndex: Int, rpm: Int, reply: @escaping (Int, String?) -> Void) { XCTFail("The probe only reads") }
+    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?, reply: @escaping (Int, Int, String?) -> Void) { XCTFail("The probe only reads") }
     func setAllFansAuto(reply: @escaping (String?) -> Void) { XCTFail("The probe only reads") }
 }

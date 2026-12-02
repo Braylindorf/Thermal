@@ -14,7 +14,7 @@ final class ClientHandBackTests: XCTestCase {
 
         let state = controller.state()
         XCTAssertTrue(state.forcedTargets.isEmpty)
-        XCTAssertNil(state.lastAutomaticRevertID)
+        XCTAssertNil(state.lastAutomaticRevert?.id)
     }
 
     func testAWatchdogTickStillReportsTheRevertAfterAnExplicitHandBack() throws {
@@ -29,8 +29,8 @@ final class ClientHandBackTests: XCTestCase {
 
         let state = controller.state()
         XCTAssertTrue(state.forcedTargets.isEmpty)
-        XCTAssertEqual(state.lastAutomaticRevertReason, "Client heartbeat timed out.")
-        XCTAssertNotNil(state.lastAutomaticRevertID)
+        XCTAssertEqual(state.lastAutomaticRevert?.reason, "Client heartbeat timed out.")
+        XCTAssertNotNil(state.lastAutomaticRevert?.id)
     }
 
     func testCancelledHoldHandsBackWithoutReportingASafetyRevert() throws {
@@ -45,8 +45,8 @@ final class ClientHandBackTests: XCTestCase {
 
         let state = controller.state()
         XCTAssertTrue(state.forcedTargets.isEmpty, "the attempted write was cleaned up")
-        XCTAssertNil(state.lastAutomaticRevertReason)
-        XCTAssertNil(state.lastAutomaticRevertID)
+        XCTAssertNil(state.lastAutomaticRevert?.reason)
+        XCTAssertNil(state.lastAutomaticRevert?.id)
     }
 
     func testRealHoldFailureIsReportedEvenIfTheClientAlsoGoesAway() {
@@ -63,8 +63,8 @@ final class ClientHandBackTests: XCTestCase {
 
         let state = controller.state()
         XCTAssertTrue(state.forcedTargets.isEmpty)
-        XCTAssertNotNil(state.lastAutomaticRevertID)
-        XCTAssertTrue(state.lastAutomaticRevertReason?.contains("Hardware refused the speed.") == true)
+        XCTAssertNotNil(state.lastAutomaticRevert?.id)
+        XCTAssertTrue(state.lastAutomaticRevert?.reason.contains("Hardware refused the speed.") == true)
     }
 }
 

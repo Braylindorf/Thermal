@@ -38,8 +38,7 @@ final class DemoMachine: @unchecked Sendable {
     private var installed: Bool = ProcessInfo.processInfo.environment["FANCONTROL_DEMO_INSTALLED"] == "1"
     private var lastHeartbeat = Date()
     private var failsafeActive = false
-    private var lastRevertReason: String?
-    private var lastRevertID: String?
+    private var lastRevert: AutomaticRevert?
     private var outcome: DemoInstallOutcome = .succeed
     /// Base temperature of the hottest sensor, before per-sensor offsets.
     private var coreTemperature: Double = 58
@@ -115,14 +114,18 @@ final class DemoMachine: @unchecked Sendable {
             fan.forcedTarget.map { Double($0) < fan.maxRPM.rounded(.down) } ?? false
         }) {
             for i in fans.indices { fans[i].forcedTarget = nil }
-            lastRevertReason = "Your Mac reached \(Int(FanSafetyLimits.thermalFailsafeCelsius)) °C, so fans were returned to macOS."
-            lastRevertID = UUID().uuidString
+            lastRevert = AutomaticRevert(
+                cause: .thermal,
+                reason: "Your Mac reached \(Int(FanSafetyLimits.thermalFailsafeCelsius)) °C, so fans were returned to macOS."
+            )
         }
         if fans.contains(where: { $0.forcedTarget != nil }),
            now.timeIntervalSince(lastHeartbeat) > FanSafetyLimits.watchdogTimeout {
             for i in fans.indices { fans[i].forcedTarget = nil }
-            lastRevertReason = "The app stopped checking in for \(Int(FanSafetyLimits.watchdogTimeout)) seconds, so fans were returned to macOS."
-            lastRevertID = UUID().uuidString
+            lastRevert = AutomaticRevert(
+                cause: .clientWentQuiet,
+                reason: "The app stopped checking in for \(Int(FanSafetyLimits.watchdogTimeout)) seconds, so fans were returned to macOS."
+            )
         }
 
         // Fans spin towards their target with some inertia.
@@ -199,13 +202,12 @@ final class DemoMachine: @unchecked Sendable {
                 helperVersion: FanControlIdentifiers.helperVersion,
                 protocolVersion: FanControlIdentifiers.helperProtocolVersion,
                 forcedTargets: targets, thermalFailsafeActive: failsafeActive,
-                hottestCelsius: hottest, lastAutomaticRevertReason: lastRevertReason,
-                lastAutomaticRevertID: lastRevertID
+                hottestCelsius: hottest, lastAutomaticRevert: lastRevert
             )
         }
     }
 
-    func setTarget(fanIndex: Int, rpm: Int) throws -> Int {
+    func setTarget(fanIndex: Int, rpm: Int, lastSeenRevertID: String?) throws -> Int {
         try withLock {
             advance()
             lastHeartbeat = Date()
@@ -217,6 +219,9 @@ final class DemoMachine: @unchecked Sendable {
                 throw FanControlError.rejected("\(fans[i].name) has an unusable rated speed range.")
             }
             let applied = min(max(rpm, range.lowerBound), range.upperBound)
+            if let lastRevert, lastRevert.refuses(seenID: lastSeenRevertID, atRatedMaximum: applied == range.upperBound) {
+                throw FanControlError.revertNotSeen(lastRevert.reason)
+            }
             guard !failsafeActive || applied >= range.upperBound else {
                 throw FanControlError.rejected("Your Mac is too hot to hold a fan below full speed. Lower speeds come back once it cools below \(Int(FanSafetyLimits.thermalResumeCelsius)) °C.")
             }
@@ -247,8 +252,7 @@ final class DemoMachine: @unchecked Sendable {
     func simulateHelperRestart() {
         withLock {
             for i in fans.indices { fans[i].forcedTarget = nil }
-            lastRevertReason = nil
-            lastRevertID = nil
+            lastRevert = nil
             failsafeActive = false
         }
     }
@@ -310,9 +314,9 @@ final class DemoFanControlService: FanControlService, DemoControlling, @unchecke
         log("setAuto fan \(fanIndex)")
     }
 
-    func setTarget(fanIndex: Int, rpm: Int) async throws -> Int {
+    func setTarget(fanIndex: Int, rpm: Int, lastSeenRevertID: String?) async throws -> Int {
         await pause(30)
-        let applied = try machine.setTarget(fanIndex: fanIndex, rpm: rpm)
+        let applied = try machine.setTarget(fanIndex: fanIndex, rpm: rpm, lastSeenRevertID: lastSeenRevertID)
         log("setTarget fan \(fanIndex) requested \(rpm) applied \(applied)")
         return applied
     }

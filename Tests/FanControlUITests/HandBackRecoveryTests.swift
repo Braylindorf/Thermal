@@ -23,41 +23,12 @@ final class HandBackRecoveryTests: XCTestCase {
         XCTAssertEqual(h.control.forced, [0: 3250])
     }
 
-    func testWatchdogDuringALongSleepHandBackDoesNotEraseTheSpeeds() async {
-        let clock = TestDate()
-        let h = Harness { $0.now = { clock.now } }
-        await h.start()
-        h.model.setCustomSpeed(3250, for: 0, isFinal: true)
-        await h.settle()
-        let handBackGate = Gate()
-        h.control.writeGate = handBackGate
-        let sleep = h.model.beginSystemSleep()
-        await waitUntil { handBackGate.waiting == 1 }
-
-        clock.advance(by: 3600)
-        h.control.dropControl(reason: watchdog, id: "tick-after-sleep")
-        handBackGate.open()
-        _ = await sleep.value
-        await h.model.systemDidWake()
-        h.model.stopPolling()
-        await h.settle()
-        XCTAssertEqual(h.control.forced, [0: 3250])
-        XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), speed)
-        XCTAssertNil(h.model.notice)
-
-        h.control.dropControl(reason: watchdog, id: "tick-while-awake")
-        await h.poll()
-        XCTAssertTrue(h.control.forced.isEmpty)
-        XCTAssertEqual(h.model.notice, .reverted(reason: watchdog))
-        XCTAssertEqual(h.model.suspendedIntent, speed)
-    }
-
     func testAwakeWatchdogWinsEvenIfFullBlastWasJustChosenDuringFailsafe() async {
         let h = Harness()
         await h.start()
         h.model.applyPreset(.fullBlast)
         await h.settle()
-        h.control.dropControl(reason: watchdog, id: "awake", failsafe: true)
+        h.control.dropControl(reason: watchdog, id: "awake", cause: .clientWentQuiet, failsafe: true)
         h.model.applyPreset(.fullBlast)
         await h.settle()
         await h.poll()

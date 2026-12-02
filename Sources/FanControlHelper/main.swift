@@ -167,10 +167,14 @@ private final class Session: NSObject, FanHelperXPCProtocol {
         }
     }
 
-    func setFanTarget(_ fanIndex: Int, rpm: Int, reply: @escaping (Int, String?) -> Void) {
+    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?, reply: @escaping (Int, Int, String?) -> Void) {
         daemon?.perform(self) { controller, cancelled in
-            do { reply(try controller.setTarget(fanIndex, rpm: rpm, cancelled: cancelled), nil) }
-            catch { reply(0, error.localizedDescription) }
+            do {
+                let applied = try controller.setTarget(fanIndex, rpm: rpm, lastSeenRevertID: lastSeenRevertID, cancelled: cancelled)
+                reply(applied, 0, nil)
+            } catch {
+                reply(0, TargetRefusal(error).rawValue, error.localizedDescription)
+            }
         }
     }
 
@@ -203,7 +207,7 @@ private func selfTest(controller: FanController, reader: any SMCReading, stop: S
         print("\(fan.name): rated \(fan.minRPM)–\(fan.maxRPM) RPM; actual \(fan.currentRPM); forced=\(fan.isForced)")
         guard fan.hasValidRange else { throw FanControlError.rejected("Invalid rated range.") }
         let midpoint = Int(((fan.minRPM + fan.maxRPM) / 2).rounded())
-        let applied = try controller.setTarget(fan.index, rpm: midpoint, cancelled: { stop.isSet })
+        let applied = try controller.setTarget(fan.index, rpm: midpoint, lastSeenRevertID: nil, cancelled: { stop.isSet })
         print("Holding \(applied) RPM")
         for _ in 0..<8 {
             for _ in 0..<10 {

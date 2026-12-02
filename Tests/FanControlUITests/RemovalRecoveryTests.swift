@@ -84,12 +84,12 @@ private final class RemovalPrompt: FanControlService, @unchecked Sendable {
     }
     func state() async throws -> HelperState { try await base.state() }
     func setAuto(fanIndex: Int) async throws { try await base.setAuto(fanIndex: fanIndex) }
-    func setTarget(fanIndex: Int, rpm: Int) async throws -> Int {
+    func setTarget(fanIndex: Int, rpm: Int, lastSeenRevertID: String?) async throws -> Int {
         if prompt.waiting > 0 {
             lock.withLock { refusals += 1 }
             throw FanControlError.rejected("Helper setup is in progress.")
         }
-        return try await base.setTarget(fanIndex: fanIndex, rpm: rpm)
+        return try await base.setTarget(fanIndex: fanIndex, rpm: rpm, lastSeenRevertID: lastSeenRevertID)
     }
     func setAllAuto() async throws { try await base.setAllAuto() }
     func disconnectIfIdle() async { await base.disconnectIfIdle() }

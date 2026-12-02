@@ -161,8 +161,7 @@ final class HelperClientTests: XCTestCase {
     func testStatusMapping() {
         var state = HelperState(helperVersion: FanControlIdentifiers.helperVersion,
                                 protocolVersion: FanControlIdentifiers.helperProtocolVersion,
-                                forcedTargets: [0: 3300], thermalFailsafeActive: false, hottestCelsius: 62,
-                                lastAutomaticRevertReason: nil)
+                                forcedTargets: [0: 3300], thermalFailsafeActive: false, hottestCelsius: 62)
         XCTAssertEqual(HelperStatusMapping.classify(state), .ready(state))
         state.protocolVersion = 99
         XCTAssertEqual(HelperStatusMapping.classify(state), .unreachable(reason: "Unsupported helper protocol version 99."))

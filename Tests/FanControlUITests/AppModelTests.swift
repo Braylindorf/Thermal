@@ -586,7 +586,8 @@ final class LifecycleTests: XCTestCase {
         h.control.forced = [0: 3000] // left over from somewhere
         await h.start()
         XCTAssertTrue(h.control.targetCalls.isEmpty)
-        XCTAssertTrue(h.control.calls.contains(.setAllAuto))
+        await h.settle()
+        XCTAssertTrue(h.control.forced.isEmpty)
         XCTAssertEqual(h.model.mode(for: 0), .auto)
         XCTAssertTrue(PreferencesCoder(store: store).loadIntent().isEmpty)
     }
@@ -961,9 +962,9 @@ final class DemoServicesTests: XCTestCase {
         let fans = try services.fans.readFans()
         XCTAssertEqual(fans.count, 2)
         XCTAssertTrue(fans.allSatisfy(\.hasValidRange))
-        let applied = try await services.control.setTarget(fanIndex: 0, rpm: 99_999)
+        let applied = try await services.control.setTarget(fanIndex: 0, rpm: 99_999, lastSeenRevertID: nil)
         XCTAssertEqual(Double(applied), fans[0].maxRPM)
-        let low = try await services.control.setTarget(fanIndex: 1, rpm: 10)
+        let low = try await services.control.setTarget(fanIndex: 1, rpm: 10, lastSeenRevertID: nil)
         XCTAssertEqual(Double(low), fans[1].minRPM)
         XCTAssertFalse(services.temperatures.readTemperatures().isEmpty)
 
@@ -971,14 +972,22 @@ final class DemoServicesTests: XCTestCase {
         let hot = try await services.control.state()
         XCTAssertTrue(hot.thermalFailsafeActive)
         XCTAssertTrue(hot.forcedTargets.isEmpty)
-        XCTAssertNotNil(hot.lastAutomaticRevertReason)
-        XCTAssertNotNil(hot.lastAutomaticRevertID)
+        let revert = try XCTUnwrap(hot.lastAutomaticRevert)
+        XCTAssertEqual(revert.cause, .thermal)
         do {
-            _ = try await services.control.setTarget(fanIndex: 0, rpm: 3000)
+            _ = try await services.control.setTarget(fanIndex: 0, rpm: 3000, lastSeenRevertID: revert.id)
             XCTFail("failsafe should refuse manual control")
         } catch let error as FanControlError {
             guard case .rejected = error else { return XCTFail("unexpected \(error)") }
         }
+        do {
+            _ = try await services.control.setTarget(fanIndex: 0, rpm: 3000, lastSeenRevertID: nil)
+            XCTFail("a speed from before the revert should be refused")
+        } catch let error as FanControlError {
+            XCTAssertEqual(error, .revertNotSeen(revert.reason))
+        }
+        let full = try await services.control.setTarget(fanIndex: 0, rpm: 99_999, lastSeenRevertID: nil)
+        XCTAssertEqual(Double(full), fans[0].maxRPM)
     }
 }
 

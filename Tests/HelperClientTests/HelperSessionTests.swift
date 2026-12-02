@@ -266,6 +266,58 @@ final class HelperSessionTests: XCTestCase {
         await waitUntil("removal closes the connection") { mac.helper.closed == 1 }
     }
 
+    // MARK: Setting a speed
+
+    func testASpeedNamesTheLastRevertAndEachKindOfRefusalArrivesAsItself() async throws {
+        let mac = FakeMac()
+        let applied = try await mac.session.setTarget(0, rpm: 3000, lastSeenRevertID: nil)
+        XCTAssertEqual(applied, 3000)
+        _ = try await mac.session.setTarget(1, rpm: 3100, lastSeenRevertID: "A")
+        XCTAssertEqual(mac.helper.calls, ["setFanTarget 0 3000 nil", "setFanTarget 1 3100 A"])
+
+        for refusal in [FanControlError.revertNotSeen("Too hot."), .requestEnded, .rejected("Too hot.")] {
+            mac.helper.targetRefusal = refusal
+            await assertThrows(refusal) { _ = try await mac.session.setTarget(0, rpm: 3000, lastSeenRevertID: "A") }
+        }
+        // Any other failure is one the helper simply ran into.
+        let failure = FanControlError.hardwareUnavailable("No fans.")
+        mac.helper.targetRefusal = failure
+        await assertThrows(.rejected(failure.localizedDescription)) {
+            _ = try await mac.session.setTarget(0, rpm: 3000, lastSeenRevertID: "A")
+        }
+    }
+
+    // MARK: Versions
+
+    func testTheReleasedHelperIsOfferedAnUpdateAndNeverAsked() async throws {
+        let mac = FakeMac()
+        mac.helper.state = Data(#"{"helperVersion":"1.0.3","protocolVersion":1,"forcedTargets":{},"thermalFailsafeActive":false}"#.utf8)
+        let status = await mac.session.status()
+        XCTAssertEqual(status, .needsUpdate(installedVersion: "1.0.3"))
+        await assertThrows(.helperUnreachable("Unsupported helper protocol version 1.")) { _ = try await mac.session.state() }
+    }
+
+    /// The released app's request for a speed has no place for a revert ID, so the helper must not
+    /// take it for one that has seen them all. What can only hand fans back still works.
+    func testTheReleasedAppCannotSetASpeedButCanReturnToAuto() async throws {
+        let helper = FakeHelper()
+        let connection = NSXPCConnection(listenerEndpoint: helper.listener.endpoint)
+        connection.remoteObjectInterface = NSXPCInterface(with: ReleasedHelperProtocol.self)
+        connection.resume()
+        defer { connection.invalidate() }
+        func ask(_ send: (ReleasedHelperProtocol, @escaping (Bool) -> Void) -> Void) async -> Bool {
+            await withCheckedContinuation { continuation in
+                let proxy = connection.remoteObjectProxyWithErrorHandler { _ in continuation.resume(returning: false) }
+                send(proxy as! ReleasedHelperProtocol) { continuation.resume(returning: $0) }
+            }
+        }
+        let handedBack = await ask { helper, done in helper.setAllFansAuto { done($0 == nil) } }
+        XCTAssertTrue(handedBack)
+        let held = await ask { helper, done in helper.setFanTarget(0, rpm: 3000) { _, error in done(error == nil) } }
+        XCTAssertFalse(held)
+        XCTAssertEqual(helper.calls, ["setAllFansAuto"])
+    }
+
     // MARK: Support
 
     private func assertThrows(_ expected: FanControlError, line: UInt = #line,
@@ -285,6 +337,12 @@ final class HelperSessionTests: XCTestCase {
             try? await Task.sleep(for: .milliseconds(5))
         }
     }
+}
+
+/// The requests version 1.0.3 of the app sends that change the fans.
+@objc private protocol ReleasedHelperProtocol {
+    func setFanTarget(_ fanIndex: Int, rpm: Int, reply: @escaping (_ appliedRPM: Int, _ error: String?) -> Void)
+    func setAllFansAuto(reply: @escaping (_ error: String?) -> Void)
 }
 
 /// A session together with everything it would otherwise find on the Mac.
@@ -342,6 +400,8 @@ private final class FakeHelper: NSObject, NSXPCListenerDelegate, FanHelperXPCPro
     private var _opened = 0
     private var _closed = 0
     private var _holdsReads = false
+    private var _state = FakeHelper.state
+    private var _targetRefusal: Error?
     private var _autoAnswers: [Answer] = []
     private var reads: [(Data?) -> Void] = []
     private var writes: [(String?) -> Void] = []
@@ -361,6 +421,16 @@ private final class FakeHelper: NSObject, NSXPCListenerDelegate, FanHelperXPCPro
     var holdsReads: Bool {
         get { lock.withLock { _holdsReads } }
         set { lock.withLock { _holdsReads = newValue } }
+    }
+    /// What it answers when asked for its state.
+    var state: Data? {
+        get { lock.withLock { _state } }
+        set { lock.withLock { _state = newValue } }
+    }
+    /// Why it turns speeds down, if it does.
+    var targetRefusal: Error? {
+        get { lock.withLock { _targetRefusal } }
+        set { lock.withLock { _targetRefusal = newValue } }
     }
     /// Answers for the coming `setAllFansAuto` calls; confirmed once they run out.
     var autoAnswers: [Answer] {
@@ -388,11 +458,19 @@ private final class FakeHelper: NSObject, NSXPCListenerDelegate, FanHelperXPCPro
             if _holdsReads { reads.append(reply) }
             return _holdsReads
         }
-        if !held { reply(Self.state) }
+        if !held { reply(state) }
     }
 
     func setFanAuto(_ fanIndex: Int, reply: @escaping (String?) -> Void) { reply(nil) }
-    func setFanTarget(_ fanIndex: Int, rpm: Int, reply: @escaping (Int, String?) -> Void) { reply(rpm, nil) }
+
+    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?, reply: @escaping (Int, Int, String?) -> Void) {
+        lock.withLock { _calls.append("setFanTarget \(fanIndex) \(rpm) \(lastSeenRevertID ?? "nil")") }
+        if let error = targetRefusal {
+            reply(0, TargetRefusal(error).rawValue, error.localizedDescription)
+        } else {
+            reply(rpm, 0, nil)
+        }
+    }
 
     func setAllFansAuto(reply: @escaping (String?) -> Void) {
         let answer: Answer = lock.withLock {
@@ -411,6 +489,6 @@ private final class FakeHelper: NSObject, NSXPCListenerDelegate, FanHelperXPCPro
     private static let state = try? JSONEncoder().encode(HelperState(
         helperVersion: FanControlIdentifiers.helperVersion,
         protocolVersion: FanControlIdentifiers.helperProtocolVersion,
-        forcedTargets: [:], thermalFailsafeActive: false, hottestCelsius: 50, lastAutomaticRevertReason: nil
+        forcedTargets: [:], thermalFailsafeActive: false, hottestCelsius: 50
     ))
 }

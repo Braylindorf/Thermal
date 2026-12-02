@@ -138,7 +138,7 @@ final class RecoveryTests: XCTestCase {
             smc.now = 6
             controller.tick()
             XCTAssertNil(controller.nextTickDelay(clientConnected: false), key)
-            XCTAssertNil(controller.state().lastAutomaticRevertID, key)
+            XCTAssertNil(controller.state().lastAutomaticRevert?.id, key)
         }
     }
 
@@ -169,7 +169,7 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(smc.values["Ftst"]?.bytes, [1])
         XCTAssertEqual(unlockChecks, 0)
         XCTAssertEqual(controller.state().forcedTargets, [0: 1200])
-        XCTAssertNil(controller.state().lastAutomaticRevertID)
+        XCTAssertNil(controller.state().lastAutomaticRevert?.id)
     }
 
     /// Its miss count moves it off the regular scans, so three requests of one drag must not do that.
@@ -519,7 +519,7 @@ final class RecoveryTests: XCTestCase {
         controller.tick()
         XCTAssertEqual(unlocked.values["Ftst"]?.bytes, [0])
         XCTAssertNil(controller.nextTickDelay(clientConnected: false))
-        XCTAssertNil(controller.state().lastAutomaticRevertID)
+        XCTAssertNil(controller.state().lastAutomaticRevert?.id)
     }
 
     func testFanlessMacStillLetsTheHelperExit() {
@@ -549,7 +549,7 @@ final class RecoveryTests: XCTestCase {
         smc.now = 4
         controller.tick()
         XCTAssertNil(controller.nextTickDelay(clientConnected: false))
-        XCTAssertNil(controller.state().lastAutomaticRevertID)
+        XCTAssertNil(controller.state().lastAutomaticRevert?.id)
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 1200)) {
             XCTAssertEqual($0.localizedDescription,
                            "Fan hardware isn't available. Missing or unsupported SMC mode register F0Md.")
@@ -576,7 +576,7 @@ final class RecoveryTests: XCTestCase {
             }
             XCTAssertEqual(smc.values["F0Md"]?.bytes, [0])
             XCTAssertNil(controller.nextTickDelay(clientConnected: false))
-            XCTAssertNil(controller.state().lastAutomaticRevertID)
+            XCTAssertNil(controller.state().lastAutomaticRevert?.id)
         }
     }
 
@@ -668,8 +668,8 @@ final class RecoveryTests: XCTestCase {
         smc.failure = { _, _ in nil }
         controller.tick()
         XCTAssertTrue(controller.canExit)
-        XCTAssertNil(controller.state().lastAutomaticRevertReason)
-        XCTAssertNil(controller.state().lastAutomaticRevertID)
+        XCTAssertNil(controller.state().lastAutomaticRevert?.reason)
+        XCTAssertNil(controller.state().lastAutomaticRevert?.id)
     }
 
     func testFullBlastWorksWhenItsOwnRequestTripsTheFailsafe() throws {

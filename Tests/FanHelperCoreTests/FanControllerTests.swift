@@ -39,7 +39,7 @@ final class FanControllerTests: XCTestCase {
         clock.now += FanSafetyLimits.watchdogTimeout
         XCTAssertEqual(controller.state().forcedTargets, [:])
         XCTAssertTrue(smc.targets.isEmpty)
-        XCTAssertEqual(controller.state().lastAutomaticRevertReason, "Client heartbeat timed out.")
+        XCTAssertEqual(controller.state().lastAutomaticRevert?.reason, "Client heartbeat timed out.")
     }
 
     func testWatchdogWithoutAnyClientCall() throws {
@@ -133,7 +133,7 @@ final class FanControllerTests: XCTestCase {
             }
 
             XCTAssertThrowsError(try controller.setTarget(1, rpm: 3400)) {
-                guard case FanControlError.rejected = $0 else { return XCTFail("Unexpected error: \($0)") }
+                guard case FanControlError.revertNotSeen = $0 else { return XCTFail("Unexpected error: \($0)") }
             }
             XCTAssertTrue(smc.targets.isEmpty)
             XCTAssertFalse(smc.events.contains("hold 1 3400"))
@@ -220,7 +220,7 @@ final class FanControllerTests: XCTestCase {
             smc.ranges[0] = range
             XCTAssertTrue(controller.state().forcedTargets.isEmpty)
             XCTAssertTrue(smc.targets.isEmpty)
-            XCTAssertNotNil(controller.state().lastAutomaticRevertReason)
+            XCTAssertNotNil(controller.state().lastAutomaticRevert?.reason)
         }
     }
 
@@ -234,7 +234,7 @@ final class FanControllerTests: XCTestCase {
 
     func testRegressionIdenticalReportedRevertsGetUniqueIDsAndHousekeepingKeepsThem() throws {
         let (controller, smc, _) = fixture()
-        XCTAssertNil(controller.state().lastAutomaticRevertID)
+        XCTAssertNil(controller.state().lastAutomaticRevert?.id)
         var ids: [UUID] = []
         var reasons: [String] = []
         for _ in 0..<2 {
@@ -242,9 +242,9 @@ final class FanControllerTests: XCTestCase {
             smc.targets.removeValue(forKey: 0)
             let state = controller.state()
             XCTAssertTrue(state.forcedTargets.isEmpty)
-            let id = try XCTUnwrap(state.lastAutomaticRevertID)
+            let id = try XCTUnwrap(state.lastAutomaticRevert?.id)
             ids.append(try XCTUnwrap(UUID(uuidString: id)))
-            reasons.append(try XCTUnwrap(state.lastAutomaticRevertReason))
+            reasons.append(try XCTUnwrap(state.lastAutomaticRevert?.reason))
 
             _ = try controller.setTarget(1, rpm: 3400)
             controller.disconnected()
@@ -253,7 +253,7 @@ final class FanControllerTests: XCTestCase {
             smc.targets[1] = 3400
             controller.start()
             XCTAssertTrue(smc.targets.isEmpty)
-            XCTAssertEqual(controller.state().lastAutomaticRevertID, id)
+            XCTAssertEqual(controller.state().lastAutomaticRevert?.id, id)
         }
         XCTAssertEqual(reasons[0], reasons[1])
         XCTAssertNotEqual(ids[0], ids[1])
@@ -265,7 +265,7 @@ final class FanControllerTests: XCTestCase {
         smc.hottest = 104
         clock.now = 2
         controller.tick()
-        XCTAssertTrue(controller.state().lastAutomaticRevertReason?.contains("104 °C (Tp01)") == true)
+        XCTAssertTrue(controller.state().lastAutomaticRevert?.reason.contains("104 °C (Tp01)") == true)
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 3200)) {
             XCTAssertTrue($0.localizedDescription.contains("104 °C (Tp01)"))
         }
@@ -288,7 +288,7 @@ final class FanControllerTests: XCTestCase {
         controller.start()
         XCTAssertTrue(controller.canExit)
         XCTAssertEqual(smc.events, ["auto 0", "auto 1", "lock"])
-        XCTAssertNil(controller.state().lastAutomaticRevertReason, "housekeeping is not a safety decision")
+        XCTAssertNil(controller.state().lastAutomaticRevert?.reason, "housekeeping is not a safety decision")
 
         _ = try controller.setTarget(0, rpm: 3200)
         _ = try controller.setTarget(1, rpm: 5000)
@@ -297,14 +297,14 @@ final class FanControllerTests: XCTestCase {
         controller.disconnected()
         XCTAssertTrue(controller.canExit)
         XCTAssertEqual(Array(smc.events.suffix(3)), ["auto 0", "auto 1", "lock"])
-        XCTAssertNil(controller.state().lastAutomaticRevertReason)
+        XCTAssertNil(controller.state().lastAutomaticRevert?.reason)
 
         _ = try controller.setTarget(1, rpm: 3200)
         smc.unlocked = true
         controller.shutdown()
         XCTAssertTrue(controller.canExit)
         XCTAssertEqual(Array(smc.events.suffix(2)), ["auto 1", "lock"])
-        XCTAssertNil(controller.state().lastAutomaticRevertReason)
+        XCTAssertNil(controller.state().lastAutomaticRevert?.reason)
     }
 
     func testIndividualAutoKeepsOtherFanAndClearsUnlockAfterLastFan() throws {
@@ -348,7 +348,7 @@ final class FanControllerTests: XCTestCase {
         XCTAssertFalse(smc.unlocked)
         XCTAssertTrue(state.thermalFailsafeActive)
         XCTAssertEqual(state.hottestCelsius, FanSafetyLimits.thermalFailsafeCelsius)
-        XCTAssertTrue(state.lastAutomaticRevertReason?.contains("Thermal failsafe") == true)
+        XCTAssertTrue(state.lastAutomaticRevert?.reason.contains("Thermal failsafe") == true)
 
         smc.hottest = FanSafetyLimits.thermalResumeCelsius
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 3400))
@@ -379,7 +379,7 @@ final class FanControllerTests: XCTestCase {
         XCTAssertEqual(state.forcedTargets, [0: 5779, 1: 6241])
         XCTAssertEqual(smc.targets, [0: 5779, 1: 6241])
         XCTAssertTrue(state.thermalFailsafeActive)
-        XCTAssertNil(state.lastAutomaticRevertReason)
+        XCTAssertNil(state.lastAutomaticRevert?.reason)
 
         // While hot: below full speed is refused and changes nothing; full speed is accepted.
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 3000))
@@ -411,7 +411,7 @@ final class FanControllerTests: XCTestCase {
         let state = controller.state()
         XCTAssertEqual(state.forcedTargets, [:])
         XCTAssertTrue(state.thermalFailsafeActive)
-        XCTAssertTrue(state.lastAutomaticRevertReason?.contains("Thermal failsafe") == true)
+        XCTAssertTrue(state.lastAutomaticRevert?.reason.contains("Thermal failsafe") == true)
     }
 
     func testTemperatureLossRevertsAndBlocksUntilCoolReadingsReturn() throws {
@@ -427,7 +427,7 @@ final class FanControllerTests: XCTestCase {
         XCTAssertTrue(smc.targets.isEmpty)
         XCTAssertTrue(controller.state().thermalFailsafeActive)
         XCTAssertNil(controller.state().hottestCelsius)
-        XCTAssertTrue(controller.state().lastAutomaticRevertReason?.contains("unavailable") == true)
+        XCTAssertTrue(controller.state().lastAutomaticRevert?.reason.contains("unavailable") == true)
         smc.hottest = FanSafetyLimits.thermalResumeCelsius + 1
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 3400))
         smc.hottest = FanSafetyLimits.thermalResumeCelsius - 1
@@ -455,14 +455,35 @@ final class FanControllerTests: XCTestCase {
         _ = try controller.setTarget(0, rpm: 3200)
         smc.targets[0] = 3201
         clock.now = 2
-        XCTAssertEqual(controller.state().forcedTargets, [0: 3201])
-        XCTAssertNil(controller.state().lastAutomaticRevertReason)
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3200])
+        XCTAssertNil(controller.state().lastAutomaticRevert?.reason)
 
         // Larger drift still triggers automatic revert.
         smc.targets[0] = 3210
         clock.now = 4
         XCTAssertEqual(controller.state().forcedTargets, [:])
-        XCTAssertNotNil(controller.state().lastAutomaticRevertReason)
+        XCTAssertNotNil(controller.state().lastAutomaticRevert?.reason)
+    }
+
+    func testEveryTickChecksTemperaturesEvenWhenTheTimerRunsALittleEarly() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 3000)
+        smc.scans = []
+        for _ in 0..<5 {
+            clock.now += 1.9
+            controller.tick()
+        }
+        XCTAssertEqual(smc.scans, [true, true, true, true, true])
+    }
+
+    /// Otherwise the far end of a range 1 rpm wide would be reported.
+    func testTheSpeedReportedIsTheOneTheClientAskedFor() throws {
+        let (controller, smc, clock) = fixture()
+        smc.ranges = [(1200, 1201)]
+        XCTAssertEqual(try controller.setTarget(0, rpm: 1201), 1201)
+        smc.targets[0] = 1200
+        clock.now = 2
+        XCTAssertEqual(controller.state().forcedTargets, [0: 1201])
     }
 
     func testStateTracksHardwareReclaimAndDoesNotForceItAgain() throws {
@@ -504,24 +525,14 @@ final class FanControllerTests: XCTestCase {
         controller.start()
         return (controller, smc, clock)
     }
-
-    func testEveryTickChecksTemperaturesEvenWhenTheTimerRunsALittleEarly() throws {
-        let (controller, smc, clock) = fixture()
-        _ = try controller.setTarget(0, rpm: 3000)
-        smc.scans = []
-        for _ in 0..<5 {
-            clock.now += 1.9
-            controller.tick()
-        }
-        XCTAssertEqual(smc.scans, [true, true, true, true, true])
-    }
 }
 
 private enum FakeError: Error { case failure }
 
-private final class FakeClock { var now: TimeInterval = 0 }
+final class FakeClock { var now: TimeInterval = 0 }
 
-private final class FakeHardware: FanHardware {
+/// Fans and one sensor that do as they are told.
+final class FakeHardware: FanHardware {
     var targets: [Int: Int] = [:]
     var ranges: [(min: Double, max: Double)] = [(1200, 5779), (1200, 6241)]
     var hottest: Double? = 65

@@ -28,7 +28,7 @@ final class RevertReconciliationTests: XCTestCase {
         XCTAssertNil(h.model.appliedRPM(for: 0), file: file, line: line)
     }
 
-    func testACurveWritesNothingUntilTheHelperHasAnswered() async {
+    func testACurveThatMovesBeforeTheHelperHasAnsweredIsTurnedDown() async {
         let h = await holding(.sensorBased(curve))
         h.control.dropControl(reason: reason, id: "timeout")
         let answer = Gate()
@@ -36,13 +36,15 @@ final class RevertReconciliationTests: XCTestCase {
         h.temperatures.set("Tp02", 95)
         let poll = Task { await h.model.refresh() }
         await waitUntil { answer.waiting == 1 && h.model.latestTemperatures.contains { $0.celsius == 95 } }
-        XCTAssertFalse(h.model.isApplying(0), "the answer may say the helper has taken the fan back")
+        await waitUntil { h.control.targetCalls.count == 1 }
 
         answer.open()
         await poll.value
         await h.settle()
-        XCTAssertTrue(h.control.targetCalls.isEmpty)
         assertRespected(h, .sensorBased(curve))
+        XCTAssertNil(h.model.message, "the notice says what happened")
+        await h.poll(2)
+        XCTAssertEqual(h.control.targetCalls.count, 1)
     }
 
     func testACurveFollowsTheTemperatureOnceTheHelperHasAnswered() async {
@@ -65,7 +67,7 @@ final class RevertReconciliationTests: XCTestCase {
     }
 
     /// The helper can act after its last answer and before the curve's next speed reaches it.
-    func testARevertACurveWroteOverIsUndoneByTheNextAnswer() async {
+    func testARevertWhileACurvesSpeedIsOnItsWayIsRespected() async {
         let h = await holding(.sensorBased(curve))
         let write = Gate()
         h.control.writeGate = write
@@ -96,6 +98,7 @@ final class RevertReconciliationTests: XCTestCase {
 
             h.control.autoError = nil
             h.control.forced = [:]
+            h.control.clearCalls()
             await h.poll(3)
             XCTAssertTrue(h.control.targetCalls.isEmpty, "the later loss is the same revert, not a new chance")
             assertRespected(h, mode)
@@ -118,7 +121,7 @@ final class RevertReconciliationTests: XCTestCase {
 
         // A later revert isn't the thermal one it was chosen through.
         h.control.clearCalls()
-        h.control.dropControl(reason: reason, id: "timeout", failsafe: true)
+        h.control.dropControl(reason: reason, id: "timeout", cause: .clientWentQuiet, failsafe: true)
         await h.poll(3)
         XCTAssertTrue(h.control.targetCalls.isEmpty)
         XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 5779), 1: .custom(rpm: 6241)])

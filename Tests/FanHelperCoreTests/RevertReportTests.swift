@@ -9,21 +9,21 @@ final class RevertReportTests: XCTestCase {
         let controller = FanController(hardware: hardware, clock: { hardware.time })
         controller.start()
         XCTAssertEqual(try controller.setTarget(0, rpm: 3000), 3000)
-        XCTAssertNil(controller.state().lastAutomaticRevertID)
+        XCTAssertNil(controller.state().lastAutomaticRevert?.id)
 
         hardware.refusesAuto = true
         hardware.time = FanSafetyLimits.watchdogTimeout
         let unfinished = controller.state()
         XCTAssertEqual(unfinished.forcedTargets, [0: 3000], "still held, and reported as held")
-        XCTAssertEqual(unfinished.lastAutomaticRevertReason, "Client heartbeat timed out.")
-        XCTAssertNotNil(unfinished.lastAutomaticRevertID)
+        XCTAssertEqual(unfinished.lastAutomaticRevert?.reason, "Client heartbeat timed out.")
+        XCTAssertNotNil(unfinished.lastAutomaticRevert?.id)
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 4000), "no new speed until it is done")
 
         hardware.refusesAuto = false
         controller.tick()
         let finished = controller.state()
         XCTAssertTrue(finished.forcedTargets.isEmpty)
-        XCTAssertEqual(finished.lastAutomaticRevertID, unfinished.lastAutomaticRevertID, "the same revert, not another")
+        XCTAssertEqual(finished.lastAutomaticRevert?.id, unfinished.lastAutomaticRevert?.id, "the same revert, not another")
     }
 }
 

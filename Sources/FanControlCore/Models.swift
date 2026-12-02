@@ -87,35 +87,67 @@ public struct TemperatureReading: Sendable, Equatable, Identifiable, Codable {
     }
 }
 
+/// The helper returned every fan to macOS on its own decision.
+public struct AutomaticRevert: Sendable, Equatable, Codable {
+    public enum Cause: String, Sendable, Codable {
+        /// Too hot, or no temperature to go by, for a fan held below its rated maximum.
+        case thermal
+        /// The app stopped checking in.
+        case clientWentQuiet
+        /// The hardware didn't confirm a change, or no longer holds what was confirmed.
+        case hardware
+    }
+
+    /// Unique to each revert, so two with the same wording can be told apart.
+    public let id: String
+    public let cause: Cause
+    /// The same in words, for the user.
+    public let reason: String
+
+    public init(id: String = UUID().uuidString, cause: Cause, reason: String) {
+        self.id = id
+        self.cause = cause
+        self.reason = reason
+    }
+
+    /// Whether the helper turns down a speed from an app that last acted on the revert `seenID`.
+    /// An app that hasn't acted on this one is asking for a world that is gone. Only a fan's rated
+    /// maximum is let through after a thermal revert: it is the most cooling there is, and what a
+    /// user reaches for when the Mac gets hot.
+    ///
+    /// The last revert can speak for every one the app has missed. Nothing but that maximum is
+    /// held again before the app has acted, so all the missed ones before the last were thermal.
+    public func refuses(seenID: String?, atRatedMaximum: Bool) -> Bool {
+        id != seenID && !(cause == .thermal && atRatedMaximum)
+    }
+}
+
 /// What the privileged helper reports about itself. Sent over XPC as JSON.
 public struct HelperState: Sendable, Equatable, Codable {
     public var helperVersion: String
     public var protocolVersion: Int
-    /// Fans the helper is currently holding in manual mode: fan index -> applied target RPM.
+    /// Fans the helper is currently holding in manual mode: fan index -> applied target RPM. A fan
+    /// still waiting to be handed back has the RPM the hardware reports.
     public var forcedTargets: [Int: Int]
     /// True while the helper refuses manual control because the machine is too hot.
     public var thermalFailsafeActive: Bool
     /// Hottest temperature the helper last saw, if it has one. During a cooldown this can be the last
     /// reading of a hot sensor that has stopped answering.
     public var hottestCelsius: Double?
-    /// Why the helper last returned fans to automatic on its own (failsafe, watchdog), if it did.
-    public var lastAutomaticRevertReason: String?
-    /// Unique to each revert behind `lastAutomaticRevertReason`, so two reverts with the same
-    /// wording can be told apart. Nil before the first one, and from helpers older than 1.0.4.
-    public var lastAutomaticRevertID: String?
+    /// The last time this helper took the fans back on its own, if it has. Its own housekeeping
+    /// (starting, stopping, the app's connection closing) is no such decision and never shows here.
+    public var lastAutomaticRevert: AutomaticRevert?
 
     public init(
         helperVersion: String, protocolVersion: Int, forcedTargets: [Int: Int],
-        thermalFailsafeActive: Bool, hottestCelsius: Double?, lastAutomaticRevertReason: String?,
-        lastAutomaticRevertID: String? = nil
+        thermalFailsafeActive: Bool, hottestCelsius: Double?, lastAutomaticRevert: AutomaticRevert? = nil
     ) {
         self.helperVersion = helperVersion
         self.protocolVersion = protocolVersion
         self.forcedTargets = forcedTargets
         self.thermalFailsafeActive = thermalFailsafeActive
         self.hottestCelsius = hottestCelsius
-        self.lastAutomaticRevertReason = lastAutomaticRevertReason
-        self.lastAutomaticRevertID = lastAutomaticRevertID
+        self.lastAutomaticRevert = lastAutomaticRevert
     }
 }
 
@@ -136,6 +168,10 @@ public enum FanControlError: Error, Equatable, LocalizedError {
     case helperUnreachable(String)
     /// The helper refused the request (bad index, unusable range, thermal failsafe, ...).
     case rejected(String)
+    /// The helper has taken the fans back since the revert the app last acted on.
+    case revertNotSeen(String)
+    /// The helper gave the request up unfinished, because it or the app's connection was ending.
+    case requestEnded
     case installCancelled
     case installFailed(String)
     case hardwareUnavailable(String)
@@ -144,7 +180,8 @@ public enum FanControlError: Error, Equatable, LocalizedError {
         switch self {
         case .helperNotInstalled: return "Fan control isn't enabled yet."
         case .helperUnreachable(let why): return "The fan control helper isn't responding. \(why)"
-        case .rejected(let why): return why
+        case .rejected(let why), .revertNotSeen(let why): return why
+        case .requestEnded: return "The control request ended."
         case .installCancelled: return "Setup was cancelled."
         case .installFailed(let why): return "Setup failed. \(why)"
         case .hardwareUnavailable(let why): return "Fan hardware isn't available. \(why)"
