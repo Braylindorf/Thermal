@@ -10,7 +10,7 @@ package protocol FanHardware: AnyObject {
     func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws
     func setAuto(_ index: Int) throws -> Bool
     func clearUnlock() throws -> Bool
-    func hottestCelsius() -> Double?
+    func hottestTemperature() -> (key: String, celsius: Double)?
 }
 
 extension SMCFanHardware: FanHardware {}
@@ -25,7 +25,7 @@ package final class FanController {
     private var cleanupPending = true
     private var lastCall: TimeInterval = 0
     private var lastThermalCheck = -Double.infinity
-    private var hottest: Double?
+    private var hottest: (key: String, celsius: Double)?
     // Latched while the machine is too hot (or temperatures are unreadable) to hold
     // any fan below its rated maximum. Full speed is always allowed: it is the most
     // cooling the hardware can give, so overriding it could only make things worse.
@@ -73,7 +73,7 @@ package final class FanController {
         return HelperState(helperVersion: FanControlIdentifiers.helperVersion,
                            protocolVersion: FanControlIdentifiers.helperProtocolVersion,
                            forcedTargets: confirmed, thermalFailsafeActive: thermalFailsafe,
-                           hottestCelsius: hottest, lastAutomaticRevertReason: revertReason,
+                           hottestCelsius: hottest?.celsius, lastAutomaticRevertReason: revertReason,
                            lastAutomaticRevertID: lastAutomaticRevertID)
     }
 
@@ -163,12 +163,12 @@ package final class FanController {
     @discardableResult
     private func checkTemperature(fresh: Bool, revertOnTrip: Bool = true) -> String? {
         if fresh || clock() - lastThermalCheck >= 2 {
-            hottest = hardware.hottestCelsius().flatMap { $0.isFinite ? $0 : nil }
+            hottest = hardware.hottestTemperature().flatMap { $0.celsius.isFinite ? $0 : nil }
             lastThermalCheck = clock()
             if let hottest {
-                if hottest < FanSafetyLimits.thermalResumeCelsius {
+                if hottest.celsius < FanSafetyLimits.thermalResumeCelsius {
                     thermalFailsafe = false
-                } else if hottest >= FanSafetyLimits.thermalFailsafeCelsius {
+                } else if hottest.celsius >= FanSafetyLimits.thermalFailsafeCelsius {
                     thermalFailsafe = true
                 }
             } else {
@@ -186,11 +186,11 @@ package final class FanController {
         guard let hottest else {
             return "Temperature readings are unavailable, so only Auto or full speed is allowed."
         }
-        let now = String(format: "%.0f", hottest)
-        if hottest >= FanSafetyLimits.thermalFailsafeCelsius {
-            return "Thermal failsafe: \(now) °C is too hot to hold a fan below full speed. Available again under \(resume) °C."
+        let now = String(format: "%.0f", hottest.celsius)
+        if hottest.celsius >= FanSafetyLimits.thermalFailsafeCelsius {
+            return "Thermal failsafe: \(now) °C (\(hottest.key)) is too hot to hold a fan below full speed. Available again under \(resume) °C."
         }
-        return "Still cooling down (\(now) °C). Speeds below full are available again under \(resume) °C."
+        return "Still cooling down (\(now) °C at \(hottest.key)). Speeds below full are available again under \(resume) °C."
     }
 
     /// True when any fan this helper holds is set below that fan's rated maximum.

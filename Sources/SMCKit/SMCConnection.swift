@@ -90,17 +90,32 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
     }
 
     package func fanHardware() -> SMCFanHardware {
-        SMCFanHardware(reader: self, keyDataType: keyDataType, readRegister: readRegister,
+        SMCFanHardware(reader: self, enumerateKeys: enumerateKeys, keyDataType: keyDataType, readRegister: readRegister,
                        writeRegister: writeFanRegister)
     }
 
     public func allKeys() -> [String] {
-        guard let count = readValue("#KEY")?.doubleValue, (0...65_536).contains(count) else { return [] }
-        return lock.withLock {
-            (0..<Int(count)).compactMap { index in
-                guard let result = try? request(.index, data: UInt32(index)) else { return nil }
-                return Self.string(result.word(at: Offset.key))
+        enumerateKeys(nil)?.keys ?? []
+    }
+
+    private func enumerateKeys(_ retryIndices: [Int]?) -> (keys: [String], missing: [Int])? {
+        if let retryIndices { return keys(at: retryIndices) }
+        guard let count = readValue("#KEY")?.doubleValue, (1...65_536).contains(count) else { return nil }
+        return keys(at: 0..<Int(count))
+    }
+
+    private func keys(at indices: some Sequence<Int>) -> (keys: [String], missing: [Int]) {
+        lock.withLock {
+            var keys: [String] = []
+            var missing: [Int] = []
+            for index in indices {
+                if let result = try? request(.index, data: UInt32(index)) {
+                    keys.append(Self.string(result.word(at: Offset.key)))
+                } else {
+                    missing.append(index)
+                }
             }
+            return (keys, missing)
         }
     }
 

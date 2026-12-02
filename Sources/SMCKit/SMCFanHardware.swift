@@ -5,12 +5,16 @@ import FanControlCore
 // separately serializes individual IOKit read and write requests.
 package final class SMCFanHardware {
     private let reader: any SMCReading
+    private let enumerateKeys: ([Int]?) -> (keys: [String], missing: [Int])?
     private let keyDataType: (String) throws -> String?
     private let readRegister: (String) throws -> SMCValue?
     private let writeRegister: (SMCValue, [UInt8]) throws -> Void
     private let pause: (TimeInterval) -> Void
     private var temperatureKeys: [String] = []
-    private var unclassifiedTemperatureKeys: [String]?
+    private var unclassifiedTemperatureKeys: [String] = []
+    private var discoveredTemperatureKeys: Set<String> = []
+    private var missingKeyIndices: [Int]?
+    private var nextEnumerationScan = 1
     private var implausibleStreak: [String: Int] = [:]
     private var dormantTemperatureKeys: Set<String> = []
     private var thermalScanCount = 0
@@ -20,12 +24,15 @@ package final class SMCFanHardware {
     private static let dormantThreshold = 3
     /// How often (in scans) dormant keys are re-sampled in case a probe wakes up later.
     private static let dormantRecheckInterval = 15
+    private static let enumerationRetryInterval = 15
 
-    init(reader: any SMCReading, keyDataType: @escaping (String) throws -> String?,
+    init(reader: any SMCReading, enumerateKeys: @escaping ([Int]?) -> (keys: [String], missing: [Int])?,
+         keyDataType: @escaping (String) throws -> String?,
          readRegister: @escaping (String) throws -> SMCValue?,
          writeRegister: @escaping (SMCValue, [UInt8]) throws -> Void,
          pause: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) {
         self.reader = reader
+        self.enumerateKeys = enumerateKeys
         self.keyDataType = keyDataType
         self.readRegister = readRegister
         self.writeRegister = writeRegister
@@ -112,9 +119,9 @@ package final class SMCFanHardware {
         return true
     }
 
-    package func hottestCelsius() -> Double? {
-        discoverTemperatureKeys()
+    package func hottestTemperature() -> (key: String, celsius: Double)? {
         thermalScanCount += 1
+        discoverTemperatureKeys()
         let includeDormant = dormantTemperatureKeys.isEmpty
             || thermalScanCount % Self.dormantRecheckInterval == 0
 
@@ -125,8 +132,8 @@ package final class SMCFanHardware {
         return hottest
     }
 
-    private func scanTemperatureKeys(includeDormant: Bool) -> Double? {
-        var hottest: Double?
+    private func scanTemperatureKeys(includeDormant: Bool) -> (key: String, celsius: Double)? {
+        var hottest: (key: String, celsius: Double)?
         for key in temperatureKeys {
             let isDormant = dormantTemperatureKeys.contains(key)
             if isDormant && !includeDormant { continue }
@@ -134,8 +141,8 @@ package final class SMCFanHardware {
                FanSafetyLimits.isPlausibleCelsius(temperature) {
                 implausibleStreak[key] = 0
                 if isDormant { dormantTemperatureKeys.remove(key) }
-                if temperature > (hottest ?? -Double.infinity) {
-                    hottest = temperature
+                if temperature > (hottest?.celsius ?? -Double.infinity) {
+                    hottest = (key, temperature)
                 }
             } else {
                 let streak = (implausibleStreak[key] ?? 0) + 1
@@ -149,13 +156,21 @@ package final class SMCFanHardware {
     }
 
     private func discoverTemperatureKeys() {
-        if unclassifiedTemperatureKeys == nil {
-            let keys = reader.allKeys().filter { $0.utf8.count == 4 && $0.hasPrefix("T") }
-            if !keys.isEmpty { unclassifiedTemperatureKeys = Array(Set(keys)) }
+        if missingKeyIndices?.isEmpty != true, thermalScanCount >= nextEnumerationScan {
+            // Retry a transient miss on the next pass, then spread out retries for
+            // unreadable indices while continuing to scan the keys already discovered.
+            nextEnumerationScan = thermalScanCount + (thermalScanCount == 1 ? 1 : Self.enumerationRetryInterval)
+            if let result = enumerateKeys(missingKeyIndices) {
+                missingKeyIndices = result.missing
+                for key in result.keys where key.utf8.count == 4 && key.hasPrefix("T") {
+                    if discoveredTemperatureKeys.insert(key).inserted {
+                        unclassifiedTemperatureKeys.append(key)
+                    }
+                }
+            }
         }
-        guard let keys = unclassifiedTemperatureKeys, !keys.isEmpty else { return }
         var retry: [String] = []
-        for key in keys {
+        for key in unclassifiedTemperatureKeys {
             do {
                 let type = try keyDataType(key)
                 if type == "flt " || type == "sp78" { temperatureKeys.append(key) }

@@ -245,6 +245,26 @@ final class FanControllerTests: XCTestCase {
         XCTAssertNotEqual(ids[0], ids[1])
     }
 
+    func testRegressionThermalRefusalAndRevertNameHottestSensor() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 3200)
+        smc.hottest = 104
+        clock.now = 2
+        controller.tick()
+        XCTAssertTrue(controller.state().lastAutomaticRevertReason?.contains("104 °C (Tp01)") == true)
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3200)) {
+            XCTAssertTrue($0.localizedDescription.contains("104 °C (Tp01)"))
+        }
+        smc.hottest = 90
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3200)) {
+            XCTAssertTrue($0.localizedDescription.contains("90 °C at Tp01"))
+        }
+        smc.hottest = nil
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3200)) {
+            XCTAssertEqual($0.localizedDescription, "Temperature readings are unavailable, so only Auto or full speed is allowed.")
+        }
+    }
+
     func testStartupDisconnectAndShutdownRestoreAllFansAndClearTestMode() throws {
         let smc = FakeHardware()
         smc.targets = [0: 3400, 1: 3900]
@@ -532,5 +552,7 @@ private final class FakeHardware: FanHardware {
         return true
     }
 
-    func hottestCelsius() -> Double? { hottest }
+    func hottestTemperature() -> (key: String, celsius: Double)? {
+        hottest.map { ("Tp01", $0) }
+    }
 }

@@ -182,7 +182,9 @@ final class SMCKitTests: XCTestCase {
             "Pbad": float("Pbad", 200)
         ]
         let hardware = smc.hardware()
-        XCTAssertEqual(hardware.hottestCelsius(), 96)
+        let hottest = hardware.hottestTemperature()
+        XCTAssertEqual(hottest?.celsius, 96)
+        XCTAssertEqual(hottest?.key, "TG0P")
         XCTAssertEqual(smc.metadataReads.sorted(), ["TC0P", "TG0P", "Tbad", "Tnan", "Tsen", "Tzer"])
         XCTAssertEqual(smc.reads.sorted(), ["TC0P", "TG0P", "Tnan", "Tsen", "Tzer"])
 
@@ -190,15 +192,15 @@ final class SMCKitTests: XCTestCase {
         smc.reads.removeAll()
         smc.values.removeValue(forKey: "TG0P")
         smc.values["Tzer"] = float("Tzer", 500)
-        XCTAssertEqual(hardware.hottestCelsius(), 65)
+        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
         smc.values["Tzer"] = float("Tzer", 105)
-        XCTAssertEqual(hardware.hottestCelsius(), 105)
+        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 105)
         XCTAssertEqual(smc.metadataReads.count, 6)
 
-        // When only implausible readings remain, hottestCelsius() returns nil so failsafe engages.
+        // When only implausible readings remain, there is no reading and the failsafe engages.
         smc.values.removeValue(forKey: "TC0P")
         smc.values["Tzer"] = float("Tzer", -1)
-        XCTAssertNil(hardware.hottestCelsius())
+        XCTAssertNil(hardware.hottestTemperature())
     }
 
     func testMissingFNumWithLiveSMCReturnsZeroFans() throws {
@@ -270,6 +272,38 @@ final class SMCKitTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testRegressionFailsafeRetriesOnlyMissingKeyIndicesAndBacksOff() {
+        let smc = FakeSMC()
+        smc.values = [
+            "#KEY": byte("#KEY", 4),
+            "TC0P": float("TC0P", 65),
+            "Txyz": float("Txyz", 104)
+        ]
+        smc.keyTable = ["#KEY", "TC0P", nil, nil]
+        let connection = smc.connection()
+        XCTAssertEqual(connection.allKeys(), ["#KEY", "TC0P"])
+        smc.indexReads.removeAll()
+        let hardware = connection.fanHardware()
+
+        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
+        XCTAssertEqual(smc.indexReads, [0, 1, 2, 3])
+        smc.keyTable[2] = "Txyz"
+        smc.indexReads.removeAll()
+        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 104)
+        XCTAssertEqual(smc.indexReads, [2, 3])
+        XCTAssertEqual(hardware.hottestTemperature()?.key, "Txyz")
+
+        smc.indexReads.removeAll()
+        for _ in 0..<5 {
+            XCTAssertEqual(hardware.hottestTemperature()?.celsius, 104)
+        }
+        XCTAssertTrue(smc.indexReads.isEmpty)
+        for _ in 0..<14 {
+            XCTAssertEqual(hardware.hottestTemperature()?.celsius, 104)
+        }
+        XCTAssertEqual(smc.indexReads, [3])
     }
 
     func testHardwareFanIDNamingAndFallback() throws {
@@ -366,22 +400,22 @@ final class SMCKitTests: XCTestCase {
 
         // First 3 scans classify Tzer and Tsen as dormant.
         for _ in 0..<3 {
-            XCTAssertEqual(hardware.hottestCelsius(), 65)
+            XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
         }
         smc.reads.removeAll()
 
         // Scan 4 only polls live sensor TC0P, skipping dormant Tzer and Tsen.
-        XCTAssertEqual(hardware.hottestCelsius(), 65)
+        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
         XCTAssertEqual(smc.reads, ["TC0P"])
 
         // If Tzer wakes up later, the periodic recheck (scan 15) picks it up and promotes it back.
         smc.values["Tzer"] = float("Tzer", 92)
         for _ in 5..<15 {
-            XCTAssertEqual(hardware.hottestCelsius(), 65)
+            XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
         }
-        XCTAssertEqual(hardware.hottestCelsius(), 92)
+        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 92)
         smc.reads.removeAll()
-        XCTAssertEqual(hardware.hottestCelsius(), 92)
+        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 92)
         XCTAssertTrue(smc.reads.contains("Tzer"), "woken sensor returns to hot scan")
     }
 
@@ -392,11 +426,11 @@ final class SMCKitTests: XCTestCase {
         smc.unreadableValues = ["TC0P"]
         let hardware = smc.hardware()
 
-        XCTAssertNil(hardware.hottestCelsius())
+        XCTAssertNil(hardware.hottestTemperature())
         smc.unreadableValues.removeAll()
-        XCTAssertEqual(hardware.hottestCelsius(), 65)
+        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
         smc.unreadableMetadata.removeAll()
-        XCTAssertEqual(hardware.hottestCelsius(), 95)
+        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 95)
         XCTAssertEqual(smc.metadataReads.sorted(), ["TC0P", "TG0P", "TG0P", "TG0P"])
     }
 }
@@ -418,6 +452,8 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
     var unreadableValues: Set<String> = []
     var unreadableMetadata: Set<String> = []
     var commands: [UInt8] = []
+    var keyTable: [String?] = []
+    var indexReads: [Int] = []
     var unreadableFanCountFirmwareResult: UInt8 = 0
     var keyInfoResponse: (status: kern_return_t, firmware: UInt8) = (KERN_SUCCESS, 0)
     var readResponse: (status: kern_return_t, firmware: UInt8) = (KERN_SUCCESS, 0)
@@ -441,6 +477,15 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
         SMCConnection { input, output, _ in
             let command = input[42]
             self.commands.append(command)
+            if command == 8 {
+                let index = (0..<4).reduce(0) { $0 | (Int(input[44 + $1]) << (8 * $1)) }
+                self.indexReads.append(index)
+                guard self.keyTable.indices.contains(index), let key = self.keyTable[index] else {
+                    return kIOReturnNotReady
+                }
+                for (offset, byte) in key.utf8.reversed().enumerated() { output[offset] = byte }
+                return KERN_SUCCESS
+            }
             let key = String(decoding: input.prefix(4).reversed(), as: UTF8.self)
             guard let register = fixedRegister ?? self.values[key] else {
                 output[40] = 0x84
@@ -479,7 +524,8 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
     }
 
     func hardware() -> SMCFanHardware {
-        SMCFanHardware(reader: self, keyDataType: keyDataType, readRegister: readValue, writeRegister: { original, bytes in
+        SMCFanHardware(reader: self, enumerateKeys: { _ in (self.allKeys(), []) },
+                       keyDataType: keyDataType, readRegister: readValue, writeRegister: { original, bytes in
             let value = SMCValue(key: original.key, dataType: original.dataType, bytes: bytes)
             self.events.append("\(original.key)=\(Int(value.doubleValue!))")
             try self.beforeWrite?(original.key, bytes)
