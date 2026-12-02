@@ -46,12 +46,16 @@ struct HelperEnvironment: Sendable {
 }
 
 actor HelperSession {
+    private static let setupInProgress = "Helper setup is in progress."
+
     private let environment: HelperEnvironment
     private var connection: (link: NSXPCConnection, id: UUID)?
     private var changingInstallation = false
-    /// The new helper serves one connection at a time, and the installer undoes its work unless
-    /// it gets that one. So nothing here may connect while it runs.
-    private var installerRunning = false
+    /// From the password prompt until the new helper has answered. It serves one connection at a
+    /// time, and the installer undoes its work unless it gets that one, so nothing else here may
+    /// connect meanwhile.
+    private var installing = false
+    private var installations = 0
     private var lastStatus = HelperStatus.notInstalled
     private var outstandingControls = 0
     /// Every request awaiting its answer, reads included: closing the connection cuts them off.
@@ -70,9 +74,14 @@ actor HelperSession {
         return files.helper && files.plist
     }
 
-    /// While the installer runs, this is what was last known.
+    /// During an installation this is what was last known, but never that the helper is ready:
+    /// the app sends the user's speeds again when it sees the helper come back, and they would be
+    /// turned away until then. So an answer that an installation overtook doesn't count either.
     func status() async -> HelperStatus {
-        if !installerRunning { lastStatus = await currentStatus() }
+        guard !installing else { return lastStatus }
+        let asked = installations
+        let status = await currentStatus()
+        if asked == installations { lastStatus = status }
         return lastStatus
     }
 
@@ -92,7 +101,7 @@ actor HelperSession {
 
     func state() async throws -> HelperState {
         guard installed else { throw FanControlError.helperNotInstalled }
-        guard !installerRunning else { throw FanControlError.rejected("Helper setup is in progress.") }
+        guard !installing else { throw FanControlError.rejected(Self.setupInProgress) }
         let state = try await fetchState()
         guard state.protocolVersion == FanControlIdentifiers.helperProtocolVersion else {
             throw FanControlError.helperUnreachable("Unsupported helper protocol version \(state.protocolVersion).")
@@ -148,7 +157,12 @@ actor HelperSession {
         try beginInstallation()
         defer { changingInstallation = false }
         try await waitForControls()
-        try await runInstaller()
+        installing = true
+        defer { installing = false }
+        installations += 1
+        if case .ready = lastStatus { lastStatus = .unreachable(reason: Self.setupInProgress) }
+        let installFiles = environment.install
+        try await Task.detached(priority: .userInitiated) { try installFiles() }.value
         resetConnection()
 
         // It has answered the installer. If it has left again by now, launchd can hold back its
@@ -209,13 +223,6 @@ actor HelperSession {
         disconnectOwed = false
     }
 
-    private func runInstaller() async throws {
-        installerRunning = true
-        defer { installerRunning = false }
-        let installFiles = environment.install
-        try await Task.detached(priority: .userInitiated) { try installFiles() }.value
-    }
-
     private func waitForControls() async throws {
         while outstandingControls > 0 {
             try await Task.sleep(for: .milliseconds(25))
@@ -225,7 +232,7 @@ actor HelperSession {
     private func beginControl() throws {
         guard installed else { throw FanControlError.helperNotInstalled }
         guard !changingInstallation else {
-            throw FanControlError.rejected("Helper setup is in progress.")
+            throw FanControlError.rejected(Self.setupInProgress)
         }
         outstandingControls += 1
     }

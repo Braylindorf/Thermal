@@ -40,6 +40,78 @@ final class HelperSessionTests: XCTestCase {
         }
     }
 
+    func testAnAnswerFromBeforeTheInstallerIsNotTakenForTheNewHelper() async throws {
+        // The app would leave setup during the password prompt, send a speed the session turns
+        // away, and never see the helper come back, which is what has it send the speed again.
+        for failure in [nil, FanControlError.installCancelled] {
+            for answersDuringPrompt in [true, false] {
+                let mac = FakeMac(files: (true, false), holdsInstallation: true, installFailure: failure)
+                let before = await mac.session.status()
+                mac.completeFiles()
+                mac.helper.holdsReads = true
+                let asked = Task { await mac.session.status() }
+                await waitUntil("the read arrives") { mac.helper.heldReads == 1 }
+                let install = Task { try await mac.session.install() }
+                await waitUntil("installation begins") { mac.installations == 1 }
+                mac.helper.holdsReads = false
+
+                if answersDuringPrompt {
+                    mac.helper.answerOneRead()
+                    let answer = await asked.value
+                    XCTAssertEqual(answer, before)
+                    let during = await mac.session.status()
+                    XCTAssertEqual(during, before)
+                }
+                mac.finishInstallation()
+                if let failure {
+                    await assertThrows(failure) { try await install.value }
+                } else {
+                    try await install.value
+                }
+                if !answersDuringPrompt {
+                    mac.helper.answerOneRead()
+                    let answer = await asked.value
+                    XCTAssertEqual(answer, before)
+                }
+                guard case .ready = await mac.session.status() else { return XCTFail("the helper is asked again") }
+            }
+        }
+    }
+
+    func testAReadyHelperIsSeenToLeaveWhileItIsReplaced() async throws {
+        // It can become ready just as the user asks for setup.
+        for failure in [nil, FanControlError.installCancelled] {
+            let mac = FakeMac(holdsInstallation: true, installFailure: failure)
+            guard case .ready = await mac.session.status() else { return XCTFail("the old helper answers") }
+            let install = Task { try await mac.session.install() }
+            await waitUntil("installation begins") { mac.installations == 1 }
+            let during = await mac.session.status()
+            XCTAssertEqual(during, .unreachable(reason: "Helper setup is in progress."))
+
+            mac.finishInstallation()
+            _ = await install.result
+            guard case .ready = await mac.session.status() else { return XCTFail("the helper is asked again") }
+        }
+    }
+
+    func testTheHelperIsNotReadyBeforeSpeedsAreAccepted() async throws {
+        let mac = FakeMac(files: (true, false))
+        let before = await mac.session.status()
+        mac.helper.holdsReads = true
+        let install = Task { try await mac.session.install() }
+        await waitUntil("the app asks the new helper itself") { mac.helper.heldReads == 1 }
+        mac.helper.holdsReads = false
+
+        await assertThrows(.rejected("Helper setup is in progress.")) { try await mac.session.setAuto(0) }
+        let during = await mac.session.status()
+        XCTAssertEqual(during, before)
+
+        mac.helper.answerOneRead()
+        try await install.value
+        try await mac.session.setAuto(0)
+        guard case .ready = await mac.session.status() else { return XCTFail("the helper is asked again") }
+    }
+
     // MARK: Removing the helper
 
     func testUninstallConfirmsAutoFirst() async throws {
