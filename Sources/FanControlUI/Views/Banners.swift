@@ -10,13 +10,13 @@ struct NoticeBanner: View {
         let resume = model.resumeTemperatureText
         switch notice {
         case .failsafe(let hottest):
-            let reading = hottest.map { "The helper reads \(Format.temperature($0, unit: model.settings.unit))." }
-                ?? "The helper couldn't read the temperature."
+            let reading = hottest.map { "Your Mac is at \(Format.temperature($0, unit: model.settings.unit))." }
+                ?? "Temperatures can't be read right now."
             let cooling = model.forcedTargets.isEmpty
                 ? "macOS is managing the fans."
                 : "Fans still held at full speed can stay there."
-            return ("thermometer.sun.fill", "Thermal safety limit active",
-                    "\(reading) \(cooling) Full Blast is available. Lower speeds are available below \(resume).",
+            return ("thermometer.sun.fill", "Safety limit is on",
+                    "\(reading) \(cooling) Full Blast still works. Lower speeds return below \(resume).",
                     .orange)
         case .cooled:
             return ("checkmark.circle.fill", "Your Mac has cooled down",
