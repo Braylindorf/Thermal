@@ -105,9 +105,11 @@ package final class SMCFanHardware {
             throw FanControlError.rejected("Invalid fan index \(index).")
         }
         guard let original = try modeRegister(index) else {
-            // Legacy hardware can expose only FS!, which this helper does not write.
-            // A confirmed miss is safe only without an outstanding manual request.
-            if manualRequested.contains(index) { throw Self.unavailableMode(index) }
+            // Legacy hardware exposes only FS!, which this helper does not write. Without a
+            // readable FS! a missing mode register can be a glitch that hides a manual fan.
+            guard !manualRequested.contains(index), try readRegister("FS! ")?.doubleValue != nil else {
+                throw Self.unavailableMode(index)
+            }
             return false
         }
         let readsAutomatic = Self.automatic(original)

@@ -94,8 +94,9 @@ final class RecoveryTests: XCTestCase {
                     XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2, key)
                     XCTAssertEqual(smc.values[key]?.bytes, [misses == 1 ? 0 : 1], key)
                     controller.tick()
-                    XCTAssertNil(controller.nextTickDelay(clientConnected: false), key)
                     XCTAssertEqual(smc.values[key]?.bytes, [0], key)
+                    controller.tick()
+                    XCTAssertNil(controller.nextTickDelay(clientConnected: false), key)
                 }
             }
         }
@@ -134,6 +135,8 @@ final class RecoveryTests: XCTestCase {
             smc.now = 4
             controller.tick()
             XCTAssertEqual(smc.values[key]?.bytes, [0], key)
+            smc.now = 6
+            controller.tick()
             XCTAssertNil(controller.nextTickDelay(clientConnected: false), key)
             XCTAssertNil(controller.state().lastAutomaticRevertID, key)
         }
@@ -405,6 +408,28 @@ final class RecoveryTests: XCTestCase {
         }
         XCTAssertEqual(smc.values["FS! "]?.bytes, [0, 1])
         XCTAssertTrue(smc.writes.isEmpty)
+    }
+
+    func testModeLookupsThatMissAcrossBothStartupChecksDoNotStrandAManualFan() {
+        for answer in SimulatedSMC.notFoundAnswers {
+            let smc = SimulatedSMC(hasUnlock: false)
+            smc.values["F0Md"]?.bytes = [1]
+            smc.failure = { [unowned smc] command, key in
+                smc.now < 2.2 && command == .keyInfo && key == "F0Md" ? answer : nil
+            }
+            let controller = smc.controller()
+            controller.start()
+            smc.now = 2
+            controller.tick()
+            XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
+            for now in [4.0, 6] {
+                smc.now = now
+                controller.tick()
+            }
+            XCTAssertEqual(smc.values["F0Md"]?.bytes, [0])
+            XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+            XCTAssertNil(controller.state().lastAutomaticRevertID)
+        }
     }
 
     func testUnreadableModeSpellingIsNotTreatedAsAbsent() {

@@ -216,6 +216,19 @@ final class SMCKitTests: XCTestCase {
         }
     }
 
+    func testAbsentModeIsAcceptedOnlyOnLegacyHardware() throws {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 1)
+        smc.values["F0Md"] = nil
+        let hardware = smc.hardware()
+        XCTAssertThrowsError(try hardware.setAuto(0))
+        smc.values["FS! "] = SMCValue(key: "FS! ", dataType: "ui16", bytes: [0, 0])
+        XCTAssertFalse(try hardware.setAuto(0))
+        smc.unreadableValues = ["FS! "]
+        XCTAssertThrowsError(try hardware.setAuto(0))
+        XCTAssertTrue(smc.events.isEmpty)
+    }
+
     func testMissingFNumWithLiveSMCReturnsZeroFans() throws {
         let smc = FakeSMC()
         let monitor = SMCFanMonitor(reader: smc)
