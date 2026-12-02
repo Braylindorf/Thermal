@@ -16,12 +16,13 @@ BUILD_DIR="${PROJECT_ROOT}/build"
 APP_BUNDLE="${BUILD_DIR}/Thermal.app"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${INFO_PLIST}")"
-ARCH="$(uname -m)"
+
+"${SCRIPT_DIR}/build-app.sh" --output-dir "${BUILD_DIR}"
+
+ARCH="$(xcrun lipo -archs "${APP_BUNDLE}/Contents/MacOS/Thermal" | tr ' ' '\n' | LC_ALL=C sort | paste -sd '-' -)"
 ARCHIVE_NAME="Thermal-${VERSION}-${ARCH}.zip"
 ARCHIVE_PATH="${BUILD_DIR}/${ARCHIVE_NAME}"
 CHECKSUM_PATH="${ARCHIVE_PATH}.sha256"
-
-"${SCRIPT_DIR}/build-app.sh" --output-dir "${BUILD_DIR}"
 
 if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
     printf 'Signing with identity: %s\n' "${SIGNING_IDENTITY}"

@@ -46,7 +46,7 @@ Usage: build-app.sh [options]
 Options:
   --output-dir <dir>       Destination for the app bundle (default: <project>/build)
   --scratch-path <dir>     SwiftPM scratch path (default: <project>/.build-release)
-  --from-binaries <dir>    Assemble from already-built binaries in <dir>
+  --from-binaries <dir>    Assemble from already-built binaries in <dir> (alias: --binaries-dir)
   --app-binary <path>      Path to prebuilt Thermal binary
   --helper-binary <path>   Path to prebuilt FanControlHelper binary
   -h, --help               Show this help message
@@ -65,8 +65,8 @@ while [[ $# -gt 0 ]]; do
             SCRATCH_PATH="$2"
             shift 2
             ;;
-        --from-binaries)
-            [[ $# -ge 2 ]] || die "--from-binaries requires an argument"
+        --from-binaries|--binaries-dir)
+            [[ $# -ge 2 ]] || die "$1 requires an argument"
             BINARIES_DIR="$2"
             shift 2
             ;;
@@ -135,6 +135,14 @@ fi
 [[ -f "${APP_BINARY}" && -x "${APP_BINARY}" ]] || die "app executable not found or not executable: ${APP_BINARY}"
 [[ -f "${HELPER_BINARY}" && -x "${HELPER_BINARY}" ]] || die "helper executable not found or not executable: ${HELPER_BINARY}"
 
+binary_archs() {
+    xcrun lipo -archs "$1" | tr ' ' '\n' | LC_ALL=C sort | paste -sd '-' -
+}
+
+APP_ARCHS="$(binary_archs "${APP_BINARY}")" || die "could not read app architectures: ${APP_BINARY}"
+HELPER_ARCHS="$(binary_archs "${HELPER_BINARY}")" || die "could not read helper architectures: ${HELPER_BINARY}"
+[[ "${APP_ARCHS}" == "${HELPER_ARCHS}" ]] || die "architecture mismatch: app has ${APP_ARCHS}, helper has ${HELPER_ARCHS}"
+
 mkdir -p -- "${BUILD_DIR}"
 BUILD_DIR="$(cd -- "${BUILD_DIR}" && pwd -P)"
 APP_BUNDLE="${BUILD_DIR}/${APP_DISPLAY_NAME}.app"
@@ -194,6 +202,10 @@ plutil -lint "${STAGED_INFO_PLIST}" >/dev/null || die "bundled Info.plist failed
 # Preserve debug symbols alongside the app and discard local symbols before signing.
 for executable in "${APP_EXECUTABLE}" "${HELPER_EXECUTABLE}"; do
     staged_binary="${STAGING_BUNDLE}/Contents/MacOS/${executable}"
+    if [[ "${APP_ARCHS}" == *-* ]]; then
+        # Reorder universal slices before vtool, which can corrupt a differently ordered binary.
+        xcrun lipo -create "${staged_binary}" -output "${staged_binary}"
+    fi
     xcrun vtool -set-build-version macos "${MIN_OS}" "${SDK_VERSION}" \
         -replace -output "${staged_binary}" "${staged_binary}"
     xcrun dsymutil "${staged_binary}" -o "${STAGING_DSYMS}/${executable}.dSYM"
