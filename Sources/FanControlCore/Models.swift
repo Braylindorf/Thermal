@@ -100,12 +100,15 @@ public struct AutomaticRevert: Sendable, Equatable, Codable {
 
     /// Unique to each revert, so two with the same wording can be told apart.
     public let id: String
+    /// System uptime when the helper reverted. Orders replies even across helper restarts.
+    public let uptime: UInt64
     public let cause: Cause
     /// The same in words, for the user.
     public let reason: String
 
     public init(id: String = UUID().uuidString, cause: Cause, reason: String) {
         self.id = id
+        self.uptime = DispatchTime.now().uptimeNanoseconds
         self.cause = cause
         self.reason = reason
     }
@@ -173,7 +176,7 @@ public enum FanControlError: Error, Equatable, LocalizedError {
     /// The helper refused the request (bad index, unusable range, thermal failsafe, ...).
     case rejected(String)
     /// The helper has taken the fans back since the revert the app last acted on.
-    case revertNotSeen(String)
+    case revertNotSeen(AutomaticRevert)
     /// The helper gave the request up unfinished, because it or the app's connection was ending.
     case requestEnded
     case installCancelled
@@ -184,7 +187,8 @@ public enum FanControlError: Error, Equatable, LocalizedError {
         switch self {
         case .helperNotInstalled: return "Fan control isn't enabled yet."
         case .helperUnreachable(let why): return "The fan control helper isn't responding. \(why)"
-        case .rejected(let why), .revertNotSeen(let why): return why
+        case .rejected(let why): return why
+        case .revertNotSeen(let revert): return revert.reason
         case .requestEnded: return "The control request ended."
         case .installCancelled: return "Setup was cancelled."
         case .installFailed(let why): return "Setup failed. \(why)"

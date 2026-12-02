@@ -13,31 +13,33 @@ import Foundation
     /// Hold one fan at `rpm`, clamped by the helper to the rated range it reads itself.
     /// `lastSeenRevertID` names the last `AutomaticRevert` the app has acted on, or is nil before
     /// any. The helper turns the speed down if it has reverted since (`AutomaticRevert.refuses`).
-    /// `appliedRPM` is the clamped value (meaningful only when `error` is nil), and `refusal` is the
-    /// `TargetRefusal` behind `error` (meaningful only when there is one).
-    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?,
-                      reply: @escaping (_ appliedRPM: Int, _ refusal: Int, _ error: String?) -> Void)
+    /// JSON-encoded `TargetReply`, carrying the clamped speed or the reason for turning it down.
+    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?, reply: @escaping (Data?) -> Void)
     /// Return every fan to macOS automatic control.
     func setAllFansAuto(reply: @escaping (_ error: String?) -> Void)
 }
 
-/// The kinds of refused speed the app treats differently, as they cross XPC.
-public enum TargetRefusal: Int, Sendable {
-    case rejected, revertNotSeen, requestEnded
+/// The answer to a speed request. If it comes after a revert, tell the app exactly which one.
+package enum TargetReply: Codable, Sendable {
+    case applied(Int)
+    case rejected(String)
+    case revertNotSeen(AutomaticRevert)
+    case requestEnded
 
-    public init(_ error: Error) {
+    package init(_ error: Error) {
         switch error {
-        case FanControlError.revertNotSeen: self = .revertNotSeen
+        case FanControlError.revertNotSeen(let revert): self = .revertNotSeen(revert)
         case FanControlError.requestEnded: self = .requestEnded
-        default: self = .rejected
+        default: self = .rejected(error.localizedDescription)
         }
     }
 
-    public func error(_ reason: String) -> FanControlError {
+    package var result: Result<Int, FanControlError> {
         switch self {
-        case .rejected: return .rejected(reason)
-        case .revertNotSeen: return .revertNotSeen(reason)
-        case .requestEnded: return .requestEnded
+        case .applied(let rpm): return .success(rpm)
+        case .rejected(let reason): return .failure(.rejected(reason))
+        case .revertNotSeen(let revert): return .failure(.revertNotSeen(revert))
+        case .requestEnded: return .failure(.requestEnded)
         }
     }
 }

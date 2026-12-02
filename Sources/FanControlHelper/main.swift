@@ -167,13 +167,13 @@ private final class Session: NSObject, FanHelperXPCProtocol {
         }
     }
 
-    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?, reply: @escaping (Int, Int, String?) -> Void) {
+    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?, reply: @escaping (Data?) -> Void) {
         daemon?.perform(self) { controller, cancelled in
             do {
                 let applied = try controller.setTarget(fanIndex, rpm: rpm, lastSeenRevertID: lastSeenRevertID, cancelled: cancelled)
-                reply(applied, 0, nil)
+                reply(try? JSONEncoder().encode(TargetReply.applied(applied)))
             } catch {
-                reply(0, TargetRefusal(error).rawValue, error.localizedDescription)
+                reply(try? JSONEncoder().encode(TargetReply(error)))
             }
         }
     }

@@ -275,7 +275,8 @@ final class HelperSessionTests: XCTestCase {
         _ = try await mac.session.setTarget(1, rpm: 3100, lastSeenRevertID: "A")
         XCTAssertEqual(mac.helper.calls, ["setFanTarget 0 3000 nil", "setFanTarget 1 3100 A"])
 
-        for refusal in [FanControlError.revertNotSeen("Too hot."), .requestEnded, .rejected("Too hot.")] {
+        let revert = AutomaticRevert(id: "B", cause: .thermal, reason: "Too hot.")
+        for refusal in [FanControlError.revertNotSeen(revert), .requestEnded, .rejected("Too hot.")] {
             mac.helper.targetRefusal = refusal
             await assertThrows(refusal) { _ = try await mac.session.setTarget(0, rpm: 3000, lastSeenRevertID: "A") }
         }
@@ -463,12 +464,12 @@ private final class FakeHelper: NSObject, NSXPCListenerDelegate, FanHelperXPCPro
 
     func setFanAuto(_ fanIndex: Int, reply: @escaping (String?) -> Void) { reply(nil) }
 
-    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?, reply: @escaping (Int, Int, String?) -> Void) {
+    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?, reply: @escaping (Data?) -> Void) {
         lock.withLock { _calls.append("setFanTarget \(fanIndex) \(rpm) \(lastSeenRevertID ?? "nil")") }
         if let error = targetRefusal {
-            reply(0, TargetRefusal(error).rawValue, error.localizedDescription)
+            reply(try? JSONEncoder().encode(TargetReply(error)))
         } else {
-            reply(rpm, 0, nil)
+            reply(try? JSONEncoder().encode(TargetReply.applied(rpm)))
         }
     }
 

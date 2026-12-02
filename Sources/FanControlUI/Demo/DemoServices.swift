@@ -220,7 +220,7 @@ final class DemoMachine: @unchecked Sendable {
             }
             let applied = min(max(rpm, range.lowerBound), range.upperBound)
             if let lastRevert, lastRevert.refuses(seenID: lastSeenRevertID, atRatedMaximum: applied == range.upperBound) {
-                throw FanControlError.revertNotSeen(lastRevert.reason)
+                throw FanControlError.revertNotSeen(lastRevert)
             }
             guard !failsafeActive || applied >= range.upperBound else {
                 throw FanControlError.rejected("Your Mac is too hot to hold a fan below full speed. Lower speeds come back once it cools below \(Int(FanSafetyLimits.thermalResumeCelsius)) °C.")

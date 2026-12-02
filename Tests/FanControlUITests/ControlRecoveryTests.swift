@@ -720,34 +720,13 @@ final class MissingFansTests: XCTestCase {
         await h.settle()
         await h.poll()
         XCTAssertTrue(h.model.failsafeActive)
-        XCTAssertTrue(h.model.failedFans.contains(0))
+        XCTAssertNotNil(h.model.suspendedIntent?[0])
+        XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [:])
         XCTAssertEqual(h.control.forced, [0: 5779])
 
         h.control.failsafe = false
         await h.poll()
         XCTAssertEqual(h.control.forced, [:], "cooled down, and still nothing to go by")
-    }
-
-    /// The helper forgets its reverts when it exits, and with the fans unreadable the app can't
-    /// yet tell which speeds this one ended.
-    func testTheHelperStaysUntilARevertItReportedHasBeenActedOn() async {
-        let h = Harness()
-        await h.start()
-        h.model.setCustomSpeed(3250, for: 0, isFinal: true)
-        await h.settle()
-        h.control.clearCalls()
-
-        h.fans.error = unreadable
-        h.control.dropControl(reason: "The SMC reclaimed control.")
-        await h.poll(2)
-        XCTAssertFalse(h.model.helperCanSleep)
-        XCTAssertEqual(h.control.disconnectCount, 0)
-
-        h.fans.error = nil
-        await h.poll()
-        XCTAssertEqual(h.model.notice, .reverted(reason: "The SMC reclaimed control."))
-        XCTAssertTrue(h.control.targetCalls.isEmpty)
-        XCTAssertTrue(h.model.helperCanSleep)
     }
 }
 

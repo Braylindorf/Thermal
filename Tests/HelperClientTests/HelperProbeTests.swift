@@ -213,6 +213,6 @@ private final class ScriptedHelper: NSObject, NSXPCListenerDelegate, FanHelperXP
     }
 
     func setFanAuto(_ fanIndex: Int, reply: @escaping (String?) -> Void) { XCTFail("The probe only reads") }
-    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?, reply: @escaping (Int, Int, String?) -> Void) { XCTFail("The probe only reads") }
+    func setFanTarget(_ fanIndex: Int, rpm: Int, lastSeenRevertID: String?, reply: @escaping (Data?) -> Void) { XCTFail("The probe only reads") }
     func setAllFansAuto(reply: @escaping (String?) -> Void) { XCTFail("The probe only reads") }
 }

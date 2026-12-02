@@ -75,6 +75,67 @@ final class ControlSimulationTests: XCTestCase {
         }
     }
 
+    func testHeardThermalRevertEndsTheSavedSpeedAcrossACrashOrQuit() async {
+        for crash in [true, false] {
+            let mac = SimulatedMac(seed: 1)
+            let control = CrashAfterRevertRefusal(mac)
+            let store = InMemoryPreferenceStore()
+            var configuration = ModelConfiguration()
+            configuration.beginActivity = { {} }
+            let model = AppModel(services: AppServices(fans: mac.hardware, temperatures: mac.hardware,
+                                                       control: crash ? control : control.base),
+                                 store: store, loginItem: FakeLoginItem(), configuration: configuration)
+            let ran = await MainThreadJobs.run(delaying: { _ in false }) {
+                model.setPanelOpen(true)
+                model.settings.restoreOnLaunch = true
+                Task { await model.start() }
+                await mac.time.advance(1) {}
+                model.stopPolling()
+                model.setCustomSpeed(3000, for: 0, isFinal: true)
+                await mac.time.advance(12) {}
+                XCTAssertEqual(mac.hardware.manual, [0: 3000])
+
+                mac.hardware.celsius["Tp01"] = 104
+                await mac.time.advance(3) {}
+                XCTAssertTrue(mac.hardware.manual.isEmpty)
+                XCTAssertFalse(model.failsafeActive)
+                mac.hardware.celsius["Tp01"] = 90
+                if crash {
+                    model.setCustomSpeed(3250, for: 0, isFinal: true)
+                    await mac.time.advance(2) {}
+                    XCTAssertTrue(control.didCrash)
+                    Task { await model.refresh() }
+                    await mac.time.advance(2) {}
+                    XCTAssertEqual(model.suspendedIntent, [0: .custom(rpm: 3250)])
+                    XCTAssertTrue(model.canRestoreSuspended)
+                } else {
+                    mac.hardware.faults.fanReadsFail = true
+                    Task { await model.refresh() }
+                    await mac.time.advance(2) {}
+                    XCTAssertTrue(model.failsafeActive)
+                    XCTAssertEqual(model.suspendedIntent, [0: .custom(rpm: 3000)])
+                    Task { await model.prepareForQuit() }
+                    await mac.time.advance(2) {}
+                    control.base.die()
+                    mac.hardware.faults.fanReadsFail = false
+
+                    let relaunched = AppModel(services: AppServices(fans: mac.hardware, temperatures: mac.hardware,
+                                                                  control: SimulatedControl(mac: mac)),
+                                              store: store, loginItem: FakeLoginItem(), configuration: configuration)
+                    Task { await relaunched.start() }
+                    await mac.time.advance(2) {}
+                    relaunched.stopPolling()
+                    XCTAssertEqual(relaunched.mode(for: 0), .auto)
+                    XCTAssertFalse(relaunched.canRestoreSuspended)
+                }
+                XCTAssertEqual(PreferencesCoder(store: store).loadIntent(), [:])
+                XCTAssertEqual(mac.hardware.manual, [:])
+                XCTAssertTrue(mac.violations.isEmpty)
+            }
+            XCTAssertTrue(ran)
+        }
+    }
+
     func testAHelperThatHasExitedSetsNoMoreTimers() async {
         let mac = SimulatedMac(seed: 1)
         _ = await MainThreadJobs.run(delaying: { _ in false }) {
@@ -87,6 +148,35 @@ final class ControlSimulationTests: XCTestCase {
             let before = mac.time.newID()
             await mac.time.advance(120) {}
             XCTAssertEqual(mac.time.newID(), before + 1)
+        }
+    }
+}
+
+private final class CrashAfterRevertRefusal: FanControlService, @unchecked Sendable {
+    let mac: SimulatedMac
+    let base: SimulatedControl
+    private(set) var didCrash = false
+
+    init(_ mac: SimulatedMac) {
+        self.mac = mac
+        self.base = SimulatedControl(mac: mac)
+    }
+
+    func status() async -> HelperStatus { await base.status() }
+    func install() async throws {}
+    func uninstall() async throws {}
+    func state() async throws -> HelperState { try await base.state() }
+    func setAuto(fanIndex: Int) async throws { try await base.setAuto(fanIndex: fanIndex) }
+    func setAllAuto() async throws { try await base.setAllAuto() }
+    func disconnectIfIdle() async { await base.disconnectIfIdle() }
+
+    func setTarget(fanIndex: Int, rpm: Int, lastSeenRevertID: String?) async throws -> Int {
+        do {
+            return try await base.setTarget(fanIndex: fanIndex, rpm: rpm, lastSeenRevertID: lastSeenRevertID)
+        } catch FanControlError.revertNotSeen(let revert) {
+            didCrash = true
+            mac.crashHelper()
+            throw FanControlError.revertNotSeen(revert)
         }
     }
 }
@@ -104,6 +194,7 @@ final class ControlSimulation {
         let control: SimulatedControl
         let store: SimulatedStore
         let activity: ActivityRecorder
+        var knownFanRanges: Set<Int> = []
         init(model: AppModel, control: SimulatedControl, store: SimulatedStore, activity: ActivityRecorder) {
             (self.model, self.control, self.store, self.activity) = (model, control, store, activity)
         }
@@ -238,7 +329,9 @@ final class ControlSimulation {
             where model.mode(for: other) != lastIntent[other] ?? .auto || model.suspendedIntent?[other] != lastSuspended[other] {
                 fail("that changed fan \(other) too")
             }
-            if !isFinal { reached = reached.filter { model.intent[$0] != lastIntent[$0] } }
+            // Moving a linked slider chooses speeds for both fans, even if one rounds to
+            // the speed it already had. A drag giving both the same speeds changes neither.
+            if !isFinal, !reached.contains(where: { model.intent[$0] != lastIntent[$0] }) { reached = [] }
         }
         for fan in reached where isOffered || model.intent[fan] != lastIntent[fan] { app?.control.noteChoice(fan) }
         remember()
@@ -417,7 +510,6 @@ final class ControlSimulation {
         }
         let model = AppModel(services: AppServices(fans: hardware, temperatures: hardware, control: control),
                              store: store, loginItem: FakeLoginItem(), configuration: configuration)
-        control.isListening = { [weak model] in MainActor.assumeIsolated { model?.isAsleep == false } }
         if chance(0.1) { model.settings.restoreOnLaunch.toggle() }
         count("relaunch")
         app = Launch(model: model, control: control, store: store, activity: activity)
@@ -462,6 +554,7 @@ final class ControlSimulation {
         for (name, number) in mac.counts { covered[name] = number }
         guard failure == nil, let app else { return }
         let model = app.model
+        app.knownFanRanges.formUnion(model.latestFans.filter(\.hasValidRange).map(\.index))
         let suspended = model.suspendedIntent ?? [:]
         let saved = saved
         let gaveUp = model.notice == .stoppedReapplying
@@ -473,7 +566,7 @@ final class ControlSimulation {
             if !gaveUp, app.control.lastAnswerIsLatched == false, (app.control.choices[fan]?.moment ?? 0) > app.control.lastAskedAboutARevert {
                 fail("fan \(fan) lost \(describe(mode)), chosen after the app asked about the revert")
             }
-            if mode == .custom(rpm: hardware.top(fan)), !app.control.wasToldOfNonThermalRevert, !gaveUp, !hardware.faults.fanReadsFail {
+            if mode == .custom(rpm: hardware.top(fan)), !app.control.wasToldOfNonThermalRevert, !gaveUp, app.knownFanRanges.contains(fan) {
                 fail("full speed was taken from fan \(fan) for heat")
             }
         }

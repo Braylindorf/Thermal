@@ -80,8 +80,7 @@ final class HandBackRecoveryTests: XCTestCase {
         XCTAssertTrue(h.control.forced.isEmpty)
     }
 
-    /// Like any answer that overlaps sleep. The one after waking tells of the revert.
-    func testASpeedTurnedDownDuringSleepDoesNotDecideWhatTheRevertEnds() async {
+    func testARefusalDuringSleepKeepsTheChoiceMadeAfterTheRequest() async {
         let h = await holdingFixedSpeed()
         h.control.dropControl(reason: watchdog, id: "before-sleep", cause: .clientWentQuiet)
         let write = Gate()
@@ -96,8 +95,9 @@ final class HandBackRecoveryTests: XCTestCase {
         h.model.stopPolling()
         await h.settle()
 
-        XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 3700)])
-        XCTAssertTrue(h.control.forced.isEmpty)
+        XCTAssertNil(h.model.suspendedIntent)
+        XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [0: .custom(rpm: 3700)])
+        XCTAssertEqual(h.control.forced, [0: 3700])
     }
 
     func testRepeatedSleepAndWakeDoNotUseTheRetryBudget() async {

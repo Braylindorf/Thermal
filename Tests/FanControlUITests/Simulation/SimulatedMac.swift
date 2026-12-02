@@ -40,6 +40,7 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
     var hasMisbehaved = false
     var lastRefusedAuto = -Double.infinity
     var duringHold: () -> Void = {}
+    private(set) var appTimeSpentInHolds: TimeInterval = 0
 
     init(time: VirtualTime, random: SeededGenerator) {
         self.time = time
@@ -85,7 +86,9 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
         try checkSafety()
         if chance(faults.failsHolds) { throw fail("The fan did not enter manual mode.") }
         if chance(faults.eventsDuringHolds) {
-            time.spend(Double.random(in: 0.1...3, using: &random))
+            let duration = Double.random(in: 0.1...3, using: &random)
+            if !time.appIsStopped { appTimeSpentInHolds += duration }
+            time.spend(duration)
             duringHold()
         }
         try checkSafety()
@@ -321,25 +324,21 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
     private var lastArrival: TimeInterval = 0
     /// The app this belonged to has been killed.
     private(set) var isDead = false
-    /// The last revert the app was told of, and whether it has been told of a hand-back it may not
-    /// have acted on yet: the helper hasn't taken a speed below full from it since.
-    private(set) var lastToldRevert: String?
+    /// What the helper has told the app about taking the fans back.
+    var lastToldRevert: String? { latestTelling?.id ?? firstFoundRevert }
+    private var latestTelling: AutomaticRevert?
     private(set) var wasToldOfHandBack = false
     private(set) var wasToldOfNonThermalRevert = false
-    /// Whether the last answer the app got said that the Mac was too hot.
     private(set) var lastAnswerIsLatched: Bool?
-    /// The app takes no notice of answers that reach it while it is asleep.
-    var isListening: () -> Bool = { true }
-    /// When the app sent the first request whose answer told it of each revert.
-    private var tellings: [String: Telling] = [:]
+    private var tellings: [Telling] = []
     private struct Telling {
-        var asked: (moment: Int, time: TimeInterval)
+        var earliestRequest: (moment: Int, time: TimeInterval)
+        var latestRequest: Int
+        var heard: (moment: Int, time: TimeInterval)
         var cause: AutomaticRevert.Cause
-        /// When it first heard which revert that was. A refused speed doesn't say.
-        var named: Int?
     }
     /// What the user chose after this, no revert the app has been told of can have ended.
-    var lastAskedAboutARevert: Int { tellings.values.map(\.asked.moment).max() ?? 0 }
+    var lastAskedAboutARevert: Int { tellings.map(\.latestRequest).max() ?? 0 }
     /// The revert the app found when it first heard from the helper, which was about an earlier launch.
     private(set) var firstFoundRevert: String?
     private var hasHeldASpeed = false
@@ -355,7 +354,10 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
 
     init(mac: SimulatedMac) { self.mac = mac }
 
-    func noteChoice(_ fan: Int) { choices[fan] = (mac.time.newID(), mac.time.appRunning) }
+    // The simulator advances time inside a blocking hold without giving app jobs a turn.
+    private var appTime: TimeInterval { mac.time.appRunning - mac.hardware.appTimeSpentInHolds }
+
+    func noteChoice(_ fan: Int) { choices[fan] = (mac.time.newID(), appTime) }
 
     func die() {
         isDead = true
@@ -375,9 +377,9 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
         let time = mac.time
         if link == nil || link?.isClosed == true { link = mac.connect() }
         guard let link else { throw FanControlError.helperUnreachable("The helper could not be started.") }
+        let id = time.newID(), asked = appTime
         do {
-            return try await withCheckedThrowingContinuation { continuation in
-                let id = time.newID(), asked = time.appRunning
+            let value: T = try await withCheckedThrowingContinuation { continuation in
                 var isAnswered = false
                 func answer(_ result: Result<T, FanControlError>) {
                     guard !isAnswered else { return }
@@ -391,18 +393,20 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
                 lastArrival = max(lastArrival, time.awake + mac.latency())
                 time.after(lastArrival - time.awake) { [mac] in
                     link.helper.request(link, checksIn: checksIn, attempting: attempt) { controller in
-                        let result = action(controller, link), lastRevert = controller.lastRevert
+                        let result = action(controller, link)
                         guard !mac.losesReply() else { return }
                         time.after(mac.latency(), isApp: true) {
-                            guard !link.isClosed, !isAnswered else { return }
-                            if case .success(let value) = result, let state = value as? HelperState { self.told(state, asked: (id, asked)) }
-                            if case .failure(.revertNotSeen) = result { self.heard(of: lastRevert, asked: (id, asked)) }
+                            guard !link.isClosed else { return }
                             answer(result)
                         }
                     }
                 }
             }
+            // The reply can be waiting for an app thread after reaching the connection.
+            if let state = value as? HelperState { told(state, asked: (id, asked)) }
+            return value
         } catch {
+            if case FanControlError.revertNotSeen(let revert) = error { heard(of: revert, asked: (id, asked)) }
             if case FanControlError.helperUnreachable = error {
                 link.close()
                 if self.link === link { self.link = nil }
@@ -415,32 +419,38 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
         defer { lastAnswerIsLatched = state.thermalFailsafeActive }
         mac.trace("told: held \(state.forcedTargets.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }), latched \(state.thermalFailsafeActive), last revert \(state.lastAutomaticRevert.map { "\($0.cause) \($0.id.prefix(4))" } ?? "none")")
         if state.thermalFailsafeActive { wasToldOfHandBack = true }
-        if lastAnswerIsLatched == nil, !hasHeldASpeed {
+        if lastAnswerIsLatched == nil, !hasHeldASpeed, latestTelling == nil {
             firstFoundRevert = state.lastAutomaticRevert?.id
-            lastToldRevert = firstFoundRevert
         }
-        heard(of: state.lastAutomaticRevert, isNamed: true, asked: asked)
-        guard let revert = state.lastAutomaticRevert, revert.id != lastToldRevert else { return }
-        wasToldOfHandBack = true
-        if revert.cause != .thermal { wasToldOfNonThermalRevert = true }
-        lastToldRevert = revert.id
+        if let revert = state.lastAutomaticRevert { heard(of: revert, asked: asked) }
     }
 
-    private func heard(of revert: AutomaticRevert?, isNamed: Bool = false, asked: (moment: Int, time: TimeInterval)) {
-        guard let revert, revert.id != firstFoundRevert, isListening() else { return }
-        var telling = tellings[revert.id] ?? Telling(asked: asked, cause: revert.cause)
-        if asked.moment < telling.asked.moment { telling.asked = asked }
-        if isNamed, telling.named == nil { telling.named = mac.time.newID() }
-        tellings[revert.id] = telling
+    private func heard(of revert: AutomaticRevert, asked: (moment: Int, time: TimeInterval)) {
+        guard revert.id != firstFoundRevert else { return }
+        if let latestTelling, revert.uptime <= latestTelling.uptime {
+            // Two replies close together can resume their callers in either order. Check the
+            // cutoffs they agree on here. The gated app tests decide the exact first reply.
+            if revert.id == latestTelling.id, let index = tellings.indices.last,
+               appTime - tellings[index].heard.time <= 2 * SimulatedMac.longestThreadDelay {
+                if asked.moment < tellings[index].earliestRequest.moment { tellings[index].earliestRequest = asked }
+                tellings[index].latestRequest = max(tellings[index].latestRequest, asked.moment)
+            }
+            return
+        }
+        wasToldOfHandBack = true
+        if revert.cause != .thermal { wasToldOfNonThermalRevert = true }
+        latestTelling = revert
+        tellings.append(Telling(earliestRequest: asked, latestRequest: asked.moment,
+                                heard: (mac.time.newID(), appTime), cause: revert.cause))
     }
 
     /// A revert ends what the user chose before the app sent the request whose answer told of it.
     private func checkChosenSince(_ fan: Int, _ rpm: Int, chosen: (moment: Int, time: TimeInterval), sent: Int) {
         let isFull = rpm == mac.hardware.top(fan)
-        for telling in tellings.values where !(isFull && telling.cause == .thermal) {
-            // On a busy Mac the request may have left after the app had decided to send it.
-            guard let named = telling.named, named < sent,
-                  telling.asked.time - chosen.time > SimulatedMac.longestThreadDelay else { continue }
+        for telling in tellings where !(isFull && telling.cause == .thermal) {
+            // A status request can pass through three async calls before it leaves the app.
+            guard telling.heard.moment < sent,
+                  telling.earliestRequest.time - chosen.time > 3 * SimulatedMac.longestThreadDelay else { continue }
             mac.violation("held \(rpm) on fan \(fan), chosen before the app asked about the \(telling.cause) revert")
         }
     }
@@ -479,7 +489,7 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
         // On a busy Mac the app may have let go of this before the user's latest choice.
         let choice = choices[fanIndex] ?? (0, -.infinity)
         let sent = mac.time.newID()
-        let isSettled = mac.time.appRunning - choice.time > SimulatedMac.longestThreadDelay
+        let isSettled = appTime - choice.time > SimulatedMac.longestThreadDelay
         return try await request(timeout: 12, attempting: (fanIndex, rpm)) { [mac] controller, link in
             let earlier = self.received[fanIndex]
             self.received[fanIndex] = isSettled ? Received(rpm: rpm, chosen: choice.moment, arrived: mac.time.newID()) : nil
@@ -496,7 +506,7 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
                 return .success(applied)
             } catch {
                 if case FanControlError.revertNotSeen = error { mac.count("revert not seen") }
-                return .failure(TargetRefusal(error).error(error.localizedDescription))
+                return TargetReply(error).result
             }
         }
     }

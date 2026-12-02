@@ -984,7 +984,7 @@ final class DemoServicesTests: XCTestCase {
             _ = try await services.control.setTarget(fanIndex: 0, rpm: 3000, lastSeenRevertID: nil)
             XCTFail("a speed from before the revert should be refused")
         } catch let error as FanControlError {
-            XCTAssertEqual(error, .revertNotSeen(revert.reason))
+            XCTAssertEqual(error, .revertNotSeen(revert))
         }
         let full = try await services.control.setTarget(fanIndex: 0, rpm: 99_999, lastSeenRevertID: nil)
         XCTAssertEqual(Double(full), fans[0].maxRPM)

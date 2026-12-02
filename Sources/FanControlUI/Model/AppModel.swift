@@ -297,14 +297,11 @@ public final class AppModel {
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     /// The interval the poll loop is sleeping through right now (nil while it isn't sleeping).
     @ObservationIgnored private var loopInterval: TimeInterval?
-    /// The last revert acted on. The helper takes no speed from an app that has missed one.
-    @ObservationIgnored private var lastSeenRevertID: String?
-    /// A later revert the app has been told of but not acted on yet, and the last choice made before
-    /// it sent the first request whose answer told of it. A refused speed tells of one without
-    /// saying which, so it is nil until a snapshot does.
-    @ObservationIgnored private var unseenRevert: (revert: AutomaticRevert?, choicesBefore: Int)?
-    /// Fans whose last speed was refused for a revert. Those the revert leaves in force are sent again.
-    @ObservationIgnored private var turnedDownFans: Set<Int> = []
+    @ObservationIgnored private var lastSeenRevert: AutomaticRevert?
+    /// Which revert the last usable target snapshot had already accounted for.
+    @ObservationIgnored private var reconciledRevertID: String?
+    /// Rated ranges belong to the hardware and outlast a failed read.
+    @ObservationIgnored private var ratedMaximums: [Int: Int] = [:]
     /// Fans whose last speed got no answer. They wait for the helper to say what it holds.
     @ObservationIgnored private var unansweredFans: Set<Int> = []
     /// Fans whose hand-back to macOS failed since the last poll. The readings that follow leave
@@ -392,7 +389,7 @@ public final class AppModel {
     /// (and still accepts) while its thermal failsafe is active.
     private func isFullSpeed(_ mode: FanMode, for fanIndex: Int) -> Bool {
         guard case .custom(let rpm) = mode,
-              let top = latestFans.first(where: { $0.index == fanIndex })?.ratedUpperRPM else { return false }
+              let top = ratedMaximums[fanIndex] else { return false }
         return rpm >= top
     }
 
@@ -807,8 +804,6 @@ public final class AppModel {
             && !latestFans.contains { wantsSpeed(for: $0.index) && !isWaitingForReading($0.index) }
             && !isSending
             && helperRefreshTask == nil
-            // It forgets a revert when it exits. Without the fans, this one couldn't be acted on yet.
-            && (helperState?.lastAutomaticRevert.map { $0.id == lastSeenRevertID } ?? true)
             && !failsafeActive
             && !failsafeTookControl
     }
@@ -851,7 +846,7 @@ public final class AppModel {
     /// call runs alongside them, at most one at a time: a poll that overlaps one already
     /// running shares it rather than queueing a second.
     private func refresh(waitingForHelper: Bool) async {
-        guard !isAsleep else { return }
+        guard !isAsleep, !isQuitting else { return }
         // A write is with the helper. Reading now would queue behind it on the helper and
         // compete with it for the SMC, and the write itself is a heartbeat. Read once it's done.
         if inFlight != nil {
@@ -889,6 +884,9 @@ public final class AppModel {
         switch fanResult {
         case .success(let readings):
             latestFans = readings
+            for fan in readings {
+                if let maximum = fan.ratedUpperRPM { ratedMaximums[fan.index] = maximum }
+            }
             if !hasLoadedFans { hasLoadedFans = true }
             if fanReadError != nil { fanReadError = nil }
         case .failure(let error):
@@ -950,7 +948,7 @@ public final class AppModel {
         let task = Task { [weak self] in
             await previous?.value
             guard let self else { return }
-            if power == powerGeneration, !isRemovingHelper {
+            if power == powerGeneration, !isQuitting, !isRemovingHelper {
                 await refreshHelper()
             }
             guard generation == helperRefreshGeneration else { return }
@@ -1022,18 +1020,20 @@ public final class AppModel {
         }
         guard power == powerGeneration else { return }
         let status = await services.control.status()
-        guard power == powerGeneration else { return }
         apply(status, generationAtStart: generation, choicesBefore: revision)
     }
 
     private func apply(_ status: HelperStatus, generationAtStart: Int, choicesBefore revision: Int) {
-        guard !isRemovingHelper else { return }
+        let canReconcile = !isAsleep && !isQuitting && !isRemovingHelper
         if case .ready(let state) = status {
-            if !controlAvailable && !awaitingIdleReconnect { failedFans = [] }
-            helperStatus = status
+            if canReconcile {
+                if !controlAvailable && !awaitingIdleReconnect { failedFans = [] }
+                helperStatus = status
+            }
             handle(state, generationAtStart: generationAtStart, choicesBefore: revision)
             return
         }
+        guard canReconcile else { return }
         helperStatus = status
         helperState = nil
         pendingPreset = nil
@@ -1048,70 +1048,56 @@ public final class AppModel {
         if case .failsafe = notice { notice = nil }
     }
 
-    /// Acts on what the helper reports: first on its having taken the fans back, then on whatever
-    /// is left between the speeds it holds and the ones the user wants.
-    ///
-    /// A revert takes the speeds chosen before the app sent the request whose answer told it of that
-    /// revert; what was chosen since stays in force. So does a fan's full speed after a thermal
-    /// revert, whenever it was chosen: nothing cools harder. `revision` is the last choice made
-    /// before the request that `state` answers.
     private func handle(_ state: HelperState, generationAtStart: Int, choicesBefore revision: Int) {
+        // A delayed answer about an older revert cannot undo the one already acted on.
+        if let revert = state.lastAutomaticRevert, let seen = lastSeenRevert, revert.uptime < seen.uptime { return }
+        let baseline = !hasHeardFromHelper
+        actOnRevert(state.lastAutomaticRevert, choicesBefore: revision, cooled: !state.thermalFailsafeActive)
         guard !isAsleep, !isQuitting, !isRemovingHelper else { return }
-        helperState = state
-        if hasHeardFromHelper, let revert = state.lastAutomaticRevert, revert.id != lastSeenRevertID {
-            noteRevert(revert, choicesBefore: revision)
+        let targetsAreCurrent = inFlight == nil && generationAtStart == controlGeneration
+        // A latch with no new revert can disallow restoring a speed, but an overlapping
+        // write may already have found that latch clear.
+        if targetsAreCurrent, state.thermalFailsafeActive, baseline || state.lastAutomaticRevert == nil {
+            stopChoices(through: revision, keepingFullSpeed: true, notice: .failsafe(hottestCelsius: state.hottestCelsius))
         }
-        // A snapshot that overlaps a write may predate it. Another one follows every write.
-        guard inFlight == nil, generationAtStart == controlGeneration else { return }
-        // What the helper did before this session, it did to an earlier one's speeds.
-        if !hasHeardFromHelper { lastSeenRevertID = state.lastAutomaticRevert?.id }
-        hasHeardFromHelper = true
-        // Without the fans there is no telling which speeds are full ones, or which can be sent.
-        // Auto needs neither.
-        guard !latestFans.isEmpty || !hasCustomIntent else {
-            forcedTargets = state.forcedTargets
-            handBackUnwantedSpeeds()
-            return
-        }
-
-        let revert = unseenRevert?.revert
-        let choicesEnded = unseenRevert?.choicesBefore ?? 0
-        unseenRevert = nil
-        let wasLost = revert == nil && intent.contains { index, mode in
-            mode.isCustom && forcedTargets[index] != nil && state.forcedTargets[index] == nil
-        }
-        lastSeenRevertID = state.lastAutomaticRevert?.id
-        forcedTargets = state.forcedTargets
-
-        let stopped = intent.filter { index, mode in
-            let isFull = isFullSpeed(mode, for: index)
-            if state.thermalFailsafeActive && !isFull { return true }
-            guard let revert, latestChoiceByFan[index, default: 0] <= choicesEnded else { return false }
-            return !(isFull && revert.cause == .thermal)
-        }
-        if !stopped.isEmpty {
-            setAside(stopped)
-            persistIntent()
-            if let revert { notice = revert.cause == .thermal ? .cooled : .reverted(reason: revert.reason) }
-        }
+        // A snapshot that overlaps a write may predate it. Only its targets need checking again.
+        var report = state
+        if !targetsAreCurrent { report.forcedTargets = forcedTargets }
+        helperState = report
         updateFailsafeNotice(state)
-
-        if wasLost { failedFans = [] }
-        if wasLost || unansweredFans.contains(where: { mode(for: $0).isCustom }) { countLoss() }
+        guard targetsAreCurrent else { return }
+        let revertID = state.lastAutomaticRevert?.id
+        if revertID == nil || revertID == reconciledRevertID {
+            let wasLost = intent.keys.contains { forcedTargets[$0] != nil && state.forcedTargets[$0] == nil }
+            if wasLost { failedFans = [] }
+            if wasLost || unansweredFans.contains(where: { wantsSpeed(for: $0) }) { countLoss() }
+        }
+        reconciledRevertID = revertID
+        forcedTargets = state.forcedTargets
         unansweredFans = []
-        let turnedDown = turnedDownFans.subtracting(queue.compactMap(\.fan))
-        turnedDownFans = []
-        applyIntent(chosen: turnedDown)
+        applyIntent()
     }
 
-    /// The earliest request whose answer tells of a revert settles which choices it ends, even when the
-    /// app can't act on that answer. With nil it is the one already known, or else the next to be named.
-    private func noteRevert(_ revert: AutomaticRevert?, choicesBefore revision: Int) {
-        if let known = unseenRevert, known.revert == nil || revert == nil || known.revert?.id == revert?.id {
-            unseenRevert = (known.revert ?? revert, min(known.choicesBefore, revision))
-        } else {
-            unseenRevert = (revert, revision)
+    /// The first answer in a session establishes a baseline. After that, the first answer that
+    /// tells of each revert ends the choices in force when that request went out.
+    private func actOnRevert(_ revert: AutomaticRevert?, choicesBefore revision: Int, cooled: Bool = false) {
+        defer { hasHeardFromHelper = true }
+        guard let revert, lastSeenRevert.map({ revert.uptime > $0.uptime }) ?? true else { return }
+        lastSeenRevert = revert
+        guard hasHeardFromHelper else { return }
+        let thermal = revert.cause == .thermal
+        stopChoices(through: revision, keepingFullSpeed: thermal,
+                    notice: thermal && cooled ? .cooled : .reverted(reason: revert.reason))
+    }
+
+    private func stopChoices(through revision: Int, keepingFullSpeed: Bool, notice: ControlNotice) {
+        let stopped = intent.filter { index, mode in
+            latestChoiceByFan[index, default: 0] <= revision && !(keepingFullSpeed && isFullSpeed(mode, for: index))
         }
+        guard !stopped.isEmpty else { return }
+        setAside(stopped)
+        persistIntent()
+        self.notice = notice
     }
 
     private func updateFailsafeNotice(_ state: HelperState) {
@@ -1144,6 +1130,7 @@ public final class AppModel {
             if case .target(let fan, _, _) = $0 { return stopped[fan] != nil }
             return false
         }
+        if inFlight == nil, case .target(let fan, _, _) = currentOp, stopped[fan] != nil { currentOp = nil }
         syncApplyingFans()
         // Auto is the safe direction and is never cancelled.
         if intent.isEmpty && pendingPreset != .auto { pendingPreset = nil }
@@ -1188,13 +1175,10 @@ public final class AppModel {
         }
     }
 
-    /// True for a curve that reached full speed before the failsafe set it aside, or will once the
-    /// fans can be read. The helper keeps holding that, and macOS couldn't cool harder.
+    /// A curve already at full speed can keep cooling while the failsafe has it set aside.
     private func coolsFullyWhileSetAside(_ index: Int) -> Bool {
         guard failsafeActive, (suspendedIntent?[index] ?? intent[index])?.isSensorBased == true,
               let held = forcedTargets[index] else { return false }
-        // An unreadable fan is at full speed too: the helper holds nothing slower in the heat.
-        guard latestFans.contains(where: { $0.index == index }) else { return true }
         return isFullSpeed(.custom(rpm: held), for: index)
     }
 
@@ -1206,9 +1190,6 @@ public final class AppModel {
         // update. The curve stays the user's choice, so one that wasn't refused takes over again with
         // the next readings.
         for index in forcedTargets.keys.sorted() where lacksReadings(index) { handBack(index) }
-        // A revert the app knows of may have ended these curves. The snapshot that settles it also
-        // gets them going again.
-        if edited == nil, unseenRevert != nil { return }
         for fan in latestFans {
             guard edited?.contains(fan.index) ?? !failedFans.union(unansweredFans).contains(fan.index),
                   case .sensorBased(let curve) = mode(for: fan.index),
@@ -1626,7 +1607,7 @@ public final class AppModel {
     // MARK: - Control queue
 
     func enqueue(_ op: ControlOp) {
-        guard !isAsleep, !isRemovingHelper else { return }
+        guard !isAsleep, !isQuitting, !isRemovingHelper else { return }
         switch op {
         case .allAuto:
             queue.removeAll()
@@ -1658,8 +1639,8 @@ public final class AppModel {
             }
             // The user's wish for this fan was withdrawn while the write waited its turn (the
             // helper took control back, or the fan went to Auto): never send a stale speed.
-            guard power == powerGeneration, !isAsleep, !isQuitting else { continue }
-            if case .target(let fan, _, _) = op, intent[fan]?.isCustom != true { continue }
+            guard currentOp == op, power == powerGeneration, !isAsleep, !isQuitting, !isRemovingHelper else { continue }
+            if case .target(let fan, _, _) = op, !wantsSpeed(for: fan) || lacksReadings(fan) { continue }
             let revision = choiceRevision
             inFlight = op
             let applied = await execute(op, choicesBefore: revision)
@@ -1709,11 +1690,12 @@ public final class AppModel {
     private func execute(_ op: ControlOp, choicesBefore revision: Int) async -> Bool {
         controlGeneration += 1
         defer { controlGeneration += 1 }
+        let seenID = lastSeenRevert?.id
         do {
             switch op {
             case .target(let fan, let rpm, _):
                 lastTargetSentAt[fan] = config.now()
-                let applied = try await services.control.setTarget(fanIndex: fan, rpm: rpm, lastSeenRevertID: lastSeenRevertID)
+                let applied = try await services.control.setTarget(fanIndex: fan, rpm: rpm, lastSeenRevertID: seenID)
                 hasHeardFromHelper = true
                 forcedTargets[fan] = applied
                 failedFans.remove(fan)
@@ -1731,11 +1713,14 @@ public final class AppModel {
             switch op {
             case .target(let fan, _, _):
                 switch error {
-                // The helper took the fans back first. The snapshot that follows says why.
-                case FanControlError.revertNotSeen:
-                    if !isAsleep && !isQuitting && !isRemovingHelper {
-                        noteRevert(nil, choicesBefore: revision)
-                        turnedDownFans.insert(fan)
+                case FanControlError.revertNotSeen(let revert):
+                    actOnRevert(revert, choicesBefore: revision)
+                    // A poll may already have told us of this revert, before this choice.
+                    // Send the surviving choice once with the new acknowledgement.
+                    if seenID != lastSeenRevert?.id, wantsSpeed(for: fan),
+                       latestChoiceByFan[fan, default: 0] <= revision,
+                       !queue.contains(where: { $0.fan == fan || $0 == .allAuto }) {
+                        enqueue(op)
                     }
                     return false
                 // Lost on the way is not turned down. That snapshot says whether the fan is held,

@@ -268,7 +268,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
         // rated maximum while too hot.
         let isFull = Double(applied) >= range.1.rounded(.down)
         if let revert = locked({ _revert }), revert.refuses(seenID: lastSeenRevertID, atRatedMaximum: isFull) {
-            throw FanControlError.revertNotSeen(revert.reason)
+            throw FanControlError.revertNotSeen(revert)
         }
         if failsafe && !isFull { throw FanControlError.rejected("Too hot") }
         locked { _forced[fanIndex] = applied }
@@ -296,7 +296,9 @@ final class FakeControl: FanControlService, @unchecked Sendable {
                      cause: AutomaticRevert.Cause? = nil, failsafe: Bool = false) {
         locked {
             _forced = [:]
-            _revert = reason.map { AutomaticRevert(id: id, cause: cause ?? (failsafe ? .thermal : .hardware), reason: $0) }
+            if _revert?.id != id || reason == nil {
+                _revert = reason.map { AutomaticRevert(id: id, cause: cause ?? (failsafe ? .thermal : .hardware), reason: $0) }
+            }
             _failsafe = failsafe
         }
     }

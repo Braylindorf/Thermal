@@ -32,10 +32,10 @@ final class RevertAcknowledgmentTests: XCTestCase {
             let seen = try revert(cause)
             smc.hottest = 60
             time.now += 2
-            let reason = try XCTUnwrap(controller.lastRevert?.reason)
+            let revert = try XCTUnwrap(controller.lastRevert)
             for stale in [seen, nil, "unknown"] {
                 XCTAssertThrowsError(try controller.setTarget(0, rpm: 3000, lastSeenRevertID: stale)) {
-                    XCTAssertEqual($0 as? FanControlError, .revertNotSeen(reason))
+                    XCTAssertEqual($0 as? FanControlError, .revertNotSeen(revert))
                 }
             }
             XCTAssertTrue(smc.events.isEmpty)

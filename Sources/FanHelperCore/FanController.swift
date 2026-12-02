@@ -126,7 +126,7 @@ package final class FanController {
                            cancelled: () -> Bool = { false }) throws -> Int {
         func requireSeen(atRatedMaximum: Bool) throws {
             if let lastRevert, lastRevert.refuses(seenID: lastSeenRevertID, atRatedMaximum: atRatedMaximum) {
-                throw FanControlError.revertNotSeen(lastRevert.reason)
+                throw FanControlError.revertNotSeen(lastRevert)
             }
             guard !cleanupPending else {
                 throw FanControlError.rejected("Automatic control has not been confirmed for every fan.")

@@ -121,8 +121,12 @@ actor HelperSession {
         try beginControl()
         defer { outstandingControls -= 1 }
         return try await request(timeout: 12) { proxy, finish in
-            proxy.setFanTarget(index, rpm: rpm, lastSeenRevertID: lastSeenRevertID) { applied, refusal, reason in
-                finish(reason.map { .failure((TargetRefusal(rawValue: refusal) ?? .rejected).error($0)) } ?? .success(applied))
+            proxy.setFanTarget(index, rpm: rpm, lastSeenRevertID: lastSeenRevertID) { data in
+                guard let data, let answer = try? JSONDecoder().decode(TargetReply.self, from: data) else {
+                    finish(.failure(.helperUnreachable("Invalid speed response.")))
+                    return
+                }
+                finish(answer.result)
             }
         }
     }

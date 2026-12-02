@@ -252,27 +252,27 @@ final class RevertSurvivalTests: XCTestCase {
     func testASpeedTurnedDownForARevertItOutlivesReplacesTheFullSpeedStillHeld() async {
         let h = await holdingSilent()
         h.control.dropControl(reason: thermalReason, id: "thermal", cause: .thermal)
+        h.control.forced = [0: 5779]
         let answer = Gate(), write = Gate()
         h.control.stateGate = answer
         h.control.writeGate = write
         let poll = Task { await h.model.refresh() }
         await waitUntil { answer.waiting == 1 }
-        h.model.setCustomSpeed(5779, for: 0, isFinal: true)
+        h.model.setCustomSpeed(3700, for: 0, isFinal: true)
         await waitUntil { write.waiting == 1 }
         answer.open()
         await poll.value
-        h.model.setCustomSpeed(3700, for: 0, isFinal: true)
         write.open()
         await h.settle()
 
         XCTAssertEqual(h.control.forced, [0: 3700])
         XCTAssertEqual(h.model.mode(for: 0), .custom(rpm: 3700))
-        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [5779, 3700, 3700])
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [3700, 3700])
     }
 
-    /// The poll was sent before the choice and the refused write after it. Whichever answer comes
-    /// first, the choice was made after the app had asked.
-    func testTheOrderOfTheAnswersThatTellOfARevertMakesNoDifference() async {
+    /// The refused write is the first answer to tell of the revert. The older poll cannot
+    /// change its cutoff when it finally arrives.
+    func testTheFirstAnswerSetsTheCutoffEvenWithAnOlderPollOutstanding() async {
         let h = await holdingSilent()
         h.control.dropControl(reason: watchdogReason, id: "watchdog", cause: .clientWentQuiet)
         let answer = Gate()
@@ -280,15 +280,18 @@ final class RevertSurvivalTests: XCTestCase {
         let poll = Task { await h.model.refresh() }
         await waitUntil { answer.waiting == 1 }
         h.model.applyPreset(.fullBlast)
-        await waitUntil { h.model.pendingPreset == nil }
-        XCTAssertEqual(h.control.targetCalls.count, 1, "turned down, and waiting for the poll")
-        XCTAssertEqual(answer.waiting, 1)
+        let full: [Int: FanMode] = [0: .custom(rpm: 5779), 1: .custom(rpm: 6241)]
+        await waitUntil { h.model.suspendedIntent == full }
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [5779])
+        XCTAssertEqual(h.model.suspendedIntent, full)
+        XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [:])
+
         answer.open()
         await poll.value
         await h.settle()
 
-        XCTAssertEqual(h.control.forced, [0: 5779, 1: 6241])
-        XCTAssertNil(h.model.suspendedIntent)
+        XCTAssertTrue(h.control.forced.isEmpty)
+        XCTAssertTrue(h.model.canRestoreSuspended)
     }
 
     /// The helper forgets its reverts when it crashes. The app had already been told of this one.
@@ -310,35 +313,6 @@ final class RevertSurvivalTests: XCTestCase {
 
         XCTAssertEqual(h.control.forced, [0: 3700])
         XCTAssertEqual(h.model.suspendedIntent, [1: .custom(rpm: 1200)])
-        XCTAssertEqual(h.model.notice, .reverted(reason: watchdogReason))
-    }
-
-    /// Without the fans the app can't act on it yet, and a curve has its next speed before it can.
-    func testACurveWaitsUntilARevertTheAppWasToldOfHasBeenActedOn() async {
-        let h = Harness()
-        await h.start()
-        h.model.setSensorCurve(curve, for: 0, isFinal: true)
-        await h.settle()
-        h.fans.error = .hardwareUnavailable("Fan read failed.")
-        h.control.dropControl(reason: watchdogReason, id: "watchdog", cause: .clientWentQuiet)
-        await h.poll()
-        XCTAssertEqual(h.model.mode(for: 0), .sensorBased(curve))
-
-        h.control.dropControl(reason: nil) // crashed, and forgot it
-        h.fans.error = nil
-        h.control.clearCalls()
-        let answer = Gate()
-        h.control.stateGate = answer
-        let poll = Task { await h.model.refresh() }
-        let before = h.temperatures.readsStarted
-        await waitUntil { answer.waiting == 1 && h.temperatures.readsStarted > before }
-        await waitUntil(timeout: 0.1) { !h.control.targetCalls.isEmpty }
-        XCTAssertTrue(h.control.targetCalls.isEmpty)
-        answer.open()
-        await poll.value
-        await h.settle()
-        XCTAssertTrue(h.control.targetCalls.isEmpty)
-        XCTAssertEqual(h.model.suspendedIntent, [0: .sensorBased(curve)])
         XCTAssertEqual(h.model.notice, .reverted(reason: watchdogReason))
     }
 

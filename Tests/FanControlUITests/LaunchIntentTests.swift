@@ -48,7 +48,7 @@ final class LaunchIntentTests: XCTestCase {
         }
     }
 
-    func testFailsafeWaitsForFanRangesBeforeClassifyingSavedFullSpeed() async {
+    func testAnActiveFailsafeSetsAsideSavedSpeedsIfNoRangeWasEverRead() async {
         for emptyInventory in [true, false] {
             let store = InMemoryPreferenceStore()
             let fullSpeeds: [Int: FanMode] = [0: .custom(rpm: 5779), 1: .custom(rpm: 6241)]
@@ -58,14 +58,17 @@ final class LaunchIntentTests: XCTestCase {
             else { h.fans.error = .hardwareUnavailable("Fan read failed.") }
             h.control.failsafe = true
             await h.start()
-            XCTAssertEqual(PreferencesCoder(store: store).loadIntent(), fullSpeeds)
-            XCTAssertNil(h.model.suspendedIntent)
+            XCTAssertEqual(PreferencesCoder(store: store).loadIntent(), [:])
+            XCTAssertEqual(h.model.suspendedIntent, fullSpeeds)
 
             h.fans.fans = FakeFans.standard
             h.fans.error = nil
             await h.poll()
+            XCTAssertTrue(h.control.forced.isEmpty)
+            XCTAssertTrue(h.model.canRestoreSuspended)
+            h.model.restoreSuspendedSettings()
+            await h.settle()
             XCTAssertEqual(h.control.forced, [0: 5779, 1: 6241])
-            XCTAssertNil(h.model.notice)
         }
     }
 }
