@@ -83,6 +83,34 @@ final class RevertSurvivalTests: XCTestCase {
         XCTAssertEqual(model.mode(for: 0), .sensorBased(curve))
     }
 
+    func testFailsafeNoticeDismissesOnlyTheMessageForTheSpeedItSetsAside() async {
+        for replaceMessage in [false, true] {
+            let h = Harness()
+            await h.start()
+            let snapshot = Gate()
+            h.control.stateGate = snapshot
+            h.control.failsafe = true
+            h.control.targetError = .rejected(thermalReason)
+            h.model.setCustomSpeed(3250, for: 0, isFinal: true)
+            await waitUntil { snapshot.waiting == 1 }
+            XCTAssertEqual(h.model.message?.text, thermalReason)
+            // A separate action can put up a message while the helper is answering.
+            if replaceMessage { h.model.show("Couldn't change Launch at Login.", kind: .error) }
+            let remainingMessage = replaceMessage ? h.model.message : nil
+
+            snapshot.open()
+            await h.settle()
+            XCTAssertEqual(h.model.notice, .failsafe(hottestCelsius: 70))
+            XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 3250)])
+            XCTAssertEqual(h.model.message, remainingMessage)
+
+            h.control.failsafe = false
+            await h.poll()
+            XCTAssertEqual(h.model.notice, .cooled)
+            XCTAssertEqual(h.model.message, remainingMessage)
+        }
+    }
+
     func testFullBlastSurvivesAThermalRevertThatCooledBeforeTheAnswer() async {
         let h = await holdingSilent()
         h.control.dropControl(reason: thermalReason, id: "thermal", cause: .thermal)

@@ -330,6 +330,7 @@ public final class AppModel {
     /// Fans whose speeds were set aside without being erased from the saved ones.
     @ObservationIgnored private var stillSaved: Set<Int> = []
     @ObservationIgnored private var messageTask: Task<Void, Never>?
+    @ObservationIgnored private var rejectedTargetMessage: (id: UUID, fan: Int, revision: Int)?
 
     // Control queue: every helper write goes through one serial queue so writes never race.
     enum ControlOp: Equatable {
@@ -1157,6 +1158,11 @@ public final class AppModel {
             latestChoiceByFan[index, default: 0] <= revision && !(keepingFullSpeed && isFullSpeed(mode, for: index))
         }
         guard !stopped.isEmpty else { return false }
+        if case .failsafe = notice, let rejection = rejectedTargetMessage,
+           message?.id == rejection.id, stopped[rejection.fan] != nil,
+           latestChoiceByFan[rejection.fan, default: 0] <= rejection.revision {
+            dismissMessage()
+        }
         setAside(stopped)
         persistIntent()
         self.notice = notice
@@ -1834,6 +1840,9 @@ public final class AppModel {
             case .allAuto: failedHandBacks.formUnion(forcedTargets.keys)
             }
             show(Self.describe(error), kind: .error)
+            if case .target(let fan, _, _) = op, case FanControlError.rejected = error, let message {
+                rejectedTargetMessage = (message.id, fan, revision)
+            }
             return false
         }
     }
