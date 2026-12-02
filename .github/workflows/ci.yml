@@ -24,5 +24,8 @@ jobs:
       - name: Test app installer
         run: bash scripts/test-install-app.sh
 
+      - name: Test release packaging
+        run: bash scripts/test-release-architecture.sh
+
       - name: Build and verify Thermal.app bundle
         run: scripts/build-app.sh

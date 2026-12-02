@@ -46,7 +46,7 @@ Usage: build-app.sh [options]
 Options:
   --output-dir <dir>       Destination for the app bundle (default: <project>/build)
   --scratch-path <dir>     SwiftPM scratch path (default: <project>/.build-release)
-  --from-binaries <dir>    Assemble from already-built binaries in <dir> (alias: --binaries-dir)
+  --from-binaries <dir>    Assemble from already-built binaries in <dir>
   --app-binary <path>      Path to prebuilt Thermal binary
   --helper-binary <path>   Path to prebuilt FanControlHelper binary
   -h, --help               Show this help message
@@ -65,8 +65,8 @@ while [[ $# -gt 0 ]]; do
             SCRATCH_PATH="$2"
             shift 2
             ;;
-        --from-binaries|--binaries-dir)
-            [[ $# -ge 2 ]] || die "$1 requires an argument"
+        --from-binaries)
+            [[ $# -ge 2 ]] || die "--from-binaries requires an argument"
             BINARIES_DIR="$2"
             shift 2
             ;;
