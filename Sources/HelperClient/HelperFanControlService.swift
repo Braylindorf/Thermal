@@ -2,7 +2,7 @@ import Foundation
 import FanControlCore
 
 public final class HelperFanControlService: FanControlService {
-    private let client = HelperSession()
+    private let client = HelperSession(environment: .live)
 
     public init() {}
 
@@ -18,18 +18,44 @@ public final class HelperFanControlService: FanControlService {
     public func disconnectIfIdle() async { await client.disconnectIfIdle() }
 }
 
-private actor HelperSession {
+/// What a session touches outside this process, so tests can stand in for the installed
+/// helper, the two files and the administrator prompt.
+struct HelperEnvironment: Sendable {
+    var installedFiles: @Sendable () -> (helper: Bool, plist: Bool)
+    var connect: @Sendable () -> NSXPCConnection
+    var uninstall: @Sendable () throws -> Void
+    /// How long a request may take, unless it is known to need longer.
+    var timeout: TimeInterval
+
+    static let live = HelperEnvironment(
+        installedFiles: {
+            let files = FileManager.default
+            return (files.fileExists(atPath: FanControlIdentifiers.helperInstallPath),
+                    files.fileExists(atPath: FanControlIdentifiers.helperPlistPath))
+        },
+        connect: {
+            NSXPCConnection(machServiceName: FanControlIdentifiers.helperMachServiceName, options: .privileged)
+        },
+        uninstall: { try HelperInstallation.uninstall() },
+        timeout: 4
+    )
+}
+
+actor HelperSession {
+    private let environment: HelperEnvironment
     private var connection: (link: NSXPCConnection, id: UUID)?
     private var changingInstallation = false
     private var outstandingControls = 0
+    /// Every request awaiting its answer, reads included: closing the connection cuts them off.
+    private var outstandingRequests = 0
+    /// An idle disconnect is waiting for the last of them.
+    private var disconnectOwed = false
+
+    init(environment: HelperEnvironment) { self.environment = environment }
 
     deinit { connection?.link.invalidate() }
 
-    private var installedFiles: (helper: Bool, plist: Bool) {
-        let files = FileManager.default
-        return (files.fileExists(atPath: FanControlIdentifiers.helperInstallPath),
-                files.fileExists(atPath: FanControlIdentifiers.helperPlistPath))
-    }
+    private var installedFiles: (helper: Bool, plist: Bool) { environment.installedFiles() }
 
     private var installed: Bool {
         let files = installedFiles
@@ -77,7 +103,24 @@ private actor HelperSession {
     }
 
     func disconnectIfIdle() {
-        guard !changingInstallation, outstandingControls == 0 else { return }
+        guard !changingInstallation else { return }
+        guard outstandingRequests == 0 else {
+            disconnectOwed = true
+            return
+        }
+        resetConnection()
+    }
+
+    private func beginRequest() {
+        outstandingRequests += 1
+        // Whoever asked for the disconnect did so before this request was wanted.
+        disconnectOwed = false
+    }
+
+    private func endRequest() {
+        outstandingRequests -= 1
+        guard disconnectOwed, outstandingRequests == 0, !changingInstallation else { return }
+        disconnectOwed = false
         resetConnection()
     }
 
@@ -128,7 +171,8 @@ private actor HelperSession {
                 guard case .helperUnreachable = error else { throw error }
             }
         }
-        try await Task.detached(priority: .userInitiated) { try HelperInstallation.uninstall() }.value
+        let removeFiles = environment.uninstall
+        try await Task.detached(priority: .userInitiated) { try removeFiles() }.value
         resetConnection()
         let remaining = installedFiles
         guard !remaining.helper, !remaining.plist else {
@@ -141,6 +185,7 @@ private actor HelperSession {
             throw FanControlError.installFailed("A helper installation change is already in progress.")
         }
         changingInstallation = true
+        disconnectOwed = false
     }
 
     private func waitForControls() async throws {
@@ -163,7 +208,7 @@ private actor HelperSession {
         }
     }
 
-    private func fetchState(timeout: TimeInterval = 4) async throws -> HelperState {
+    private func fetchState(timeout: TimeInterval? = nil) async throws -> HelperState {
         try await request(timeout: timeout) { proxy, finish in
             proxy.getState { data in
                 guard let data, let state = try? JSONDecoder().decode(HelperState.self, from: data) else {
@@ -183,7 +228,7 @@ private actor HelperSession {
     private func liveConnection() -> (link: NSXPCConnection, id: UUID) {
         if let connection { return connection }
 
-        let new = NSXPCConnection(machServiceName: FanControlIdentifiers.helperMachServiceName, options: .privileged)
+        let new = environment.connect()
         new.remoteObjectInterface = NSXPCInterface(with: FanHelperXPCProtocol.self)
         let id = UUID()
         let onLoss: @Sendable () -> Void = { [weak self] in
@@ -207,9 +252,12 @@ private actor HelperSession {
     }
 
     private func request<T>(
-        timeout: TimeInterval = 4,
+        timeout: TimeInterval? = nil,
         _ send: (any FanHelperXPCProtocol, @escaping (Result<T, FanControlError>) -> Void) -> Void
     ) async throws -> T {
+        beginRequest()
+        defer { endRequest() }
+        let timeout = timeout ?? environment.timeout
         let (link, id) = liveConnection()
         do {
             return try await withCheckedThrowingContinuation { continuation in
