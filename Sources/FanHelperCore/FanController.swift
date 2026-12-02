@@ -30,7 +30,8 @@ package final class FanController {
     // any fan below its rated maximum. Full speed is always allowed: it is the most
     // cooling the hardware can give, so overriding it could only make things worse.
     private var thermalFailsafe = false
-    private var revertCount: UInt64 = 0
+    private var revertCount = 0
+    private var thermalRevertCount = 0
     private var revertReason: String?
     private var lastAutomaticRevertID: String?
 
@@ -57,9 +58,7 @@ package final class FanController {
 
     package func tick() {
         if cleanupPending { completePendingCleanup() }
-        if !targets.isEmpty && clock() - lastCall >= FanSafetyLimits.watchdogTimeout {
-            automaticRevert("Client heartbeat timed out.")
-        }
+        expireLease()
         if !targets.isEmpty || thermalFailsafe {
             _ = checkTemperature(fresh: false)
             _ = confirmedTargets()
@@ -78,18 +77,28 @@ package final class FanController {
     }
 
     package func setTarget(_ index: Int, rpm: Int, cancelled: () -> Bool = { false }) throws -> Int {
-        let revertsAtEntry = revertCount
+        let revertsAtEntry = (all: revertCount, thermal: thermalRevertCount)
+        // A revert during this request ends it: the caller doesn't know its fans were handed
+        // back. Full speed after a thermal revert is the exception, being the most cooling
+        // there is and exactly what a user reaches for when the Mac gets hot.
+        func requireNoRevert(allowingThermal: Bool) throws {
+            let reverts = revertCount - revertsAtEntry.all
+            let allowed = allowingThermal ? thermalRevertCount - revertsAtEntry.thermal : 0
+            guard reverts == allowed else {
+                throw FanControlError.rejected(revertReason ?? "Fan control was returned to macOS.")
+            }
+            guard !cleanupPending else {
+                throw FanControlError.rejected("Automatic control has not been confirmed for every fan.")
+            }
+        }
         heartbeat()
         guard !cancelled() else { throw FanControlError.rejected("The control request ended.") }
-        try requireNoRevert(since: revertsAtEntry)
-        guard !cleanupPending else {
-            throw FanControlError.rejected("Automatic control has not been confirmed for every fan.")
-        }
+        try requireNoRevert(allowingThermal: true)
         try validateIndex(index)
         // Confirm previous targets before any further write. Never reassert
         // manual mode automatically if macOS reclaimed it.
         _ = confirmedTargets(fresh: true)
-        try requireNoRevert(since: revertsAtEntry)
+        try requireNoRevert(allowingThermal: true)
         let range = try hardware.ratedRange(index)
         guard let rated = FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max) else {
             throw FanControlError.rejected("Fan \(index + 1) has an unusable rated speed range.")
@@ -97,7 +106,7 @@ package final class FanController {
         let applied = min(max(rpm, rated.lowerBound), rated.upperBound)
         let belowMaximum = applied < rated.upperBound
         let thermalRefusal = checkTemperature(fresh: true)
-        try requireNoRevert(since: revertsAtEntry)
+        try requireNoRevert(allowingThermal: !belowMaximum)
         if let reason = thermalRefusal, belowMaximum {
             throw FanControlError.rejected(reason)
         }
@@ -122,7 +131,8 @@ package final class FanController {
 
     package func setAuto(_ index: Int) throws {
         heartbeat()
-        try validateIndex(index)
+        // A held fan was validated when it was taken; an unreadable FNum must not keep it.
+        if targets[index] == nil { try validateIndex(index) }
         targetConfirmation = nil
         do {
             _ = try hardware.setAuto(index)
@@ -141,17 +151,17 @@ package final class FanController {
 
     private func heartbeat() {
         // A late call cannot extend an already expired lease.
-        if !targets.isEmpty && clock() - lastCall >= FanSafetyLimits.watchdogTimeout {
-            automaticRevert("Client heartbeat timed out.")
-        }
+        expireLease()
         if !targets.isEmpty { _ = checkTemperature(fresh: false) }
         lastCall = clock()
     }
 
-    private func requireNoRevert(since previousCount: UInt64) throws {
-        guard revertCount == previousCount else {
-            throw FanControlError.rejected(revertReason ?? "Fan control was returned to macOS.")
-        }
+    private func expireLease() {
+        // A pending cleanup is already handing these fans back. Reporting it again as a
+        // timeout would make an ordinary disconnect look like a safety event to the next client.
+        guard !cleanupPending, !targets.isEmpty,
+              clock() - lastCall >= FanSafetyLimits.watchdogTimeout else { return }
+        automaticRevert("Client heartbeat timed out.")
     }
 
     private func validateIndex(_ index: Int) throws {
@@ -175,6 +185,7 @@ package final class FanController {
                 thermalFailsafe = true
             }
             if thermalFailsafe && holdsFanBelowMaximum, revertOnTrip {
+                thermalRevertCount += 1
                 automaticRevert(temperatureRefusal)
             }
         }

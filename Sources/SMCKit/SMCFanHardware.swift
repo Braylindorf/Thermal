@@ -15,9 +15,12 @@ package final class SMCFanHardware {
     private var discoveredTemperatureKeys: Set<String> = []
     private var missingKeyIndices: [Int]?
     private var nextEnumerationScan = 1
+    private var quickEnumerationRetries = 3
     private var implausibleStreak: [String: Int] = [:]
     private var dormantTemperatureKeys: Set<String> = []
     private var thermalScanCount = 0
+    /// Fans whose manual mode was requested and not yet answered with a confirmed Auto write.
+    private var manualRequested: Set<Int> = []
 
     /// Number of consecutive implausible reads before a sensor key is moved off the 2-second
     /// hot scan list into the periodic recheck bucket.
@@ -39,7 +42,19 @@ package final class SMCFanHardware {
         self.pause = pause
     }
 
-    package func count() throws -> Int { try fanCount(read: readRegister) }
+    package func count() throws -> Int {
+        let count = try fanCount(read: readRegister)
+        // A fan under manual control disproves "no fans": one false miss on FNum must not let
+        // the helper leave it behind.
+        if count == 0 {
+            for key in Self.modeKeys(0) {
+                if let mode = try readRegister(key), Self.isByte(mode), !Self.automatic(mode) {
+                    throw FanControlError.hardwareUnavailable("The SMC reports no fans but one is under manual control.")
+                }
+            }
+        }
+        return count
+    }
 
     package func ratedRange(_ index: Int) throws -> (min: Double, max: Double) {
         try (requiredNumber(reader, "F\(index)Mn"), requiredNumber(reader, "F\(index)Mx"))
@@ -101,10 +116,20 @@ package final class SMCFanHardware {
             throw FanControlError.rejected("Invalid fan index \(index).")
         }
         let original = try mode(index)
-        if Self.automatic(original) { return false }
-        try writeRegister(original, [0])
+        let readsAutomatic = Self.automatic(original)
+        // On M1/M2 an accepted manual request can take a moment to read back, so a fan that was
+        // asked for manual mode gets an explicit Auto even when it already reads as Auto.
+        if readsAutomatic && !manualRequested.contains(index) { return false }
+        do {
+            try writeRegister(original, [0])
+        } catch SMCIOError.firmware(let code) where readsAutomatic && (code == 0x82 || code == 0x85) {
+            // M3/M4/M5 firmware blocks mode writes while macOS holds the fan, which is the goal.
+        }
         for attempt in 0...5 {
-            if try Self.automatic(mode(index)) { return true }
+            if try Self.automatic(mode(index)) {
+                manualRequested.remove(index)
+                return true
+            }
             if attempt < 5 { pause(0.05) }
         }
         throw FanControlError.rejected("The SMC did not confirm automatic mode for fan \(index + 1).")
@@ -156,11 +181,15 @@ package final class SMCFanHardware {
     }
 
     private func discoverTemperatureKeys() {
-        if missingKeyIndices?.isEmpty != true, thermalScanCount >= nextEnumerationScan {
-            // Retry a transient miss on the next pass, then spread out retries for
-            // unreadable indices while continuing to scan the keys already discovered.
-            nextEnumerationScan = thermalScanCount + (thermalScanCount == 1 ? 1 : Self.enumerationRetryInterval)
+        // With no sensors at all the failsafe refuses manual control, so keep looking every scan.
+        if missingKeyIndices?.isEmpty != true,
+           temperatureKeys.isEmpty || thermalScanCount >= nextEnumerationScan {
             if let result = enumerateKeys(missingKeyIndices) {
+                // Retry transient misses on the next passes, then spread out retries for
+                // unreadable indices while continuing to scan the keys already discovered.
+                quickEnumerationRetries -= 1
+                nextEnumerationScan = thermalScanCount
+                    + (quickEnumerationRetries > 0 ? 1 : Self.enumerationRetryInterval)
                 missingKeyIndices = result.missing
                 for key in result.keys where key.utf8.count == 4 && key.hasPrefix("T") {
                     if discoveredTemperatureKeys.insert(key).inserted {
@@ -172,7 +201,11 @@ package final class SMCFanHardware {
         var retry: [String] = []
         for key in unclassifiedTemperatureKeys {
             do {
-                let type = try keyDataType(key)
+                // The SMC listed this key, so "not found" is as transient as an error.
+                guard let type = try keyDataType(key) else {
+                    retry.append(key)
+                    continue
+                }
                 if type == "flt " || type == "sp78" { temperatureKeys.append(key) }
             } catch {
                 // Retry transient metadata failures at the next thermal check.
@@ -189,14 +222,16 @@ package final class SMCFanHardware {
     }
 
     private func mode(_ index: Int) throws -> SMCValue {
-        let upper = "F\(index)Md"
-        let lower = "F\(index)md"
-        let allLower = "f\(index)md"
-        guard let register = try readRegister(upper) ?? readRegister(lower) ?? readRegister(allLower),
+        let keys = Self.modeKeys(index)
+        guard let register = try readRegister(keys[0]) ?? readRegister(keys[1]) ?? readRegister(keys[2]),
               Self.isByte(register), [0, 1, 2, 3].contains(register.bytes[0]) else {
-            throw FanControlError.hardwareUnavailable("Missing or unsupported SMC mode register \(upper)/\(lower).")
+            throw FanControlError.hardwareUnavailable("Missing or unsupported SMC mode register \(keys[0])/\(keys[1]).")
         }
         return register
+    }
+
+    private static func modeKeys(_ index: Int) -> [String] {
+        ["F\(index)Md", "F\(index)md", "f\(index)md"]
     }
 
     private func unlockRegister() throws -> SMCValue? {
@@ -209,6 +244,7 @@ package final class SMCFanHardware {
 
     private func enterManual(_ mode: SMCValue, index: Int, checkSafety: () throws -> Void) throws {
         var blockedByFirmware = false
+        manualRequested.insert(index)
         do {
             try writeRegister(mode, [1])
             // Without an Ftst register there is no secondary unlock path: return immediately

@@ -10,6 +10,10 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
         case missing
     }
 
+    /// Keys whose absence the helper treats as "nothing to recover". One false "not found"
+    /// must not settle that, so their absence is never remembered.
+    private static let recoveryKeys: Set<String> = ["FNum", "Ftst"]
+
     private let connection: io_connect_t
     private let exchange: Exchange
     private let lock = NSLock()
@@ -50,31 +54,37 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
     private func readRegister(_ key: String) throws -> SMCValue? {
         try lock.withLock {
             guard let code = Self.fourCC(key),
-                  case let .available(size, dataType) = try keyInfo(code, key) else { return nil }
+                  case let .available(size, dataType) =
+                    try keyInfo(code, key, recheckingMissing: Self.recoveryKeys.contains(key)) else { return nil }
             do {
                 let value = try request(.read, key: code, size: size)
                 return SMCValue(key: key, dataType: dataType,
                                 bytes: Array(value[Offset.bytes..<(Offset.bytes + Int(size))]))
-            // Only missing metadata can establish that FNum is absent. If a known
-            // FNum fails to read, the helper must treat the fan census as unknown.
-            } catch SMCIOError.firmware(0x84) where key != "FNum",
-                    SMCIOError.transport(kIOReturnNotFound) where key != "FNum" {
+            // Only missing metadata can establish that a recovery key is absent. If a known
+            // one fails to read, the helper must treat its value as unknown.
+            } catch SMCIOError.firmware(0x84) where !Self.recoveryKeys.contains(key),
+                    SMCIOError.transport(kIOReturnNotFound) where !Self.recoveryKeys.contains(key) {
                 return nil
             }
         }
     }
 
+    /// For keys the SMC itself listed, so a remembered miss is always asked about again.
     private func keyDataType(_ key: String) throws -> String? {
         try lock.withLock {
             guard let code = Self.fourCC(key),
-                  case let .available(_, dataType) = try keyInfo(code, key) else { return nil }
+                  case let .available(_, dataType) = try keyInfo(code, key, recheckingMissing: true) else { return nil }
             return dataType
         }
     }
 
     /// The key table and its metadata are stable for this connection. Call with the lock held.
-    private func keyInfo(_ code: UInt32, _ key: String) throws -> KeyInfo {
-        if let known = keyInfoCache[code] { return known }
+    private func keyInfo(_ code: UInt32, _ key: String, recheckingMissing: Bool) throws -> KeyInfo {
+        switch keyInfoCache[code] {
+        case .available(let size, let dataType)?: return .available(size: size, dataType: dataType)
+        case .missing? where !recheckingMissing: return .missing
+        default: break
+        }
         let info: [UInt8]
         do {
             info = try request(.keyInfo, key: code)
@@ -89,9 +99,9 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
         return entry
     }
 
-    package func fanHardware() -> SMCFanHardware {
+    package func fanHardware(pause: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) -> SMCFanHardware {
         SMCFanHardware(reader: self, enumerateKeys: enumerateKeys, keyDataType: keyDataType, readRegister: readRegister,
-                       writeRegister: writeFanRegister)
+                       writeRegister: writeFanRegister, pause: pause)
     }
 
     public func allKeys() -> [String] {

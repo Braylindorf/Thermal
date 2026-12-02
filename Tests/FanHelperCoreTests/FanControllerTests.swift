@@ -139,19 +139,31 @@ final class FanControllerTests: XCTestCase {
         }
     }
 
-    func testRegressionTargetRequestCannotReenterManualAfterThermalRevert() throws {
+    func testOnlyFullSpeedContinuesAfterItsOwnRequestTripsTheFailsafe() throws {
         for elapsed in [1.0, 2.0] {
             let (controller, smc, clock) = fixture()
             _ = try controller.setTarget(0, rpm: 3200)
             smc.hottest = FanSafetyLimits.thermalFailsafeCelsius
             clock.now = elapsed
-
-            // A request for full speed must still stop if that request reverted the old hold.
-            XCTAssertThrowsError(try controller.setTarget(1, rpm: Int.max))
-            XCTAssertTrue(smc.targets.isEmpty)
-            XCTAssertFalse(smc.events.contains("hold 1 6241"))
             XCTAssertEqual(try controller.setTarget(1, rpm: Int.max), 6241)
+            XCTAssertEqual(smc.targets, [1: 6241], "The fan held below full speed stays with macOS.")
         }
+
+        // Even if the next reading is cool again, the request that tripped it can't hold a lower speed.
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 3200)
+        smc.nextHottest = [FanSafetyLimits.thermalFailsafeCelsius]
+        clock.now = 2
+        XCTAssertThrowsError(try controller.setTarget(1, rpm: 3000))
+        XCTAssertTrue(smc.targets.isEmpty)
+
+        // Full speed has to wait too while the handback itself is unconfirmed.
+        _ = try controller.setTarget(0, rpm: 3200)
+        smc.hottest = FanSafetyLimits.thermalFailsafeCelsius
+        smc.failAuto = [0]
+        clock.now = 4
+        XCTAssertThrowsError(try controller.setTarget(1, rpm: Int.max))
+        XCTAssertNil(smc.targets[1])
     }
 
     func testRegressionRecoveryAttemptsOmittedFansUntilEachIsConfirmedAuto() throws {
@@ -500,6 +512,7 @@ private final class FakeHardware: FanHardware {
     var targets: [Int: Int] = [:]
     var ranges: [(min: Double, max: Double)] = [(1200, 5779), (1200, 6241)]
     var hottest: Double? = 65
+    var nextHottest: [Double] = []
     var unlocked = false
     var failRange = false
     var failCount = false
@@ -553,6 +566,7 @@ private final class FakeHardware: FanHardware {
     }
 
     func hottestTemperature() -> (key: String, celsius: Double)? {
-        hottest.map { ("Tp01", $0) }
+        if !nextHottest.isEmpty { return ("Tp01", nextHottest.removeFirst()) }
+        return hottest.map { ("Tp01", $0) }
     }
 }
