@@ -209,8 +209,11 @@ final class DemoMachine: @unchecked Sendable {
             guard let i = fans.firstIndex(where: { $0.index == fanIndex }) else {
                 throw FanControlError.rejected("There's no fan number \(fanIndex).")
             }
-            let applied = Int(min(max(Double(rpm), fans[i].minRPM), fans[i].maxRPM).rounded())
-            guard !failsafeActive || Double(applied) >= fans[i].maxRPM.rounded(.down) else {
+            guard let range = FanSafetyLimits.wholeRPMRange(min: fans[i].minRPM, max: fans[i].maxRPM) else {
+                throw FanControlError.rejected("\(fans[i].name) has an unusable rated speed range.")
+            }
+            let applied = min(max(rpm, range.lowerBound), range.upperBound)
+            guard !failsafeActive || applied >= range.upperBound else {
                 throw FanControlError.rejected("Your Mac is too hot to hold a fan below full speed. Lower speeds come back once it cools below \(Int(FanSafetyLimits.thermalResumeCelsius)) °C.")
             }
             fans[i].forcedTarget = applied

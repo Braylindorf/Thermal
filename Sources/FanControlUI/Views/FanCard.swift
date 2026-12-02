@@ -111,11 +111,7 @@ struct FanCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var mode: FanMode { model.mode(for: fan.index) }
-    private var applied: Int? { model.appliedRPM(for: fan.index) }
-    /// A change for this fan hasn't been answered by the helper yet, so neither "Holding" the
-    /// old speed nor "Auto" would be true.
-    private var isApplying: Bool { model.isApplying(fan.index) }
-    private var isResting: Bool { fan.currentRPM < 100 && !mode.isCustom }
+    private var status: FanStatus { model.status(for: fan) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -143,7 +139,7 @@ struct FanCard: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(fan.name) speed")
-            .accessibilityValue("\(Format.rpm(fan.currentRPM)) rpm, \(statusSpoken)")
+            .accessibilityValue("\(Format.rpm(fan.currentRPM)) rpm, \(status.spoken)")
 
             ZStack {
                 if case .sensorBased(let curve) = mode, model.controlAvailable, fan.hasValidRange {
@@ -208,47 +204,19 @@ struct FanCard: View {
         return "Auto lets macOS decide. Fixed holds one speed. Curve scales speed with a temperature sensor."
     }
 
-    @ViewBuilder private var statusText: some View {
+    private var statusText: some View {
         Group {
-            if isApplying {
-                Text("Applying…")
-            } else if case .sensorBased(let curve) = mode {
-                if let applied {
-                    Label("Curve · \(Format.rpm(applied))", systemImage: "chart.line.uptrend.xyaxis")
-                        .labelStyle(TightLabel())
-                } else {
-                    Text("\(curve.sensor.displayName) curve")
-                }
-            } else if mode.isFixed {
-                if let applied {
-                    Label("Holding \(Format.rpm(applied))", systemImage: "lock.fill")
-                        .labelStyle(TightLabel())
-                } else {
-                    Text("Applying…")
-                }
-            } else if isResting {
-                Text("Resting")
+            if let symbol = status.symbol {
+                Label(status.text, systemImage: symbol).labelStyle(TightLabel())
             } else {
-                Text("Auto")
+                Text(status.text)
             }
         }
         .font(.caption)
         .foregroundStyle(.supporting)
         .monospacedDigit()
         .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .trailing)))
-        .animation(reduceMotion ? nil : Motion.control, value: statusSpoken)
-    }
-
-    private var statusSpoken: String {
-        if isApplying { return mode.isCustom ? "applying custom speed" : "returning to automatic" }
-        if case .sensorBased(let curve) = mode {
-            return applied.map { "\(curve.sensor.displayName) curve, targeting \(Format.rpm($0)) rpm" }
-                ?? "\(curve.sensor.displayName) curve"
-        }
-        if mode.isFixed {
-            return applied.map { "held at \(Format.rpm($0)) rpm" } ?? "applying custom speed"
-        }
-        return isResting ? "resting, macOS has stopped it while cool" : "automatic"
+        .animation(reduceMotion ? nil : Motion.control, value: status)
     }
 }
 

@@ -83,9 +83,14 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var _forced: [Int: Int] = [:]
     private var _failsafe = false
     private var _reason: String?
+    private var _revertID: String?
     private var _statusOverride: HelperStatus?
     private var _installError: FanControlError?
     private var _targetError: FanControlError?
+    private var _autoError: FanControlError?
+    private var _readbackOffset = 0
+    private var _outstandingReads = 0
+    private var _cutOffReads = 0
     var ranges: [Int: (Double, Double)] = [0: (1200, 5779), 1: (1200, 6241)]
     var writeDelayNanoseconds: UInt64 = 1_000_000
     var stateDelayNanoseconds: UInt64 = 0
@@ -104,6 +109,12 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     var installError: FanControlError? { get { locked { _installError } } set { locked { _installError = newValue } } }
     var targetError: FanControlError? { get { locked { _targetError } } set { locked { _targetError = newValue } } }
 
+    var autoError: FanControlError? { get { locked { _autoError } } set { locked { _autoError = newValue } } }
+    /// Added to every held speed `state()` reports: firmware may read back 1 rpm off.
+    var readbackOffset: Int { get { locked { _readbackOffset } } set { locked { _readbackOffset = newValue } } }
+    /// State reads that were still waiting for an answer when the app let the helper go.
+    var cutOffReads: Int { locked { _cutOffReads } }
+
     func clearCalls() { locked { _calls = []; _disconnectCount = 0 } }
     func count(_ call: Call) -> Int { calls.filter { $0 == call }.count }
     var stateCallCount: Int { calls.filter { $0 == .state }.count }
@@ -115,8 +126,9 @@ final class FakeControl: FanControlService, @unchecked Sendable {
 
     private var currentState: HelperState {
         locked {
-            HelperState(helperVersion: "1.0.0", protocolVersion: 1, forcedTargets: _forced,
-                        thermalFailsafeActive: _failsafe, hottestCelsius: 70, lastAutomaticRevertReason: _reason)
+            HelperState(helperVersion: "1.0.0", protocolVersion: 1, forcedTargets: _forced.mapValues { $0 + _readbackOffset },
+                        thermalFailsafeActive: _failsafe, hottestCelsius: 70, lastAutomaticRevertReason: _reason,
+                        lastAutomaticRevertID: _revertID)
         }
     }
 
@@ -141,6 +153,8 @@ final class FakeControl: FanControlService, @unchecked Sendable {
 
     func state() async throws -> HelperState {
         record(.state)
+        locked { _outstandingReads += 1 }
+        defer { locked { _outstandingReads -= 1 } }
         if stateDelayNanoseconds > 0 { try? await Task.sleep(nanoseconds: stateDelayNanoseconds) }
         guard installed else { throw FanControlError.helperNotInstalled }
         return currentState
@@ -149,6 +163,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     func setAuto(fanIndex: Int) async throws {
         record(.setAuto(fanIndex))
         try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
+        if let error = autoError { throw error }
         locked { _forced[fanIndex] = nil }
     }
 
@@ -157,7 +172,9 @@ final class FakeControl: FanControlService, @unchecked Sendable {
         try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
         if let error = targetError { throw error }
         let range = ranges[fanIndex] ?? (0, 10_000)
-        let applied = Int(min(max(Double(rpm), range.0), range.1).rounded())
+        // Like the real helper: whole speeds inside the rated range only.
+        guard let whole = FanSafetyLimits.wholeRPMRange(min: range.0, max: range.1) else { throw FanControlError.rejected("Bad range") }
+        let applied = min(max(rpm, whole.lowerBound), whole.upperBound)
         // Like the real helper: while too hot, only a fan's rated maximum is accepted.
         if failsafe && Double(applied) < range.1.rounded(.down) { throw FanControlError.rejected("Too hot") }
         locked { _forced[fanIndex] = applied }
@@ -171,14 +188,18 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     }
 
     func disconnectIfIdle() async {
-        locked { _disconnectCount += 1 }
+        locked {
+            _disconnectCount += 1
+            _cutOffReads += _outstandingReads
+        }
     }
 
     /// The helper restarts (or reverts) behind the app's back.
-    func dropControl(reason: String?, failsafe: Bool = false) {
+    func dropControl(reason: String?, id: String? = nil, failsafe: Bool = false) {
         locked {
             _forced = [:]
             _reason = reason
+            _revertID = id
             _failsafe = failsafe
         }
     }

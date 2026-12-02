@@ -168,6 +168,8 @@ public final class AppModel {
     @ObservationIgnored public private(set) var latestTemperatures: [TemperatureReading] = []
     /// False when `latestTemperatures` came from a well-known-only read.
     @ObservationIgnored private var latestTemperaturesAreComplete = false
+    /// False until a temperature read has finished, when having no readings means nothing yet.
+    @ObservationIgnored private var hasReadTemperatures = false
     /// nil until the first check completes.
     public private(set) var helperStatus: HelperStatus? {
         didSet {
@@ -191,13 +193,23 @@ public final class AppModel {
     // MARK: What the user wants
 
     public private(set) var intent: [Int: FanMode] = [:] {
-        didSet { if intent != oldValue { pollCadenceMayHaveChanged() } }
+        didSet {
+            guard intent != oldValue else { return }
+            let stillFailed = failedFans.filter { intent[$0]?.isCustom == true }
+            if stillFailed != failedFans { failedFans = stillFailed }
+            pollCadenceMayHaveChanged()
+        }
     }
     /// The preset the user just picked, from the click until the helper has answered for every
     /// fan. The picker shows it as "applying"; only `activePreset` ever means "applied".
     public private(set) var pendingPreset: FanPreset?
     /// Fans with a write queued or on its way to the helper.
     public private(set) var applyingFans: Set<Int> = []
+    /// Fans whose last speed write failed. The app sends them nothing more on its own (the next
+    /// reading would only send the same request again) until the user changes or re-applies
+    /// something for that fan, or there is reason to think the answer is different now: the
+    /// helper has come back, or the Mac has slept.
+    public private(set) var failedFans: Set<Int> = []
     /// Intent set aside when the helper took control back; offered for restore.
     public private(set) var suspendedIntent: [Int: FanMode]?
     public private(set) var notice: ControlNotice?
@@ -251,6 +263,11 @@ public final class AppModel {
     /// The interval the poll loop is sleeping through right now (nil while it isn't sleeping).
     @ObservationIgnored private var loopInterval: TimeInterval?
     @ObservationIgnored private var lastSeenRevertReason: String?
+    /// The helper came back after being away while some fans' last write had failed.
+    @ObservationIgnored private var failedFansDeserveARetry = false
+    /// Fans whose hand-back to macOS just failed: the reading that follows leaves them to the
+    /// next poll, so a hand-back that keeps failing is retried at that pace and not in a loop.
+    @ObservationIgnored private var failedHandBacks: Set<Int> = []
     @ObservationIgnored private var reapplyTimes: [Date] = []
     @ObservationIgnored private var messageTask: Task<Void, Never>?
 
@@ -386,6 +403,25 @@ public final class AppModel {
     /// True while a change for this fan is queued or with the helper, so the speed shown as
     /// held may be about to change.
     public func isApplying(_ fanIndex: Int) -> Bool { applyingFans.contains(fanIndex) }
+
+    /// What this fan's card says about who is driving it.
+    func status(for fan: FanReading) -> FanStatus {
+        let mode = mode(for: fan.index)
+        if isApplying(fan.index) { return .applying(custom: mode.isCustom) }
+        let applied = appliedRPM(for: fan.index)
+        switch mode {
+        case .auto:
+            return fan.currentRPM < 100 ? .resting : .automatic
+        case .custom:
+            return applied.map { .holding(rpm: $0) } ?? .notApplied
+        case .sensorBased(let curve):
+            let sensor = curve.sensor.displayName
+            if let applied { return .curve(sensor: sensor, rpm: applied) }
+            if failedFans.contains(fan.index) || !controlAvailable { return .notApplied }
+            let hasReading = temperature(for: curve.sensor, in: latestTemperatures) != nil
+            return hasReading || !hasReadTemperatures ? .curveStarting(sensor: sensor) : .curveWithoutReading
+        }
+    }
 
     public var canRestoreSuspended: Bool {
         suspendedIntent != nil && controlAvailable && !failsafeActive
@@ -709,8 +745,9 @@ public final class AppModel {
         if let temperatureTask {
             latestTemperatures = await temperatureTask.value
             latestTemperaturesAreComplete = !wellKnownOnly
+            hasReadTemperatures = true
             publishReadings(force: false)
-            evaluateSensorCurves(force: false)
+            evaluateSensorCurves()
         }
         updateMenuBarStatus()
         isRefreshing = false
@@ -789,6 +826,7 @@ public final class AppModel {
     }
 
     private func apply(status: HelperStatus, generationAtStart: Int) {
+        if case .ready = status, !controlAvailable, !failedFans.isEmpty { failedFansDeserveARetry = true }
         helperStatus = status
         switch status {
         case .ready(let state):
@@ -858,7 +896,9 @@ public final class AppModel {
         let lost = intent.contains { index, mode in
             mode.isCustom && appliedTracking.contains(index) && state.forcedTargets[index] == nil
         }
-        if lost {
+        let retryFailed = failedFansDeserveARetry && !failedFans.isEmpty
+        failedFansDeserveARetry = false
+        if lost || retryFailed {
             if let reason = state.lastAutomaticRevertReason, reason != lastSeenRevertReason {
                 // The helper decided this itself. Respect it; don't fight.
                 suspend(with: .reverted(reason: reason))
@@ -870,10 +910,18 @@ public final class AppModel {
 
         appliedTracking = Set(state.forcedTargets.keys).filter { intent[$0]?.isCustom == true }
 
-        // The helper holds a fan the user wants on Auto: hand it back (the safe direction).
-        for index in state.forcedTargets.keys.sorted() where mode(for: index) == .auto {
-            enqueue(.auto(fan: index))
+        // The helper holds a fan the user wants on Auto, or one at an old speed its curve can no
+        // longer change: hand it back (the safe direction).
+        for index in state.forcedTargets.keys.sorted()
+        where mode(for: index) == .auto || (mode(for: index).isSensorBased && failedFans.contains(index)) {
+            handBack(index)
         }
+    }
+
+    /// Returns a fan to macOS on the app's own initiative.
+    private func handBack(_ index: Int) {
+        guard failedHandBacks.remove(index) == nil else { return }
+        enqueue(.auto(fan: index))
     }
 
     /// Fans whose custom speed the helper has confirmed at least once (used to detect loss).
@@ -888,6 +936,7 @@ public final class AppModel {
             return
         }
         appliedTracking = []
+        failedFans = []
         applyIntent()
     }
 
@@ -921,7 +970,7 @@ public final class AppModel {
         }
         let activeFans = latestFans.isEmpty ? fans : latestFans
         var needsTempForCurve = false
-        for fan in activeFans {
+        for fan in activeFans where !failedFans.contains(fan.index) {
             switch mode(for: fan.index) {
             case .auto:
                 if forcedTargets[fan.index] != nil { enqueue(.auto(fan: fan.index)) }
@@ -947,25 +996,24 @@ public final class AppModel {
         if needsTempForCurve { requestRefresh() }
     }
 
-    /// Evaluates every active sensor-based fan curve against the newest temperatures and
-    /// enqueues updates only when hysteresis allows (or `force` is true).
-    private func evaluateSensorCurves(force: Bool, throttled: Bool = false) {
+    /// Evaluates the active sensor-based fan curves against the newest temperatures. Every fan
+    /// gets an update when hysteresis allows; with `edited`, just those fans, whatever the change.
+    private func evaluateSensorCurves(edited: Set<Int>? = nil, throttled: Bool = false) {
         guard hasSensorBasedIntent, controlAvailable, !failsafeActive, !isAsleep, !isQuitting,
               !pendingLaunchRestore else { return }
-        if !force && isSending { return }
+        if edited == nil && isSending { return }
         let activeFans = latestFans.isEmpty ? fans : latestFans
-        for fan in activeFans {
+        for fan in activeFans where edited?.contains(fan.index) ?? !failedFans.contains(fan.index) {
             guard case .sensorBased(let curve) = mode(for: fan.index), fan.hasValidRange else { continue }
             guard let reading = temperature(for: curve.sensor, in: latestTemperatures) else {
-                // If we have live temperature readings and the target sensor vanished, safely
-                // hand the fan back to macOS rather than holding a stale speed blind.
-                if !latestTemperatures.isEmpty, forcedTargets[fan.index] != nil {
-                    enqueue(.auto(fan: fan.index))
-                }
+                // The read is in and the sensor isn't (or nothing was readable): hand the fan
+                // back to macOS rather than holding a stale speed blind. The curve stays the
+                // user's choice, so it takes over again with the next reading.
+                if hasReadTemperatures, forcedTargets[fan.index] != nil { handBack(fan.index) }
                 continue
             }
             guard let desired = curve.targetRPM(forCelsius: reading.celsius, fan: fan) else { continue }
-            if force || curve.shouldUpdate(currentTarget: forcedTargets[fan.index], newTarget: desired, fan: fan) {
+            if edited != nil || curve.shouldUpdate(currentTarget: forcedTargets[fan.index], newTarget: desired, fan: fan) {
                 enqueue(.target(fan: fan.index, rpm: desired, throttled: throttled))
             }
         }
@@ -976,6 +1024,7 @@ public final class AppModel {
     public func applyPreset(_ preset: FanPreset) {
         guard unavailableReason(for: preset) == nil else { return }
         clearSuspension()
+        failedFans = []
         pendingPreset = preset
         switch preset {
         case .auto:
@@ -1032,7 +1081,7 @@ public final class AppModel {
     public func beginCustom(for fanIndex: Int) {
         guard let fan = fans.first(where: { $0.index == fanIndex }), canUseCustom(fan) else { return }
         let measured = latestFans.first(where: { $0.index == fanIndex })?.currentRPM ?? fan.currentRPM
-        let start = Double(forcedTargets[fanIndex] ?? Int(measured))
+        let start = forcedTargets[fanIndex].map(Double.init) ?? measured
         setCustomSpeed(start, for: fanIndex, isFinal: true)
     }
 
@@ -1070,8 +1119,10 @@ public final class AppModel {
             return
         }
 
+        let edited = Set(targetFans.map(\.index))
+        failedFans.subtract(edited)
         if temperature(for: curve.sensor, in: latestTemperatures) != nil {
-            evaluateSensorCurves(force: true, throttled: !isFinal)
+            evaluateSensorCurves(edited: edited, throttled: !isFinal)
         } else {
             requestRefresh()
         }
@@ -1082,11 +1133,12 @@ public final class AppModel {
     public func setCustomSpeed(_ requested: Double, for fanIndex: Int, isFinal: Bool) {
         guard controlAvailable, !failsafeActive,
               let fan = fans.first(where: { $0.index == fanIndex }),
-              let rpm = fan.clampedRPM(Self.snap(requested, for: fan)) else { return }
+              let rpm = fan.clampedRPM(Self.snap(requested, for: fan)),
+              let lower = fan.ratedLowerRPM, let upper = fan.ratedUpperRPM else { return }
         clearSuspension()
         pendingPreset = nil
 
-        let fraction = (Double(rpm) - fan.minRPM) / max(1, fan.maxRPM - fan.minRPM)
+        let fraction = Double(rpm - lower) / Double(max(1, upper - lower))
         let targetFans: [(FanReading, Int)]
         if settings.linkFans && fans.count > 1 {
             targetFans = fans.compactMap { other in
@@ -1111,6 +1163,7 @@ public final class AppModel {
         } else if !anyChanged {
             return // nothing new to send mid-drag
         }
+        failedFans.subtract(targetFans.map(\.0.index))
         for (targetFan, targetRPM) in targetFans {
             enqueue(.target(fan: targetFan.index, rpm: targetRPM, throttled: !isFinal))
         }
@@ -1135,6 +1188,7 @@ public final class AppModel {
             return
         }
         clearSuspension()
+        failedFans = []
         pendingPreset = nil
         var newIntent: [Int: FanMode] = [:]
         for fan in fans {
@@ -1250,6 +1304,8 @@ public final class AppModel {
         await services.control.disconnectIfIdle()
         forcedTargets = [:]
         appliedTracking = []
+        failedFans = []
+        failedHandBacks = []
     }
 
     /// After wake: re-apply the user's intent unless the helper's failsafe says otherwise.
@@ -1331,8 +1387,9 @@ public final class AppModel {
         isSending = false
         pendingPreset = nil
         // Confirm what the helper holds and pick up the new speeds right away instead of at
-        // the next poll. After a failed write only a reading that was already owed runs, so a
-        // write that keeps failing can't turn into a tight retry loop.
+        // the next poll. After a failed write only a reading that was already owed runs, and it
+        // doesn't repeat the write (see `failedFans` and `failedHandBacks`), so a write that
+        // keeps failing can't turn into a tight retry loop.
         if drainFailed { startOwedRefresh() } else { requestRefresh() }
     }
 
@@ -1352,12 +1409,14 @@ public final class AppModel {
     private func execute(_ op: ControlOp) async {
         controlGeneration += 1
         defer { controlGeneration += 1 }
+        let intentAtStart = op.fan.flatMap { intent[$0] }
         do {
             switch op {
             case .target(let fan, let rpm, _):
                 lastTargetSentAt[fan] = config.now()
                 let applied = try await services.control.setTarget(fanIndex: fan, rpm: rpm)
                 forcedTargets[fan] = applied
+                failedFans.remove(fan)
                 if intent[fan]?.isCustom == true { appliedTracking.insert(fan) }
             case .auto(let fan):
                 try await services.control.setAuto(fanIndex: fan)
@@ -1371,6 +1430,13 @@ public final class AppModel {
         } catch {
             drainFailed = true
             pendingPreset = nil
+            switch op {
+            case .target(let fan, _, _):
+                // A newer choice made meanwhile hasn't been tried yet, so it hasn't failed.
+                if let intentAtStart, intentAtStart == intent[fan] { failedFans.insert(fan) }
+            case .auto(let fan): failedHandBacks.insert(fan)
+            case .allAuto: failedHandBacks.formUnion(forcedTargets.keys)
+            }
             show(Self.describe(error), kind: .error)
             if let error = error as? FanControlError {
                 switch error {

@@ -105,10 +105,11 @@ public struct SensorCurve: Codable, Equatable, Sendable {
 
     /// True when the curve should send `newTarget` given the fan's `currentTarget`.
     /// Endpoints (rated min/max) always apply immediately; intermediate steps require
-    /// at least `hysteresisRPM` change to avoid fan hunting on 1 °C sensor jitter.
+    /// at least `hysteresisRPM` change to avoid fan hunting on 1 °C sensor jitter. A speed read
+    /// back 1 RPM off is the same speed, as it is for the helper.
     public func shouldUpdate(currentTarget: Int?, newTarget: Int, fan: FanReading) -> Bool {
         guard let currentTarget else { return true }
-        if currentTarget == newTarget { return false }
+        if abs(newTarget - currentTarget) <= 1 { return false }
         let atMin = fan.clampedRPM(fan.minRPM).map { abs(newTarget - $0) <= 1 } ?? false
         let atMax = fan.clampedRPM(fan.maxRPM).map { abs(newTarget - $0) <= 1 } ?? false
         if atMin || atMax { return true }

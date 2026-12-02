@@ -1,0 +1,414 @@
+import XCTest
+import FanControlCore
+@testable import FanControlUI
+
+private let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 90)
+
+@MainActor
+private extension Harness {
+    /// Ordinary polls, each followed by whatever it set off.
+    func poll(_ times: Int = 1) async {
+        for _ in 0..<times {
+            await model.refresh()
+            await settle()
+        }
+    }
+
+    /// Like `settle()`, but gives up, so a retry loop fails its test instead of hanging it.
+    func settleBriefly(_ seconds: TimeInterval = 0.4) async {
+        let deadline = Date().addingTimeInterval(seconds)
+        while (model.isSending || Date() < deadline - seconds + 0.1) && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+    }
+
+    var autoCalls: Int { control.calls.filter { $0 == .setAllAuto || $0 == .setAuto(0) || $0 == .setAuto(1) }.count }
+    func status(_ index: Int = 0) -> FanStatus { model.status(for: model.fans[index]) }
+}
+
+/// A speed the helper wouldn't or couldn't set.
+@MainActor
+final class FailedWriteTests: XCTestCase {
+    func testARefusedCurveIsTriedOnceAndResumesWhenTheUserAppliesItAgain() async {
+        let h = Harness()
+        await h.start()
+        h.control.targetError = .rejected("The helper said no.")
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settleBriefly()
+        XCTAssertEqual(h.control.targetCalls.count, 1, "the reading that follows the failure doesn't send it again")
+        XCTAssertEqual(h.model.message?.text, "The helper said no.")
+        guard h.control.targetCalls.count == 1 else { h.control.targetError = nil; return await h.settle() }
+
+        await h.poll(2)
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        h.temperatures.set("Tp02", 85)
+        await h.poll(2)
+        h.model.setPanelOpen(false)
+        await h.settle()
+        h.temperatures.set("Tp02", 95)
+        await h.poll(2)
+        XCTAssertEqual(h.control.targetCalls.count, 1, "nor do polls, the panel or the temperature")
+        XCTAssertEqual(h.model.mode(for: 0), .sensorBased(curve), "the curve is still what the user chose")
+        XCTAssertEqual(h.status(), .notApplied)
+
+        h.control.targetError = nil
+        await h.poll()
+        XCTAssertEqual(h.control.targetCalls.count, 1)
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.control.forced[0], 5779)
+        h.temperatures.set("Tp02", 70)
+        await h.poll()
+        XCTAssertEqual(h.control.forced[0], 3500, "and it follows the temperature again")
+    }
+
+    func testARefusedCurveResumesAfterAnEditAModeSwitchOrAPreset() async {
+        let edited = SensorCurve(sensor: .group(.cpu), minTempC: 40, maxTempC: 90)
+        let preset = SavedPreset(name: "Mine", modes: [0: .sensorBased(curve)])
+        let ways: [(String, @MainActor (AppModel) -> Void)] = [
+            ("edit", { $0.setSensorCurve(edited, for: 0, isFinal: false) }),
+            ("fixed", { $0.beginCustom(for: 0) }),
+            ("silent", { $0.applyPreset(.silent) }),
+            ("saved preset", { $0.applySavedPreset(preset) }),
+            ("linked change from the other fan", { $0.settings.linkFans = true; $0.setSensorCurve(curve, for: 1, isFinal: true) }),
+        ]
+        for (name, act) in ways {
+            let h = Harness()
+            await h.start()
+            h.control.targetError = .rejected("No.")
+            h.model.setSensorCurve(curve, for: 0, isFinal: true)
+            await h.settleBriefly()
+            h.control.targetError = nil
+            await h.settle()
+            h.control.clearCalls()
+            await h.poll()
+            XCTAssertEqual(h.control.targetCalls.count, 0, name)
+            act(h.model)
+            await h.settle()
+            XCTAssertNotNil(h.control.forced[0], name)
+        }
+    }
+
+    func testReapplyingWhileThereIsNoReadingResumesOnceThereIsOne() async {
+        let h = Harness()
+        await h.start()
+        h.control.targetError = .rejected("No.")
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settleBriefly()
+        h.control.targetError = nil
+        let readings = h.temperatures.readings
+        h.temperatures.readings = []
+        await h.poll()
+        XCTAssertEqual(h.status(), .notApplied)
+
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.status(), .curveWithoutReading)
+        h.temperatures.readings = readings
+        await h.poll()
+        XCTAssertEqual(h.control.forced[0], 3025)
+    }
+
+    func testEditingOneCurveLeavesTheOtherFansRefusedCurveAlone() async {
+        let h = Harness()
+        await h.start()
+        h.control.targetError = .rejected("No.")
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settleBriefly()
+        h.control.targetError = nil
+        await h.settle()
+        h.control.clearCalls()
+
+        for start in stride(from: 41.0, through: 45, by: 1) {
+            h.model.setSensorCurve(SensorCurve(sensor: .group(.cpu), minTempC: start, maxTempC: 90), for: 1, isFinal: false)
+        }
+        await h.settle()
+        XCTAssertFalse(h.control.targetCalls.contains { $0.fan == 0 })
+        XCTAssertNotNil(h.control.forced[1])
+    }
+
+    func testARefusedUpdateHandsTheFanBackInsteadOfHoldingItsOldSpeed() async {
+        let h = Harness()
+        await h.start()
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.control.forced[0], 3025)
+
+        // It has warmed up, and the faster speed is refused while the old one stays held.
+        h.control.clearCalls()
+        h.control.targetError = .rejected("No.")
+        h.temperatures.set("Tp02", 85)
+        await h.model.refresh()
+        await h.settleBriefly()
+        XCTAssertEqual(h.control.targetCalls.count, 1)
+        guard h.control.targetCalls.count == 1 else { h.control.targetError = nil; return await h.settle() }
+        await h.poll(3)
+        XCTAssertNil(h.control.forced[0], "macOS cools a warming Mac better than a speed nothing updates")
+        XCTAssertEqual(h.control.count(.setAuto(0)), 1)
+        XCTAssertEqual(h.control.targetCalls.count, 1)
+        XCTAssertEqual(h.model.mode(for: 0), .sensorBased(curve))
+        XCTAssertEqual(h.status(), .notApplied)
+    }
+
+    func testARefusedFixedSpeedDoesNotStayOnApplying() async {
+        let h = Harness()
+        h.control.writeDelayNanoseconds = 20_000_000
+        await h.start()
+        h.control.targetError = .rejected("The helper said no.")
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        XCTAssertEqual(h.status(), .applying(custom: true))
+        await h.settle()
+        XCTAssertFalse(h.model.isApplying(0))
+        XCTAssertEqual(h.status(), .notApplied)
+        XCTAssertEqual(h.status().text, "Not applied")
+        XCTAssertFalse(h.status().spoken.contains("applying"))
+
+        h.control.targetError = nil
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.status(), .holding(rpm: 3000))
+    }
+
+    func testACurveTheHelperNeverAnsweredForResumesWhenTheHelperIsBack() async {
+        let h = Harness()
+        await h.start()
+        h.model.settings.readout = .temperature // with a reading in hand, the write goes out at once
+        await h.settle()
+        h.control.targetError = .helperUnreachable("Gone.")
+        h.control.installed = false
+        h.control.statusOverride = .unreachable(reason: "Gone.")
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settleBriefly()
+        await h.poll(3)
+        XCTAssertEqual(h.control.targetCalls.count, 1)
+
+        h.control.targetError = nil
+        h.control.installed = true
+        h.control.statusOverride = nil
+        await h.poll(2)
+        XCTAssertEqual(h.control.forced[0], 3025, "nobody refused it, so it isn't stranded")
+        XCTAssertNil(h.model.notice)
+    }
+
+    func testAHelperThatKeepsDyingOnTheWriteIsNotRetriedForever() async {
+        let h = Harness()
+        await h.start()
+        h.control.targetError = .helperUnreachable("Crashed.")
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settleBriefly()
+        for _ in 0..<8 {
+            // Gone for one poll, back for the next, gone again on the write.
+            h.control.installed = false
+            h.control.statusOverride = .unreachable(reason: "Crashed.")
+            await h.model.refresh()
+            await h.settleBriefly(0.15)
+            h.control.installed = true
+            h.control.statusOverride = nil
+            await h.model.refresh()
+            await h.settleBriefly(0.15)
+        }
+        XCTAssertLessThanOrEqual(h.control.targetCalls.count, 1 + h.model.config.maxReapplies)
+        XCTAssertEqual(h.model.notice, .stoppedReapplying)
+        XCTAssertEqual(h.model.suspendedIntent?[0], .sensorBased(curve))
+
+        h.control.targetError = nil
+        h.model.restoreSuspendedSettings()
+        await h.settle()
+        XCTAssertEqual(h.control.forced[0], 3025, "restoring starts it afresh")
+    }
+
+    func testWakeGivesARefusedCurveOneMoreTry() async {
+        let h = Harness()
+        await h.start()
+        h.control.targetError = .rejected("No.")
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settleBriefly()
+        await h.model.systemWillSleep()
+        h.control.clearCalls()
+        // Slow enough that the curve's write has failed by the time waking re-applies speeds.
+        h.control.stateDelayNanoseconds = 60_000_000
+        await h.model.systemDidWake()
+        h.model.stopPolling()
+        await h.settleBriefly()
+        h.control.stateDelayNanoseconds = 0
+        XCTAssertEqual(h.control.targetCalls.count, 1, "still refused: once, not a loop")
+        await h.poll(2)
+        XCTAssertEqual(h.control.targetCalls.count, 1)
+
+        await h.model.systemWillSleep()
+        h.control.targetError = nil
+        await h.model.systemDidWake()
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertEqual(h.control.forced[0], 3025)
+    }
+
+    func testARelaunchTriesASavedCurveOnce() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(restoreOnLaunch: true), intent: [0: .sensorBased(curve)])
+        let h = Harness(store: store)
+        h.control.targetError = .rejected("No.")
+        let launch = Task { await h.start() }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(h.control.targetCalls.count, 1)
+        h.control.targetError = nil
+        await launch.value
+        await h.poll(2)
+        XCTAssertEqual(h.control.targetCalls.count, 1)
+
+        let second = Harness(store: store)
+        await second.start()
+        XCTAssertEqual(second.control.forced[0], 3025)
+    }
+
+    func testAnAutoThatFailsIsRetriedWithThePollsNotInALoop() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+        h.control.clearCalls()
+        h.control.autoError = .rejected("Couldn't confirm automatic control.")
+        h.model.setMode(.auto, for: 0)
+        await h.settleBriefly()
+        XCTAssertLessThanOrEqual(h.autoCalls, 2)
+        guard h.autoCalls <= 2 else { h.control.autoError = nil; return await h.settle() }
+
+        let before = h.autoCalls
+        for _ in 0..<4 { await h.model.refresh(); await h.settleBriefly(0.15) }
+        XCTAssertGreaterThan(h.autoCalls, before, "a fan the user wants back is never given up on")
+        XCTAssertLessThanOrEqual(h.autoCalls, before + 4)
+        h.control.autoError = nil
+        await h.poll(2)
+        XCTAssertNil(h.control.forced[0])
+    }
+}
+
+/// Rated limits that aren't whole numbers, and readbacks that are 1 rpm off.
+@MainActor
+final class CurveEndpointTests: XCTestCase {
+    func testACurveAtARatedEndSendsOneWriteWithFractionalLimits() async {
+        for (celsius, expected) in [(95.0, 5999), (30.0, 1200)] {
+            let h = Harness()
+            h.fans.fans = [FanReading(index: 0, name: "Fan", currentRPM: 1500, minRPM: 1199.4, maxRPM: 5999.75, targetRPM: nil, isForced: false)]
+            h.control.ranges[0] = (1199.4, 5999.75)
+            h.temperatures.set("Tp02", celsius)
+            h.temperatures.set("Tp01", 25)
+            await h.start()
+            h.model.setSensorCurve(curve, for: 0, isFinal: true)
+            await h.settleBriefly()
+            XCTAssertEqual(h.control.targetCalls.count, 1)
+            guard h.control.targetCalls.count == 1 else { return h.model.applyPreset(.auto) }
+            await h.poll(3)
+            XCTAssertEqual(h.control.targetCalls.map(\.rpm), [expected])
+        }
+    }
+
+    func testACurveAtARatedEndIgnoresAReadbackOneRPMOff() async {
+        for offset in [-1, 1] {
+            let h = Harness()
+            h.control.readbackOffset = offset
+            h.temperatures.set("Tp02", 95)
+            await h.start()
+            h.model.setSensorCurve(curve, for: 0, isFinal: true)
+            await h.settleBriefly()
+            for _ in 0..<4 { await h.model.refresh(); await h.settleBriefly(0.12) }
+            XCTAssertEqual(h.control.targetCalls.count, 1, "the helper accepts 1 rpm as the same speed, so the curve does too")
+        }
+    }
+
+    func testLinkedFansReachTheirEndsTogetherWithFractionalLimits() async {
+        let h = Harness()
+        h.fans.fans = [
+            FanReading(index: 0, name: "Left", currentRPM: 1500, minRPM: 1199.4, maxRPM: 1800.9, targetRPM: nil, isForced: false),
+            FanReading(index: 1, name: "Right", currentRPM: 1500, minRPM: 1000.5, maxRPM: 11999.5, targetRPM: nil, isForced: false),
+        ]
+        h.control.ranges = [0: (1199.4, 1800.9), 1: (1000.5, 11999.5)]
+        await h.start()
+        h.model.settings.linkFans = true
+        h.model.setCustomSpeed(1800, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.control.forced, [0: 1800, 1: 11999])
+        XCTAssertEqual(h.model.activePreset, .fullBlast)
+        h.model.setCustomSpeed(1200, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.control.forced, [0: 1200, 1: 1001])
+        XCTAssertEqual(h.model.activePreset, .silent)
+    }
+}
+
+/// A curve whose temperatures stop coming.
+@MainActor
+final class MissingReadingsTests: XCTestCase {
+    func testAnEmptyPollHandsTheFanBackOnceAndTheCurveResumesByItself() async {
+        let h = Harness()
+        await h.start()
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.control.forced[0], 3025)
+        let readings = h.temperatures.readings
+
+        h.control.clearCalls()
+        h.temperatures.readings = []
+        await h.poll(4)
+        XCTAssertNil(h.control.forced[0], "no reading, so no speed is held blind")
+        XCTAssertEqual(h.control.calls.filter { $0 != .state }, [.setAuto(0)], "handed back once")
+        XCTAssertEqual(h.model.mode(for: 0), .sensorBased(curve))
+        XCTAssertEqual(h.status(), .curveWithoutReading)
+        XCTAssertNil(h.model.notice)
+        XCTAssertFalse(h.model.helperCanSleep, "the curve is still wanted")
+        XCTAssertEqual(h.control.disconnectCount, 0)
+        XCTAssertLessThanOrEqual(h.model.pollInterval, FanSafetyLimits.heartbeatInterval / 2)
+
+        h.temperatures.readings = readings
+        await h.poll()
+        XCTAssertEqual(h.control.forced[0], 3025)
+        XCTAssertEqual(h.status(), .curve(sensor: "CPU", rpm: 3025))
+    }
+
+    func testAReadThatHasNotFinishedIsNotAnEmptyOne() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+        h.control.clearCalls()
+
+        // Icon only and the panel closed: nothing has read a temperature yet.
+        h.temperatures.readDelay = 0.4
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(h.control.forced[0], 3000)
+        XCTAssertNotEqual(h.status(), .curveWithoutReading)
+        await h.settle()
+        XCTAssertEqual(h.autoCalls, 0, "from the old speed straight to the curve's")
+        XCTAssertNotNil(h.control.forced[0])
+    }
+
+    func testLaunchDoesNotHandBackBeforeTheFirstReading() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(restoreOnLaunch: true), intent: [0: .sensorBased(curve)])
+        let h = Harness(store: store)
+        h.temperatures.readDelay = 0.05
+        await h.start()
+        XCTAssertEqual(h.autoCalls, 0)
+        XCTAssertEqual(h.control.forced[0], 3025)
+    }
+
+    func testAHandBackThatFailsIsNotSentInALoop() async {
+        let h = Harness()
+        await h.start()
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        h.control.clearCalls()
+        h.control.autoError = .rejected("No.")
+        h.temperatures.readings = []
+        await h.model.refresh()
+        await h.settleBriefly()
+        XCTAssertLessThanOrEqual(h.autoCalls, 2)
+        XCTAssertGreaterThanOrEqual(h.autoCalls, 1)
+        h.control.autoError = nil
+        await h.poll(2)
+        XCTAssertNil(h.control.forced[0])
+    }
+}
