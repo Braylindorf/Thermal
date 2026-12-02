@@ -28,7 +28,7 @@ public enum FanControlIdentifiers {
 
     /// Version compiled into both the app and the helper. If the installed helper
     /// reports a different value, the app offers to update it.
-    public static let helperVersion = "1.0.3"
+    public static let helperVersion = "1.0.4"
     /// Bumped only when the XPC interface changes incompatibly.
     public static let helperProtocolVersion = 1
 }
@@ -57,6 +57,15 @@ public enum FanSafetyLimits {
     public static let maxPlausibleCelsius: Double = 125.0
     /// A rated maximum above this is treated as a bad reading and manual control is refused.
     public static let implausibleMaxRPM: Double = 12_000
+
+    /// The whole-RPM speeds inside a fan's rated range, or nil when the range is unusable
+    /// (non-finite, negative, empty, implausibly high, or too narrow to hold a whole RPM).
+    public static func wholeRPMRange(min: Double, max: Double) -> ClosedRange<Int>? {
+        guard min.isFinite, max.isFinite, min >= 0, max > min, max <= implausibleMaxRPM else { return nil }
+        let lower = Int(min.rounded(.up))
+        let upper = Int(max.rounded(.down))
+        return lower <= upper ? lower...upper : nil
+    }
 
     /// True when `celsius` looks like a real temperature sensor reading rather than a
     /// disconnected sentinel or non-thermal SMC register.

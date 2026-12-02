@@ -61,6 +61,35 @@ final class CoreContractTests: XCTestCase {
         XCTAssertNil(fan(.nan, 5000).clampedRPM(1000))
     }
 
+    func testFractionalRatedBoundsClampToTheWholeRPMsInsideThem() {
+        func fan(_ lo: Double, _ hi: Double) -> FanReading {
+            FanReading(index: 0, name: "Fan", currentRPM: 0, minRPM: lo, maxRPM: hi, targetRPM: nil, isForced: false)
+        }
+        let fractional = fan(1199.4, 5999.75)
+        XCTAssertEqual(fractional.ratedLowerRPM, 1200)
+        XCTAssertEqual(fractional.ratedUpperRPM, 5999)
+        XCTAssertEqual(fractional.clampedRPM(fractional.minRPM), 1200)
+        XCTAssertEqual(fractional.clampedRPM(fractional.maxRPM), 5999)
+        XCTAssertEqual(fractional.clampedRPM(1e300), 5999)
+
+        let noWholeRPM = fan(1000.4, 1000.6)
+        XCTAssertFalse(noWholeRPM.hasValidRange)
+        XCTAssertNil(noWholeRPM.ratedLowerRPM)
+        XCTAssertNil(noWholeRPM.clampedRPM(1000.5))
+        XCTAssertNil(fan(1e30, 2e30).ratedUpperRPM)
+    }
+
+    func testHelperStateDecodesWithAndWithoutARevertID() throws {
+        let old = #"{"helperVersion":"1.0.2","protocolVersion":1,"forcedTargets":{},"thermalFailsafeActive":false,"lastAutomaticRevertReason":"x"}"#
+        let decoded = try JSONDecoder().decode(HelperState.self, from: Data(old.utf8))
+        XCTAssertEqual(decoded.lastAutomaticRevertReason, "x")
+        XCTAssertNil(decoded.lastAutomaticRevertID)
+
+        var new = decoded
+        new.lastAutomaticRevertID = "A"
+        XCTAssertEqual(try JSONDecoder().decode(HelperState.self, from: JSONEncoder().encode(new)), new)
+    }
+
     func testHelperStateRoundTripsThroughJSON() throws {
         let state = HelperState(
             helperVersion: "1.0.0", protocolVersion: 1, forcedTargets: [0: 2400, 1: 5779],

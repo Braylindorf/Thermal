@@ -32,17 +32,21 @@ public struct FanReading: Sendable, Equatable, Identifiable, Codable {
         self.isForced = isForced
     }
 
+    /// The lowest and highest whole RPM inside the rated range, or nil when the range is
+    /// unusable. The helper clamps to these same bounds, so a speed the app asks for at either
+    /// end is the speed the helper reports back.
+    public var ratedLowerRPM: Int? { FanSafetyLimits.wholeRPMRange(min: minRPM, max: maxRPM)?.lowerBound }
+    public var ratedUpperRPM: Int? { FanSafetyLimits.wholeRPMRange(min: minRPM, max: maxRPM)?.upperBound }
+
     /// True when the rated range is usable for manual control.
-    public var hasValidRange: Bool {
-        minRPM.isFinite && maxRPM.isFinite && minRPM >= 0 && maxRPM > minRPM
-            && maxRPM <= FanSafetyLimits.implausibleMaxRPM
-    }
+    public var hasValidRange: Bool { FanSafetyLimits.wholeRPMRange(min: minRPM, max: maxRPM) != nil }
 
     /// The requested speed limited to the rated range, or nil when the range is unusable.
     /// The helper performs its own clamp against values it reads itself; this one is for the UI.
     public func clampedRPM(_ requested: Double) -> Int? {
-        guard hasValidRange, requested.isFinite else { return nil }
-        return Int(min(max(requested, minRPM), maxRPM).rounded())
+        guard let range = FanSafetyLimits.wholeRPMRange(min: minRPM, max: maxRPM), requested.isFinite else { return nil }
+        // Clamp before converting: a huge finite request would trap in Int(_:).
+        return Int(min(max(requested, Double(range.lowerBound)), Double(range.upperBound)).rounded())
     }
 }
 
@@ -95,10 +99,14 @@ public struct HelperState: Sendable, Equatable, Codable {
     public var hottestCelsius: Double?
     /// Why the helper last returned fans to automatic on its own (failsafe, watchdog), if it did.
     public var lastAutomaticRevertReason: String?
+    /// Unique to each revert behind `lastAutomaticRevertReason`, so two reverts with the same
+    /// wording can be told apart. Nil before the first one, and from helpers older than 1.0.4.
+    public var lastAutomaticRevertID: String?
 
     public init(
         helperVersion: String, protocolVersion: Int, forcedTargets: [Int: Int],
-        thermalFailsafeActive: Bool, hottestCelsius: Double?, lastAutomaticRevertReason: String?
+        thermalFailsafeActive: Bool, hottestCelsius: Double?, lastAutomaticRevertReason: String?,
+        lastAutomaticRevertID: String? = nil
     ) {
         self.helperVersion = helperVersion
         self.protocolVersion = protocolVersion
@@ -106,6 +114,7 @@ public struct HelperState: Sendable, Equatable, Codable {
         self.thermalFailsafeActive = thermalFailsafeActive
         self.hottestCelsius = hottestCelsius
         self.lastAutomaticRevertReason = lastAutomaticRevertReason
+        self.lastAutomaticRevertID = lastAutomaticRevertID
     }
 }
 
