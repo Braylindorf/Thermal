@@ -763,6 +763,7 @@ final class QueuedRefusalTests: XCTestCase {
 
         XCTAssertEqual(h.control.targetCalls.map(\.rpm), [1200, 5779, 6241])
         XCTAssertEqual(h.control.forced, [0: 5779, 1: 6241])
+        XCTAssertNil(h.model.notice, "nothing was set aside")
     }
 
     func testRecoveryChecksARevertBeforeRetryingTargetsWhenTheRefusalCheckCannotReachTheHelper() async {

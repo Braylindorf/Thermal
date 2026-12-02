@@ -282,8 +282,14 @@ public final class AppModel {
     @ObservationIgnored private var loopInterval: TimeInterval?
     @ObservationIgnored private var lastSeenRevertReason: String?
     @ObservationIgnored private var lastSeenRevertID: String?
-    /// The helper came back after being away while some fans' last write had failed.
-    @ObservationIgnored private var failedFansDeserveARetry = false
+    /// `choiceRevision` and `controlGeneration` when the last snapshot was acted on. The second
+    /// is nil from the start of a poll until the helper has answered.
+    @ObservationIgnored private var reconciledChoice = 0
+    @ObservationIgnored private var reconciledGeneration: Int?
+    /// The curves haven't been followed with the newest temperatures yet.
+    @ObservationIgnored private var curvesAreDue = false
+    /// The failed fans whose write may fare better now: the helper has been away since.
+    @ObservationIgnored private var fansToRetry: Set<Int> = []
     /// Fans whose hand-back to macOS just failed: the reading that follows leaves them to the
     /// next poll, so a hand-back that keeps failing is retried at that pace and not in a loop.
     @ObservationIgnored private var failedHandBacks: Set<Int> = []
@@ -747,6 +753,8 @@ public final class AppModel {
         guard !isRefreshing else { return }
         isRefreshing = true
         refreshOwed = false
+        reconciledGeneration = nil
+        curvesAreDue = false
         let power = powerGeneration
 
         let fanService = services.fans
@@ -805,7 +813,8 @@ public final class AppModel {
             latestTemperaturesAreComplete = !wellKnownOnly
             hasReadTemperatures = true
             publishReadings(force: false)
-            evaluateSensorCurves()
+            curvesAreDue = true
+            followSensorCurves()
         }
         updateMenuBarStatus()
         finishHardwareRefresh()
@@ -827,6 +836,7 @@ public final class AppModel {
         let task = Task { [weak self] in
             await self?.refreshHelper(reconcilingRefusalAfter: revision)
             self?.helperRefreshTask = nil
+            self?.followSensorCurves()
             self?.startOwedRefresh()
             // The panel may have closed while the helper was answering.
             self?.disconnectHelperIfIdle()
@@ -900,7 +910,7 @@ public final class AppModel {
     }
 
     private func apply(status: HelperStatus, generationAtStart: Int, reconcilingRefusalAfter revision: Int? = nil) {
-        if case .ready = status, !controlAvailable, !failedFans.isEmpty { failedFansDeserveARetry = true }
+        if case .ready = status, !controlAvailable { fansToRetry = failedFans }
         helperStatus = status
         switch status {
         case .ready(let state):
@@ -963,6 +973,10 @@ public final class AppModel {
             if trustworthy {
                 lastSeenRevertReason = state.lastAutomaticRevertReason
                 lastSeenRevertID = state.lastAutomaticRevertID
+                if revision == nil {
+                    reconciledChoice = choiceRevision
+                    reconciledGeneration = controlGeneration
+                }
                 if pendingLaunchRestore, hasLoadedFans, fanReadError == nil {
                     pendingLaunchRestore = false
                     performLaunchRestore()
@@ -995,20 +1009,21 @@ public final class AppModel {
         let lost = intent.contains { index, mode in
             mode.isCustom && appliedTracking.contains(index) && state.forcedTargets[index] == nil
         }
-        let retryFailed = failedFansDeserveARetry && !failedFans.isEmpty
-        if lost || retryFailed {
-            if let reason = unseenRevertReason(in: state) {
-                // The helper decided this itself. Respect it; don't fight.
-                suspend(with: .reverted(reason: reason))
-                return
-            }
+        // The failsafe only ever takes speeds below a fan's maximum. If the user has gone to full
+        // speed since the last snapshot, what it took is the speeds they had before.
+        let tookOlderSpeeds = state.thermalFailsafeActive && intentIsFullSpeedOnly && choiceRevision > reconciledChoice
+        if hasCustomIntent, !tookOlderSpeeds, let reason = unseenRevertReason(in: state) {
+            // The helper decided this itself. Respect it, whatever it still holds: it may not be
+            // done handing fans back, or a speed sent meanwhile may have undone it. Below, those
+            // fans are handed back too.
+            suspend(with: .reverted(reason: reason))
+        } else if lost || !fansToRetry.isDisjoint(with: failedFans) {
             // Keep recovery pending across a failed fan read, even if the helper is back.
             guard hasLoadedFans, fanReadError == nil else { return }
-            failedFansDeserveARetry = false
-            reapplyAfterBenignLoss()
+            reapplyAfterBenignLoss(retrying: lost ? failedFans : fansToRetry)
             return
         }
-        failedFansDeserveARetry = false
+        fansToRetry = []
 
         appliedTracking = Set(state.forcedTargets.keys).filter { intent[$0]?.isCustom == true }
 
@@ -1038,7 +1053,7 @@ public final class AppModel {
     /// Fans whose custom speed the helper has confirmed at least once (used to detect loss).
     @ObservationIgnored private var appliedTracking: Set<Int> = []
 
-    private func reapplyAfterBenignLoss() {
+    private func reapplyAfterBenignLoss(retrying retried: Set<Int>) {
         let now = config.now()
         reapplyTimes = reapplyTimes.filter { now.timeIntervalSince($0) < config.reapplyWindow } + [now]
         if reapplyTimes.count > config.maxReapplies {
@@ -1047,7 +1062,8 @@ public final class AppModel {
             return
         }
         appliedTracking = []
-        failedFans = []
+        failedFans.subtract(retried)
+        fansToRetry = []
         applyIntent()
     }
 
@@ -1059,7 +1075,7 @@ public final class AppModel {
         }
         let stopped = intent.filter { newer[$0.key] == nil }
         if !stopped.isEmpty {
-            if suspendedIntent == nil { suspendedIntent = stopped }
+            suspendedIntent = (suspendedIntent ?? [:]).merging(stopped) { _, newest in newest }
             intent = newer
             persistIntent()
         }
@@ -1069,10 +1085,11 @@ public final class AppModel {
         }
         syncApplyingFans()
         appliedTracking = []
-        failedFansDeserveARetry = false
+        fansToRetry = []
         // Auto is the safe direction and is never cancelled.
         if newer.isEmpty && pendingPreset != .auto { pendingPreset = nil }
-        notice = newNotice
+        // With nothing set aside, the choices made since are in force and there is nothing to say.
+        if revision == nil || !stopped.isEmpty { notice = newNotice }
     }
 
     private func clearSuspension() {
@@ -1116,12 +1133,19 @@ public final class AppModel {
         if needsTempForCurve { requestRefresh() }
     }
 
+    /// Follows the newest temperatures, once for each read, as soon as the helper has answered the
+    /// same poll: if it has handed the fans back, that is what counts and nothing is sent.
+    private func followSensorCurves() {
+        guard curvesAreDue, !isSending, reconciledGeneration == controlGeneration else { return }
+        curvesAreDue = false
+        evaluateSensorCurves()
+    }
+
     /// Evaluates the active sensor-based fan curves against the newest temperatures. Every fan
     /// gets an update when hysteresis allows; with `edited`, just those fans, whatever the change.
     private func evaluateSensorCurves(edited: Set<Int>? = nil, throttled: Bool = false) {
         guard hasSensorBasedIntent, controlAvailable, !failsafeActive, !isAsleep, !isQuitting,
               !pendingLaunchRestore else { return }
-        if edited == nil && isSending { return }
         let activeFans = latestFans.isEmpty ? fans : latestFans
         for fan in activeFans where edited?.contains(fan.index) ?? !failedFans.contains(fan.index) {
             guard case .sensorBased(let curve) = mode(for: fan.index), fan.hasValidRange else { continue }
@@ -1365,7 +1389,7 @@ public final class AppModel {
         suspendedIntent = nil
         notice = nil
         pendingPreset = nil
-        intent = saved
+        intent = intent.merging(saved) { chosenSince, _ in chosenSince }
         recordChoice(for: saved.keys)
         persistIntent()
         reapplyTimes = []
@@ -1491,7 +1515,7 @@ public final class AppModel {
         // Use the same recovery path as a refused write if the helper is slow to return.
         if !pendingLaunchRestore {
             failedFans = Set(intent.compactMap { $0.value.isCustom ? $0.key : nil })
-            failedFansDeserveARetry = !failedFans.isEmpty
+            fansToRetry = failedFans
         }
         latestTemperatures = []
         hasReadTemperatures = false
@@ -1613,6 +1637,7 @@ public final class AppModel {
                 let applied = try await services.control.setTarget(fanIndex: fan, rpm: rpm)
                 forcedTargets[fan] = applied
                 failedFans.remove(fan)
+                fansToRetry.remove(fan)
                 if intent[fan]?.isCustom == true { appliedTracking.insert(fan) }
             case .auto(let fan):
                 try await services.control.setAuto(fanIndex: fan)
