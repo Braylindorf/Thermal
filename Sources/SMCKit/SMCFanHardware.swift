@@ -73,6 +73,7 @@ package final class SMCFanHardware {
             throw FanControlError.hardwareUnavailable("Missing or unsupported SMC target register \(targetKey).")
         }
         try checkSafety()
+        manualRequested.insert(index)
         if mode.bytes[0] != 1 {
             try enterManual(mode, index: index, checkSafety: checkSafety)
         }
@@ -103,7 +104,12 @@ package final class SMCFanHardware {
         guard (0..<maximumFanCount).contains(index) else {
             throw FanControlError.rejected("Invalid fan index \(index).")
         }
-        let original = try mode(index)
+        guard let original = try modeRegister(index) else {
+            // Legacy hardware can expose only FS!, which this helper does not write.
+            // A confirmed miss is safe only without an outstanding manual request.
+            if manualRequested.contains(index) { throw Self.unavailableMode(index) }
+            return false
+        }
         let readsAutomatic = Self.automatic(original)
         // On M1/M2 an accepted manual request can take a moment to read back, so a fan that was
         // asked for manual mode gets an explicit Auto even when it already reads as Auto.
@@ -207,12 +213,22 @@ package final class SMCFanHardware {
     }
 
     private func mode(_ index: Int) throws -> SMCValue {
+        guard let register = try modeRegister(index) else { throw Self.unavailableMode(index) }
+        return register
+    }
+
+    private func modeRegister(_ index: Int) throws -> SMCValue? {
         let primary = "F\(index)Md"
-        guard let register = try readRegister(primary) ?? readRegister("F\(index)md") ?? readRegister("f\(index)md"),
-              Self.isByte(register), [0, 1, 2, 3].contains(register.bytes[0]) else {
-            throw FanControlError.hardwareUnavailable("Missing or unsupported SMC mode register \(primary).")
+        guard let register = try readRegister(primary) ?? readRegister("F\(index)md") ?? readRegister("f\(index)md")
+        else { return nil }
+        guard Self.isByte(register), [0, 1, 2, 3].contains(register.bytes[0]) else {
+            throw Self.unavailableMode(index)
         }
         return register
+    }
+
+    private static func unavailableMode(_ index: Int) -> FanControlError {
+        .hardwareUnavailable("Missing or unsupported SMC mode register F\(index)Md.")
     }
 
     private func unlockRegister() throws -> SMCValue? {
@@ -225,7 +241,6 @@ package final class SMCFanHardware {
 
     private func enterManual(_ mode: SMCValue, index: Int, checkSafety: () throws -> Void) throws {
         var blockedByFirmware = false
-        manualRequested.insert(index)
         do {
             try writeRegister(mode, [1])
             // Without an Ftst register there is no secondary unlock path: return immediately

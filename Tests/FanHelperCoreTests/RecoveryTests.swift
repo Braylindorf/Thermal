@@ -91,9 +91,10 @@ final class RecoveryTests: XCTestCase {
                     smc.failNext(.keyInfo, key, answer, times: misses)
                     let controller = smc.controller()
                     controller.start()
-                    XCTAssertEqual(controller.canExit, misses == 1, key)
+                    XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2, key)
+                    XCTAssertEqual(smc.values[key]?.bytes, [misses == 1 ? 0 : 1], key)
                     controller.tick()
-                    XCTAssertTrue(controller.canExit, key)
+                    XCTAssertNil(controller.nextTickDelay(clientConnected: false), key)
                     XCTAssertEqual(smc.values[key]?.bytes, [0], key)
                 }
             }
@@ -114,26 +115,28 @@ final class RecoveryTests: XCTestCase {
     }
 
     func testSecondPassWaitsForATickAfterPendingStartupCleanup() {
-        let smc = SimulatedSMC(hasUnlock: true)
-        smc.values["Ftst"]?.bytes = [1]
-        smc.failure = { _, _ in (kIOReturnNotReady, 0) }
-        let controller = smc.controller()
-        controller.start()
-        XCTAssertFalse(controller.canExit)
+        for key in ["Ftst", "F1Md"] {
+            let smc = SimulatedSMC(hasUnlock: true, fans: 2)
+            smc.values[key]?.bytes = [1]
+            smc.failure = { _, _ in (kIOReturnNotReady, 0) }
+            let controller = smc.controller()
+            controller.start()
+            XCTAssertFalse(controller.canExit, key)
 
-        // Both passes would miss if they ran on the same tick.
-        smc.failNext(.keyInfo, "Ftst", (KERN_SUCCESS, 0x84), times: 4)
-        smc.now = 2
-        controller.tick()
-        XCTAssertEqual(smc.values["Ftst"]?.bytes, [1])
-        XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
+            // Both passes would miss if they ran on the same tick.
+            smc.failNext(.keyInfo, key, (KERN_SUCCESS, 0x84), times: 4)
+            smc.now = 2
+            controller.tick()
+            XCTAssertEqual(smc.values[key]?.bytes, [1], key)
+            XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2, key)
 
-        smc.failure = { _, _ in nil }
-        smc.now = 4
-        controller.tick()
-        XCTAssertEqual(smc.values["Ftst"]?.bytes, [0])
-        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
-        XCTAssertNil(controller.state().lastAutomaticRevertID)
+            smc.failure = { _, _ in nil }
+            smc.now = 4
+            controller.tick()
+            XCTAssertEqual(smc.values[key]?.bytes, [0], key)
+            XCTAssertNil(controller.nextTickDelay(clientConnected: false), key)
+            XCTAssertNil(controller.state().lastAutomaticRevertID, key)
+        }
     }
 
     func testSecondPassRecoversUnheldFansWithoutTouchingAHeldFanOrUnlock() throws {
@@ -148,7 +151,7 @@ final class RecoveryTests: XCTestCase {
 
         // A failed check of an unheld fan also retries without disturbing the held one.
         var unlockChecks = 0
-        smc.failure = { command, key in
+        smc.failure = { [unowned smc] command, key in
             if key == "Ftst" { unlockChecks += 1 }
             return command == .write && key == "F1Md" && smc.now == 2 ? (kIOReturnBusy, 0) : nil
         }
@@ -389,6 +392,68 @@ final class RecoveryTests: XCTestCase {
         controller.start()
         XCTAssertTrue(controller.canExit)
         XCTAssertTrue(smc.writes.isEmpty)
+    }
+
+    func testLegacyForceMaskAllowsRecoveryWithoutEnablingManualControl() throws {
+        let smc = SimulatedSMC(hasUnlock: false)
+        smc.values["F0Md"] = nil
+        smc.values["F0Ac"] = ("flt ", SimulatedSMC.float(2300))
+        smc.values["FS! "] = ("ui16", [0, 1])
+        let monitor = SMCFanMonitor(reader: smc.connection())
+        XCTAssertEqual(try monitor.readFans().first?.isForced, true)
+
+        let controller = smc.controller()
+        controller.start()
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
+        smc.now = 2
+        controller.tick()
+        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+        controller.disconnected()
+        smc.now = 4
+        controller.tick()
+        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+        XCTAssertNil(controller.state().lastAutomaticRevertID)
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 1200)) {
+            XCTAssertEqual($0.localizedDescription,
+                           "Fan hardware isn't available. Missing or unsupported SMC mode register F0Md.")
+        }
+        XCTAssertEqual(smc.values["FS! "]?.bytes, [0, 1])
+        XCTAssertTrue(smc.writes.isEmpty)
+    }
+
+    func testUnreadableModeSpellingIsNotTreatedAsAbsent() {
+        let smc = SimulatedSMC(hasUnlock: false)
+        smc.values["F0Md"] = nil
+        smc.values["FS! "] = ("ui16", [0, 0])
+        smc.failNext(.keyInfo, "F0md", (kIOReturnBusy, 0))
+        let controller = smc.controller()
+        controller.start()
+        XCTAssertFalse(controller.canExit)
+        smc.now = 2
+        controller.tick()
+        XCTAssertTrue(controller.canExit)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
+        smc.now = 4
+        controller.tick()
+        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+    }
+
+    func testMissingModeReadbackKeepsPreviouslyHeldFanPending() throws {
+        let smc = SimulatedSMC(hasUnlock: false)
+        let controller = smc.controller()
+        controller.start()
+        _ = try controller.setTarget(0, rpm: 1200)
+        smc.failNext(.read, "F0Md", (KERN_SUCCESS, 0x84), times: 2)
+        controller.disconnected()
+        XCTAssertFalse(controller.canExit)
+        XCTAssertEqual(smc.values["F0Md"]?.bytes, [1])
+        smc.now = 2
+        controller.tick()
+        XCTAssertEqual(smc.values["F0Md"]?.bytes, [0])
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
+        smc.now = 4
+        controller.tick()
+        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
     }
 
     func testListedSensorWhoseLookupKeepsMissingIsCheckedOnTheNextScan() {

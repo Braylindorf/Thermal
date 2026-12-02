@@ -203,6 +203,19 @@ final class SMCKitTests: XCTestCase {
         XCTAssertNil(hardware.temperatureScan().hottest)
     }
 
+    func testAbsentModeCannotCompleteRecoveryForAHeldFan() throws {
+        for mode: UInt8 in [0, 1] {
+            let smc = FakeSMC()
+            smc.addFan(0, modeKey: "F0Md", mode: mode)
+            let hardware = smc.hardware()
+            try hardware.hold(0, rpm: 3200, checkSafety: {})
+            smc.values["F0Md"] = nil
+            XCTAssertThrowsError(try hardware.setAuto(0))
+            smc.values["F0Md"] = byte("F0Md", 1)
+            XCTAssertTrue(try hardware.setAuto(0))
+        }
+    }
+
     func testMissingFNumWithLiveSMCReturnsZeroFans() throws {
         let smc = FakeSMC()
         let monitor = SMCFanMonitor(reader: smc)
