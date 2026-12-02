@@ -449,6 +449,8 @@ public final class AppModel {
     public var setupStep: SetupStep? {
         switch helperStatus {
         case nil: return .checking
+        // Not before it is known that this Mac has fans.
+        case .notInstalled where !hasLoadedFans: return fanReadError == nil ? .checking : nil
         case .notInstalled: return .notInstalled
         case .needsUpdate(let version): return .needsUpdate(installedVersion: version)
         case .unreachable(let reason): return .unreachable(reason: reason)
@@ -1717,8 +1719,8 @@ public final class AppModel {
             return
         }
         intent = [:]
-        persistIntent()
         suspendedIntent = nil
+        persistIntent()
         notice = nil
         let (generation, revision) = (controlGeneration, choiceRevision)
         let status = await services.control.status()

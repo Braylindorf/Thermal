@@ -156,7 +156,7 @@ struct FanCard: View {
             .animation(reduceMotion ? nil : Motion.control, value: modeKind)
 
             if model.controlAvailable && !fan.hasValidRange {
-                Text("This fan's rated range couldn't be read, so manual control is off for it.")
+                Text("This fan's speed range can't be read, so its speed can't be changed. Auto still works.")
                     .font(.caption).foregroundStyle(.supporting)
             }
         }
@@ -200,7 +200,7 @@ struct FanCard: View {
 
     private var customHelp: String {
         if model.failsafeActive { return "Manual modes return once your Mac cools below \(model.resumeTemperatureText)." }
-        if !fan.hasValidRange { return "This fan's rated range couldn't be read." }
+        if !fan.hasValidRange { return "This fan's speed range can't be read." }
         return "Auto lets macOS decide. Fixed holds one speed. Curve scales speed with a temperature sensor."
     }
 
@@ -237,6 +237,11 @@ struct RangeBar: View {
         return (measured - fan.minRPM) / (fan.maxRPM - fan.minRPM)
     }
 
+    var ends: (lowest: String, highest: String) {
+        guard fan.hasValidRange else { return ("Min —", "Max —") }
+        return ("Min \(Format.rpm(fan.lowestRPM))", "Max \(Format.rpm(fan.highestRPM))")
+    }
+
     var body: some View {
         VStack(spacing: 4) {
             GeometryReader { proxy in
@@ -251,9 +256,9 @@ struct RangeBar: View {
             .frame(height: 6)
             .frame(height: Theme.speedBandHeight)
             HStack {
-                Text("Min \(Format.rpm(fan.lowestRPM))")
+                Text(ends.lowest)
                 Spacer()
-                Text("Max \(Format.rpm(fan.highestRPM))")
+                Text(ends.highest)
             }
             .font(.caption)
             .foregroundStyle(.supporting)

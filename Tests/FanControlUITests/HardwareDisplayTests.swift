@@ -46,6 +46,16 @@ final class HardwareDisplayTests: XCTestCase {
         XCTAssertNil(DetailsTogglePill(model: h.model, expanded: false, action: {}).fanSummary, "this Mac has no fans")
     }
 
+    func testRangeBarShowsNoEndsWithoutAUsableRange() {
+        func bar(_ maximum: Double) -> RangeBar {
+            RangeBar(fan: FanReading(index: 0, name: "Fan", currentRPM: 3000, minRPM: 0, maxRPM: maximum, targetRPM: nil, isForced: true))
+        }
+        XCTAssertEqual(bar(0).ends.lowest, "Min —")
+        XCTAssertEqual(bar(0).ends.highest, "Max —")
+        XCTAssertEqual(bar(6000).ends.lowest, "Min 0")
+        XCTAssertEqual(bar(6000).ends.highest, "Max 6,000")
+    }
+
     func testRangeBarDoesNotShowImplausibleReadingsAsFullSpeed() {
         let fan = FanReading(index: 0, name: "Fan", currentRPM: .infinity, minRPM: 1200, maxRPM: 5779,
                              targetRPM: nil, isForced: false)

@@ -658,6 +658,37 @@ final class SetupTests: XCTestCase {
         XCTAssertNil(h.model.setupStep)
     }
 
+    func testRemovingTheHelperForgetsSpeedsTheAppHadGivenUpOn() async {
+        let h = Harness { $0.maxReapplies = 0 }
+        await h.start()
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+        h.control.dropControl(reason: nil)
+        await h.poll()
+        XCTAssertEqual(h.model.notice, .stoppedReapplying)
+        XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [0: .custom(rpm: 3000)], "still saved")
+
+        await h.model.removeHelper()
+        XCTAssertTrue(PreferencesCoder(store: h.store).loadIntent().isEmpty)
+        let next = Harness(store: h.store)
+        await next.start()
+        XCTAssertTrue(next.control.forced.isEmpty)
+    }
+
+    func testSetupIsOfferedOnlyOnceFansWereRead() async {
+        let h = Harness(installed: false)
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.start()
+        XCTAssertNil(h.model.setupStep, "this Mac may have none")
+
+        h.fans.error = nil
+        await h.poll()
+        XCTAssertEqual(h.model.setupStep, .notInstalled)
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.poll()
+        XCTAssertEqual(h.model.setupStep, .notInstalled, "it has some")
+    }
+
     func testRemoveHelperReturnsToSetup() async {
         let h = Harness()
         await h.start()
