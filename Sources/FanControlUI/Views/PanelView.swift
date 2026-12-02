@@ -202,16 +202,17 @@ private struct FanlessInfoPill: View {
 
 /// Compact floating Control Center glass pill that reveals or hides individual fan controls
 /// and temperature sensors, showing a live one-line summary while collapsed.
-private struct DetailsTogglePill: View {
+struct DetailsTogglePill: View {
     let model: AppModel
     let expanded: Bool
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var peakRPM: Double { model.fans.map(\.currentRPM).max() ?? 0 }
+    private var peakRPM: Double? { Format.peakRPM(in: model.fans) }
 
-    private var fanSummary: String? {
+    var fanSummary: String? {
         guard !model.fans.isEmpty else { return nil }
+        guard let peakRPM else { return "Fan speed unavailable" }
         if peakRPM < 100 && !model.anyFanForced {
             return "Resting"
         }
@@ -244,7 +245,7 @@ private struct DetailsTogglePill: View {
                     if let fanSummary {
                         Text(fanSummary)
                             .foregroundStyle(.supporting)
-                            .contentTransition(.numericText(value: peakRPM))
+                            .contentTransition(.numericText(value: peakRPM ?? 0))
                     }
                     if fanSummary != nil && tempSummary != nil {
                         Text("·")

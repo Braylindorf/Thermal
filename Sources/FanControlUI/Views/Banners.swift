@@ -6,17 +6,21 @@ struct NoticeBanner: View {
     let model: AppModel
     let notice: ControlNotice
 
-    private var content: (symbol: String, title: String, body: String, tint: Color) {
+    var content: (symbol: String, title: String, body: String, tint: Color) {
         let resume = model.resumeTemperatureText
         switch notice {
         case .failsafe(let hottest):
-            let reading = hottest.map { " (\(Format.temperature($0, unit: model.settings.unit)))" } ?? ""
-            return ("thermometer.sun.fill", "macOS is cooling your Mac",
-                    "It got very warm\(reading), so the safety limit handed every fan back to macOS. Full Blast still works; lower speeds return once it's below \(resume).",
+            let reading = hottest.map { "The helper reads \(Format.temperature($0, unit: model.settings.unit))." }
+                ?? "The helper couldn't read the temperature."
+            let cooling = model.forcedTargets.isEmpty
+                ? "macOS is managing the fans."
+                : "Fans still held at full speed can stay there."
+            return ("thermometer.sun.fill", "Thermal safety limit active",
+                    "\(reading) \(cooling) Full Blast is available. Lower speeds are available below \(resume).",
                     .orange)
         case .cooled:
             return ("checkmark.circle.fill", "Your Mac has cooled down",
-                    "Fans are on Auto. You can bring back the speeds you had set.", .green)
+                    "You can bring back the speeds you had set.", .green)
         case .reverted(let reason):
             return ("hand.raised.fill", "Fans were handed back to macOS", reason, .blue)
         case .stoppedReapplying:
@@ -103,6 +107,7 @@ struct MessageBanner: View {
 struct SetupCard: View {
     let model: AppModel
     let step: SetupStep
+    static let installingTitle = "Setting up fan control…"
 
     private var copy: (title: String, body: String, button: String)? {
         switch step {
@@ -166,7 +171,7 @@ struct SetupCard: View {
                                 } else {
                                     Color.clear.frame(width: 16, height: 16)
                                 }
-                                Text("Waiting for approval…")
+                                Text(Self.installingTitle)
                             }
                             .opacity(model.isInstalling ? 1 : 0)
                         }
@@ -174,7 +179,7 @@ struct SetupCard: View {
                     .nativeGlassButton(prominent: true)
                     .controlSize(.large)
                     .disabled(model.isInstalling)
-                    .accessibilityLabel(model.isInstalling ? "Waiting for administrator approval" : copy.button)
+                    .accessibilityLabel(model.isInstalling ? Self.installingTitle : copy.button)
                 }
                 if let message = model.setupMessage {
                     Label(message.text, systemImage: message.kind == .error ? "exclamationmark.circle.fill" : "info.circle")

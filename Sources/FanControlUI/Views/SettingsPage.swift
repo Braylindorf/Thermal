@@ -178,15 +178,15 @@ struct SettingsPage: View {
         }
     }
 
-    private var menuBarPreviewText: String? {
+    var menuBarPreviewText: String? {
         var parts: [String] = []
         if model.settings.readout.showsTemperature {
             let celsius = model.menuBarTemperatureReading()?.celsius ?? model.hottest?.celsius ?? 58
             parts.append(Format.temperatureShort(celsius, unit: model.settings.unit))
         }
         if !model.isFanless && model.settings.readout.showsFanSpeed {
-            let rpm = model.fans.map(\.currentRPM).max() ?? 1800
-            parts.append(Format.rpmCompact(rpm))
+            let rpm = model.fans.isEmpty ? 1800 : Format.peakRPM(in: model.fans)
+            parts.append(rpm.map(Format.rpmCompact) ?? "—")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }

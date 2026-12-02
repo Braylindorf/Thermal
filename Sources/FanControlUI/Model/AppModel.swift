@@ -632,8 +632,8 @@ public final class AppModel {
         if settings.readout.showsTemperature, let shown = shownTemperature, shown.unit == settings.unit {
             parts.append("\(shown.degrees)°")
         }
-        if settings.readout.showsFanSpeed, let fastest = latestFans.map(\.currentRPM).max() {
-            parts.append(Format.rpmCompact(fastest))
+        if settings.readout.showsFanSpeed, !latestFans.isEmpty {
+            parts.append(Format.peakRPM(in: latestFans).map(Format.rpmCompact) ?? "—")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }

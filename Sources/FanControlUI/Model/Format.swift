@@ -14,6 +14,10 @@ enum Format {
         (0...FanSafetyLimits.implausibleMaxRPM).contains(value)
     }
 
+    static func peakRPM(in fans: [FanReading]) -> Double? {
+        fans.lazy.map(\.currentRPM).filter(isPlausibleRPM).max()
+    }
+
     /// "2,145"
     static func rpm(_ value: Double) -> String {
         guard isPlausibleRPM(value) else { return "—" }

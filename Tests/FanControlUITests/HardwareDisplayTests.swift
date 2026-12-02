@@ -16,6 +16,28 @@ final class HardwareDisplayTests: XCTestCase {
         }
     }
 
+    func testAHealthyFanSuppliesTheSpeedReadoutWhenAnotherReadingIsBad() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(readout: .fanSpeed))
+        let h = Harness(store: store)
+        h.fans.fans = [
+            FakeFans.standard[0],
+            FanReading(index: 1, name: "Right Fan", currentRPM: .infinity, minRPM: 1200, maxRPM: 6241,
+                       targetRPM: nil, isForced: false),
+        ]
+        await h.start()
+
+        XCTAssertEqual(h.model.menuBarStatus.text, "1.5k")
+        XCTAssertEqual(DetailsTogglePill(model: h.model, expanded: false, action: {}).fanSummary, "1,500 rpm")
+        XCTAssertEqual(SettingsPage(model: h.model, back: {}).menuBarPreviewText, "1.5k")
+    }
+
+    func testRangeBarDoesNotShowImplausibleReadingsAsFullSpeed() {
+        let fan = FanReading(index: 0, name: "Fan", currentRPM: .infinity, minRPM: 1200, maxRPM: 5779,
+                             targetRPM: nil, isForced: false)
+        XCTAssertEqual(RangeBar(fan: fan).fraction, 0)
+    }
+
     func testBadHardwareNumbersDisplayAsUnavailable() {
         for reading in [Double.nan, .infinity, -.infinity, .greatestFiniteMagnitude] {
             XCTAssertEqual(Format.rpm(reading), "—")
