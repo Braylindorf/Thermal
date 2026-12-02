@@ -76,7 +76,7 @@ struct CurveSensorChoices: Equatable {
 
     init(readings: [TemperatureReading], selected: CurveSensor) {
         // With nothing read yet there is no telling which groups this Mac has.
-        groups = Self.availableGroups(CurveSensor.defaultGroupChoices, readings: readings.isEmpty ? nil : readings,
+        groups = Self.availableGroups(CurveSensor.defaultGroupChoices, present: readings.isEmpty ? nil : Set(readings.map(\.group)),
                                       selected: selected) { choice in
             if case .group(let group) = choice { return group }
             return nil
@@ -94,10 +94,9 @@ struct CurveSensorChoices: Equatable {
     }
 
     static func availableGroups<Choice: Equatable>(
-        _ choices: [Choice], readings: [TemperatureReading]?, selected: Choice,
+        _ choices: [Choice], present: Set<SensorGroup>?, selected: Choice,
         groupFor: (Choice) -> SensorGroup?
     ) -> [Choice] {
-        let present = readings.map { Set($0.map(\.group)) }
         var available = choices.filter { choice in
             guard let present, let group = groupFor(choice) else { return true }
             return present.contains(group) || choice == selected

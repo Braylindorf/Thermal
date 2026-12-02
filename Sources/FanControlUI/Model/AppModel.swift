@@ -182,8 +182,11 @@ public final class AppModel {
     /// False until a temperature read has finished since launch or wake, when having no readings
     /// means nothing yet.
     @ObservationIgnored private var hasReadTemperatures = false
-    /// The same since launch only: across a sleep, the menu bar keeps what it shows.
-    @ObservationIgnored private var hasEverReadTemperatures = false
+    /// The groups in the last completed temperature read, full or not. Nil until there is one, and
+    /// kept across a sleep.
+    private var sensorGroups: Set<SensorGroup>?
+    /// Since launch only: across a sleep, the menu bar keeps what it shows.
+    private var hasEverReadTemperatures: Bool { sensorGroups != nil }
     /// nil until the first check completes.
     public private(set) var helperStatus: HelperStatus? {
         didSet {
@@ -678,12 +681,8 @@ public final class AppModel {
     }
 
     var menuBarSensorChoices: [MenuBarTemperatureSource] {
-        let fullReadings = temperatures
-        // The last full list outlasts a sleep, after which nothing has been read yet.
-        let readings = latestTemperaturesAreComplete || !hasReadTemperatures ? fullReadings : latestTemperatures
-        return CurveSensorChoices.availableGroups(MenuBarTemperatureSource.choices,
-                                                  readings: hasEverReadTemperatures ? readings : nil,
-                                                  selected: settings.menuBarSensor) { choice in
+        CurveSensorChoices.availableGroups(MenuBarTemperatureSource.choices, present: sensorGroups,
+                                           selected: settings.menuBarSensor) { choice in
             if case .group(let group) = choice { return group }
             return nil
         }
@@ -961,7 +960,8 @@ public final class AppModel {
             latestTemperatures = readings
             latestTemperaturesAreComplete = !wellKnownOnly
             hasReadTemperatures = true
-            hasEverReadTemperatures = true
+            let groups = Set(readings.map(\.group))
+            if groups != sensorGroups { sensorGroups = groups }
             updateActivity()
             publishReadings(force: false)
         }

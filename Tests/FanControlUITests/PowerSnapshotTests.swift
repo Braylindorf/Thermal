@@ -164,6 +164,33 @@ final class PowerSnapshotTests: XCTestCase {
         await h.settle()
         XCTAssertEqual(h.model.menuBarStatus.text, "—")
     }
+
+    func testTheMenuBarSensorChoicesOutlastASleepBeforeThePanelWasEverOpen() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(readout: .temperature, menuBarSensor: .group(.cpu)))
+        let h = Harness(store: store)
+        await h.start()
+        XCTAssertEqual(h.temperatures.reads, [true], "only the well-known sensors have been read")
+        let choices: [MenuBarTemperatureSource] = [.hottest, .group(.cpu), .group(.gpu), .group(.battery)]
+        XCTAssertEqual(h.model.menuBarSensorChoices, choices)
+        await h.model.systemWillSleep()
+
+        let gate = HardwareReadGate()
+        h.temperatures.readGate = gate
+        let wake = Task { await h.model.systemDidWake() }
+        await waitUntil { gate.waiting }
+        h.model.setPanelOpen(true)
+        XCTAssertEqual(h.model.menuBarSensorChoices, choices)
+
+        h.temperatures.readings.removeAll { $0.group == .battery }
+        h.temperatures.readGate = nil
+        gate.open()
+        await wake.value
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertEqual(h.model.menuBarSensorChoices, [.hottest, .group(.cpu), .group(.gpu)])
+    }
+
     func testTheMenuBarSensorChoicesStayTheSameAcrossAWake() async {
         // With the panel open or closed, the last read was a full one or of the well-known sensors.
         for panelOpen in [true, false] {
