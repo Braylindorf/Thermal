@@ -1,4 +1,5 @@
 import FanControlCore
+@testable import FanControlHelper
 @testable import HelperClient
 import XCTest
 
@@ -71,26 +72,57 @@ final class HelperClientTests: XCTestCase {
     }
 
     func testTheRealHelperGivesTheAnswerTheInstallerExpects() throws {
-        let helper = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
-            .appendingPathComponent(FanControlIdentifiers.helperExecutableName)
-        guard FileManager.default.isExecutableFile(atPath: helper.path) else {
-            throw XCTSkip("The helper wasn't built with the tests.")
+        let check = try runRealHelper("--check")
+        let reason = check.errors
+        // A virtual Mac has no fan controller to read. Nothing else excuses the helper.
+        if check.reason == .exit, check.status == 1, reason.hasPrefix("Fan hardware isn't available."),
+           reason.contains("AppleSMC") || Self.isVirtualMac {
+            throw XCTSkip(reason)
         }
+        XCTAssertEqual(check.reason, .exit, "the helper crashed")
+        XCTAssertEqual(check.status, 0, reason)
+        let install = HelperInstallation.installCommand(sourcePath: "/Test/FanControlHelper", sha256: "a")
+        XCTAssertTrue(install.contains("\nexpected_answer='\(check.output.trimmingCharacters(in: .newlines))'\n"), check.output)
+    }
+
+    func testTheRealHelperKnowsWhatTheInstallerAsksOfIt() throws {
+        // `--probe` itself would start a helper that is installed on this Mac.
+        let usage = try runRealHelper("--unknown")
+        XCTAssertEqual(usage.status, 1)
+        XCTAssertEqual(usage.errors, "Usage: FanControlHelper [--check | --probe | --selftest]\n")
+        let install = HelperInstallation.installCommand(sourcePath: "/Test/FanControlHelper", sha256: "a")
+        XCTAssertTrue(install.contains("ask 15 \"$helper_stage\" --check)"))
+        XCTAssertTrue(install.contains("ask 25 \"$helper\" --probe)"))
+        XCTAssertGreaterThan(25, HelperProbe.patience, "the probe says why it gave up before it is stopped")
+    }
+
+    private static var isVirtualMac: Bool {
+        var present: Int32 = 0
+        var size = MemoryLayout.size(ofValue: present)
+        return sysctlbyname("kern.hv_vmm_present", &present, &size, nil, 0) == 0 && present != 0
+    }
+
+    private func runRealHelper(_ argument: String) throws
+        -> (reason: Process.TerminationReason, status: Int32, output: String, errors: String) {
         let process = Process()
         let (output, errors) = (Pipe(), Pipe())
-        process.executableURL = helper
-        process.arguments = ["--check"]
+        process.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+            .appendingPathComponent(FanControlIdentifiers.helperExecutableName)
+        process.arguments = [argument]
         process.standardOutput = output
         process.standardError = errors
+        let ended = expectation(description: "the helper ends")
+        process.terminationHandler = { _ in ended.fulfill() }
         try process.run()
-        let answer = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let reason = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        process.waitUntilExit()
-        XCTAssertFalse(reason.contains("Usage") || reason.contains("root"), reason)
-        // A virtual Mac has no fan controller to read.
-        guard process.terminationStatus == 0 else { throw XCTSkip(reason) }
-        let install = HelperInstallation.installCommand(sourcePath: "/Test/FanControlHelper", sha256: "a")
-        XCTAssertTrue(install.contains("\nexpected_answer='\(answer.trimmingCharacters(in: .newlines))'\n"), answer)
+        if XCTWaiter().wait(for: [ended], timeout: 60) != .completed {
+            kill(process.processIdentifier, SIGKILL)
+            process.waitUntilExit()
+            XCTFail("FanControlHelper \(argument) hung")
+        }
+        // Either answer is far smaller than what a pipe holds.
+        return (process.terminationReason, process.terminationStatus,
+                String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
+                String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
     }
 
     func testAdministratorCancellationMapping() {
