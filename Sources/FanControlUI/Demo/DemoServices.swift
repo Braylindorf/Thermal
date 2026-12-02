@@ -35,13 +35,31 @@ final class DemoMachine: @unchecked Sendable {
     ]
     /// Extra heat injected by "Simulate overheating"; decays over time.
     private var overheat: Double = 0
-    private var installed = false
+    private var installed: Bool = ProcessInfo.processInfo.environment["FANCONTROL_DEMO_INSTALLED"] == "1"
     private var lastHeartbeat = Date()
     private var failsafeActive = false
     private var lastRevertReason: String?
     private var outcome: DemoInstallOutcome = .succeed
     /// Base temperature of the hottest sensor, before per-sensor offsets.
     private var coreTemperature: Double = 58
+
+    init() {
+        let env = ProcessInfo.processInfo.environment
+        if env["FANCONTROL_DEMO_FANLESS"] == "1" {
+            fans = []
+            return
+        }
+        if env["FANCONTROL_DEMO_CUSTOM"] == "1" {
+            installed = true
+            fans[0].forcedTarget = 3600
+            fans[0].currentRPM = 3420
+        }
+        if env["FANCONTROL_DEMO_FAILSAFE"] == "1" {
+            installed = true
+            fans[0].forcedTarget = 2400
+            simulateOverheat()
+        }
+    }
 
     // Sensors: (id, name, group, offset from core temperature, well known)
     private let sensors: [(String, String, SensorGroup, Double, Bool)] = {
@@ -75,7 +93,7 @@ final class DemoMachine: @unchecked Sendable {
 
         // A gentle, irregular workload.
         let load = 0.5 + 0.28 * sin(t / 23) + 0.14 * sin(t / 7.3) + 0.06 * sin(t / 2.1)
-        let airflow = fans.map { $0.currentRPM / $0.maxRPM }.reduce(0, +) / Double(fans.count)
+        let airflow = fans.isEmpty ? 0 : fans.map { $0.currentRPM / $0.maxRPM }.reduce(0, +) / Double(fans.count)
         let equilibrium = 44 + load * 30 - airflow * 16 + overheat
         coreTemperature += (equilibrium - coreTemperature) * min(1, dt / 4)
         overheat *= exp(-dt / 14)

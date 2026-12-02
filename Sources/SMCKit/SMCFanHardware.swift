@@ -33,10 +33,10 @@ package final class SMCFanHardware {
         let mode = try mode(index)
         if Self.automatic(mode) { return nil }
         let target = try requiredNumber(reader, "F\(index)Tg")
-        guard let rpm = Int(exactly: target) else {
+        guard target.isFinite, target >= 0, target <= Double(Int.max) else {
             throw FanControlError.hardwareUnavailable("Fan \(index + 1) has an unreadable manual target.")
         }
-        return rpm
+        return Int(target.rounded())
     }
 
     package func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws {
@@ -56,7 +56,7 @@ package final class SMCFanHardware {
         }
         try checkSafety()
         if mode.bytes[0] != 1 {
-            try enterManual(mode, checkSafety: checkSafety)
+            try enterManual(mode, index: index, checkSafety: checkSafety)
         }
 
         try checkSafety()
@@ -71,11 +71,11 @@ package final class SMCFanHardware {
             try writeRegister(target, bytes)
         } catch SMCIOError.firmware(0x87) {
             // Some firmware reports a size mismatch despite applying the
-            // target. Only the exact readback below can establish success.
+            // target. Only the readback below can establish success.
         }
         for attempt in 0...10 {
             try checkSafety()
-            if try manualTarget(index) == rpm { return }
+            if let actual = try manualTarget(index), abs(actual - rpm) <= 1 { return }
             if attempt < 10 { pause(0.05) }
         }
         throw FanControlError.rejected("The SMC did not confirm fan \(index + 1)'s manual target.")
@@ -106,8 +106,9 @@ package final class SMCFanHardware {
         discoverTemperatureKeys()
         var hottest: Double?
         for key in temperatureKeys {
-            if let temperature = reader.readValue(key)?.doubleValue, temperature > (hottest ?? 0) {
-                // Count any positive finite reading, including an unexpectedly high one.
+            if let temperature = reader.readValue(key)?.doubleValue,
+               FanSafetyLimits.isPlausibleCelsius(temperature),
+               temperature > (hottest ?? -Double.infinity) {
                 hottest = temperature
             }
         }
@@ -142,7 +143,8 @@ package final class SMCFanHardware {
     private func mode(_ index: Int) throws -> SMCValue {
         let upper = "F\(index)Md"
         let lower = "F\(index)md"
-        guard let register = try readRegister(upper) ?? readRegister(lower),
+        let allLower = "f\(index)md"
+        guard let register = try readRegister(upper) ?? readRegister(lower) ?? readRegister(allLower),
               Self.isByte(register), [0, 1, 2, 3].contains(register.bytes[0]) else {
             throw FanControlError.hardwareUnavailable("Missing or unsupported SMC mode register \(upper)/\(lower).")
         }
@@ -157,25 +159,34 @@ package final class SMCFanHardware {
         return register
     }
 
-    private func enterManual(_ mode: SMCValue, checkSafety: () throws -> Void) throws {
+    private func enterManual(_ mode: SMCValue, index: Int, checkSafety: () throws -> Void) throws {
+        var blockedByFirmware = false
         do {
             try writeRegister(mode, [1])
-            return
-        } catch SMCIOError.firmware(0x82) {
-            guard let unlock = try unlockRegister() else {
-                throw FanControlError.rejected("The SMC blocked manual mode and exposes no Ftst unlock register.")
-            }
-            if unlock.bytes[0] == 0 { try writeRegister(unlock, [1]) }
+            // Confirm the write stuck. On M3/M4/M5 firmware thermalmonitord can silently
+            // revert F<n>Md back to Mode 3 without returning a firmware error code.
+            if try self.mode(index).bytes[0] == 1 { return }
+        } catch SMCIOError.firmware(let code) where code == 0x82 || code == 0x85 {
+            blockedByFirmware = true
         }
-        // Documented on some M3/M4 firmware. Cap the wait and check
-        // cancellation and thermal safety while the system is yielding.
+
+        guard let unlock = try unlockRegister() else {
+            let reason = blockedByFirmware
+                ? "The SMC blocked manual mode and exposes no Ftst unlock register."
+                : "The SMC did not enter manual mode and exposes no Ftst unlock register."
+            throw FanControlError.rejected(reason)
+        }
+        if unlock.bytes[0] == 0 { try writeRegister(unlock, [1]) }
+
+        // Documented on M3/M4/M5 firmware: thermalmonitord can take several seconds to yield
+        // after Ftst=1. Cap the wait and check cancellation and thermal safety on every step.
         for _ in 0..<65 {
             pause(0.10)
             try checkSafety()
             do {
                 try writeRegister(mode, [1])
-                return
-            } catch SMCIOError.firmware(0x82) {
+                if try self.mode(index).bytes[0] == 1 { return }
+            } catch SMCIOError.firmware(let code) where code == 0x82 || code == 0x85 {
                 continue
             }
         }

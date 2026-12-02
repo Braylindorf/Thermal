@@ -743,6 +743,29 @@ final class LoginItemTests: XCTestCase {
 
 @MainActor
 final class TemperaturePresentationTests: XCTestCase {
+    func testFanlessMacDetectionAndMenuBarBehavior() async {
+        let h = Harness(installed: false)
+        h.fans.fans = []
+        XCTAssertFalse(h.model.hasLoadedFans)
+        XCTAssertFalse(h.model.isFanless, "not fanless until the first fan read succeeds")
+
+        await h.start()
+        XCTAssertTrue(h.model.hasLoadedFans)
+        XCTAssertTrue(h.model.isFanless)
+        XCTAssertTrue(h.model.menuBarStatus.spoken.contains("Passively cooled Mac"))
+
+        // Fan-speed readout produces no text on a fanless Mac and stays on idle cadence.
+        h.model.settings.readout = .fanSpeed
+        XCTAssertNil(h.model.menuBarText)
+        XCTAssertEqual(h.model.pollInterval, max(h.model.config.idleInterval, h.model.config.backgroundInterval))
+
+        // Temperature readout still works normally on a fanless Mac.
+        h.model.settings.readout = .temperature
+        await h.settle()
+        XCTAssertEqual(h.model.menuBarText, Format.temperatureShort(66, unit: h.model.settings.unit))
+        XCTAssertEqual(h.model.pollInterval, h.model.config.backgroundInterval)
+    }
+
     func testHeadlineHiddenSensorsAndUnits() async {
         let h = Harness()
         await h.start()

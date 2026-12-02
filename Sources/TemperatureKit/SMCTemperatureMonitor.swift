@@ -8,10 +8,10 @@ import Foundation
 /// only reads known-valid sensor keys with minimal allocations.
 public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Sendable {
     /// Minimum plausible reading in Celsius (filters 0.0 and negative sentinel values).
-    public static let minPlausibleCelsius: Double = 1.0
+    public static let minPlausibleCelsius: Double = FanSafetyLimits.minPlausibleCelsius
     /// Maximum plausible reading in Celsius (filters 127-129 C disconnected sentinels
     /// while preserving hot Silicon/Intel core peaks under heavy load).
-    public static let maxPlausibleCelsius: Double = 125.0
+    public static let maxPlausibleCelsius: Double = FanSafetyLimits.maxPlausibleCelsius
 
     private struct DiscoveredSensor: Sendable {
         let key: String

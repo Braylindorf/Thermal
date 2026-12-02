@@ -291,6 +291,21 @@ final class FanControllerTests: XCTestCase {
         XCTAssertTrue(controller.canExit)
     }
 
+    func testOneRPMReadbackToleranceDoesNotTriggerUnexpectedRevert() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 3200)
+        smc.targets[0] = 3201
+        clock.now = 2
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3201])
+        XCTAssertNil(controller.state().lastAutomaticRevertReason)
+
+        // Larger drift still triggers automatic revert.
+        smc.targets[0] = 3210
+        clock.now = 4
+        XCTAssertEqual(controller.state().forcedTargets, [:])
+        XCTAssertNotNil(controller.state().lastAutomaticRevertReason)
+    }
+
     func testStateTracksHardwareReclaimAndDoesNotForceItAgain() throws {
         let (controller, smc, _) = fixture()
         _ = try controller.setTarget(0, rpm: 3200)

@@ -20,11 +20,18 @@ struct FansSection: View {
         } else if model.fans.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeader(title: "Fans")
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Reading fans…").font(.callout).foregroundStyle(.supporting)
+                if model.hasLoadedFans {
+                    Text("This Mac has no fans.")
+                        .font(.callout)
+                        .foregroundStyle(.supporting)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Reading fans…").font(.callout).foregroundStyle(.supporting)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 54)
                 }
-                .frame(maxWidth: .infinity, minHeight: 54)
             }
             .padding(Theme.modulePadding)
             .controlCenterGlass(cornerRadius: Theme.moduleRadius)

@@ -211,8 +211,10 @@ package final class FanController {
                 if let actual = try hardware.manualTarget(index) {
                     confirmed[index] = actual
                     let range = try hardware.ratedRange(index)
-                    unexpected = unexpected || actual != expected || !Self.validRange(range)
-                        || Double(actual) < range.min || Double(actual) > range.max
+                    let minBound = Int(range.min.rounded(.down))
+                    let maxBound = Int(range.max.rounded(.up))
+                    unexpected = unexpected || abs(actual - expected) > 1 || !Self.validRange(range)
+                        || actual < minBound || actual > maxBound
                 } else if !cleanupPending {
                     unexpected = true
                 }

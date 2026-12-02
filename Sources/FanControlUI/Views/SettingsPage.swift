@@ -40,9 +40,11 @@ struct SettingsPage: View {
 
             group("General") {
                 launchAtLogin
-                Divider()
-                row(caption: "Puts your Custom speeds back when the app starts. Off: every fan starts on Auto.") {
-                    SettingSwitch(title: "Restore my fan settings on launch", isOn: $model.settings.restoreOnLaunch)
+                if !model.isFanless {
+                    Divider()
+                    row(caption: "Puts your Custom speeds back when the app starts. Off: every fan starts on Auto.") {
+                        SettingSwitch(title: "Restore my fan settings on launch", isOn: $model.settings.restoreOnLaunch)
+                    }
                 }
             }
 
@@ -68,8 +70,10 @@ struct SettingsPage: View {
                 }
             }
 
-            group("Fan Control Helper") {
-                helperSection
+            if !model.isFanless || helperIsInstalled {
+                group("Fan Control Helper") {
+                    helperSection
+                }
             }
 
             if let demo = model.demo {
@@ -107,15 +111,28 @@ struct SettingsPage: View {
             }
             .font(.callout)
 
-            Picker("Menu bar", selection: $model.settings.readout) {
-                Text("Icon").tag(MenuBarReadout.iconOnly).accessibilityLabel(MenuBarReadout.iconOnly.title)
-                Text("Temp").tag(MenuBarReadout.temperature).accessibilityLabel(MenuBarReadout.temperature.title)
-                Text("Speed").tag(MenuBarReadout.fanSpeed).accessibilityLabel(MenuBarReadout.fanSpeed.title)
-                Text("Both").tag(MenuBarReadout.both).accessibilityLabel(MenuBarReadout.both.title)
+            if model.isFanless {
+                Picker("Menu bar", selection: Binding(
+                    get: { model.settings.readout.showsTemperature ? MenuBarReadout.temperature : .iconOnly },
+                    set: { model.settings.readout = $0 }
+                )) {
+                    Text("Icon").tag(MenuBarReadout.iconOnly).accessibilityLabel(MenuBarReadout.iconOnly.title)
+                    Text("Temp").tag(MenuBarReadout.temperature).accessibilityLabel(MenuBarReadout.temperature.title)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Menu bar readout")
+            } else {
+                Picker("Menu bar", selection: $model.settings.readout) {
+                    Text("Icon").tag(MenuBarReadout.iconOnly).accessibilityLabel(MenuBarReadout.iconOnly.title)
+                    Text("Temp").tag(MenuBarReadout.temperature).accessibilityLabel(MenuBarReadout.temperature.title)
+                    Text("Speed").tag(MenuBarReadout.fanSpeed).accessibilityLabel(MenuBarReadout.fanSpeed.title)
+                    Text("Both").tag(MenuBarReadout.both).accessibilityLabel(MenuBarReadout.both.title)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Menu bar readout")
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("Menu bar readout")
         }
     }
 
@@ -125,7 +142,7 @@ struct SettingsPage: View {
             let celsius = model.hottest?.celsius ?? 58
             parts.append(Format.temperatureShort(celsius, unit: model.settings.unit))
         }
-        if model.settings.readout.showsFanSpeed {
+        if !model.isFanless && model.settings.readout.showsFanSpeed {
             let rpm = model.fans.map(\.currentRPM).max() ?? 1800
             parts.append(Format.rpmCompact(rpm))
         }
@@ -189,6 +206,13 @@ struct SettingsPage: View {
 
     // MARK: Helper
 
+    private var helperIsInstalled: Bool {
+        switch model.helperStatus {
+        case .ready, .needsUpdate, .unreachable: return true
+        default: return false
+        }
+    }
+
     @ViewBuilder private var helperSection: some View {
         let statusInfo: (text: String, color: Color?) = {
             switch model.helperStatus {
@@ -199,12 +223,7 @@ struct SettingsPage: View {
             case .ready: return ("Installed", .green)
             }
         }()
-        let installed: Bool = {
-            switch model.helperStatus {
-            case .ready, .needsUpdate, .unreachable: return true
-            default: return false
-            }
-        }()
+        let installed = helperIsInstalled
 
         HStack(spacing: 8) {
             Text("Status")

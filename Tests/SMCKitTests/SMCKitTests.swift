@@ -170,7 +170,7 @@ final class SMCKitTests: XCTestCase {
         XCTAssertThrowsError(try hardware.hold(0, rpm: 3500, checkSafety: {}))
     }
 
-    func testTemperatureScanPrefiltersByTypeAndReadsInitiallyZeroSensor() {
+    func testTemperatureScanPrefiltersByTypeAndIgnoresImplausibleSentinels() {
         let smc = FakeSMC()
         smc.values = [
             "TC0P": float("TC0P", 65),
@@ -178,23 +178,89 @@ final class SMCKitTests: XCTestCase {
             "Tbad": byte("Tbad", 200),
             "Tnan": float("Tnan", .nan),
             "Tzer": float("Tzer", 0),
+            "Tsen": float("Tsen", 128), // disconnected sentinel (> 125 C)
             "Pbad": float("Pbad", 200)
         ]
         let hardware = smc.hardware()
         XCTAssertEqual(hardware.hottestCelsius(), 96)
-        XCTAssertEqual(smc.metadataReads.sorted(), ["TC0P", "TG0P", "Tbad", "Tnan", "Tzer"])
-        XCTAssertEqual(smc.reads.sorted(), ["TC0P", "TG0P", "Tnan", "Tzer"])
+        XCTAssertEqual(smc.metadataReads.sorted(), ["TC0P", "TG0P", "Tbad", "Tnan", "Tsen", "Tzer"])
+        XCTAssertEqual(smc.reads.sorted(), ["TC0P", "TG0P", "Tnan", "Tsen", "Tzer"])
 
+        // A genuine overheat (105 C) still trips failsafe, whereas a bogus 500 C float is ignored.
         smc.reads.removeAll()
         smc.values.removeValue(forKey: "TG0P")
         smc.values["Tzer"] = float("Tzer", 500)
-        XCTAssertEqual(hardware.hottestCelsius(), 500)
-        XCTAssertEqual(smc.metadataReads.count, 5)
-        XCTAssertEqual(smc.reads.sorted(), ["TC0P", "TG0P", "Tnan", "Tzer"])
+        XCTAssertEqual(hardware.hottestCelsius(), 65)
+        smc.values["Tzer"] = float("Tzer", 105)
+        XCTAssertEqual(hardware.hottestCelsius(), 105)
+        XCTAssertEqual(smc.metadataReads.count, 6)
 
+        // When only implausible readings remain, hottestCelsius() returns nil so failsafe engages.
         smc.values.removeValue(forKey: "TC0P")
         smc.values["Tzer"] = float("Tzer", -1)
         XCTAssertNil(hardware.hottestCelsius())
+    }
+
+    func testMissingFNumWithLiveSMCReturnsZeroFans() throws {
+        let smc = FakeSMC()
+        let monitor = SMCFanMonitor(reader: smc)
+        // Dead SMC (neither FNum nor #KEY): throws hardwareUnavailable.
+        XCTAssertThrowsError(try monitor.readFans())
+
+        // Live fanless SMC (MacBook Air: #KEY present, FNum absent): returns [].
+        smc.values["#KEY"] = SMCValue(key: "#KEY", dataType: "ui32", bytes: [0, 0, 1, 0])
+        XCTAssertEqual(try monitor.readFans(), [])
+    }
+
+    func testHardwareFanIDNamingAndFallback() throws {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 0)
+        smc.addFan(1, modeKey: "F1Md", mode: 0)
+        smc.addFan(2, modeKey: "F2Md", mode: 0)
+        // {fds} 4 metadata bytes + 12 ASCII label bytes
+        let leftSide: [UInt8] = [0, 0, 0, 0] + Array("Left side   ".utf8)
+        let pcie: [UInt8] = [0, 0, 0, 0] + Array("PCIe\0\0\0\0\0\0\0\0".utf8)
+        smc.values["F0ID"] = SMCValue(key: "F0ID", dataType: "fds ", bytes: leftSide)
+        smc.values["F1ID"] = SMCValue(key: "F1ID", dataType: "{fds}", bytes: pcie)
+        smc.values["F2ID"] = SMCValue(key: "F2ID", dataType: "ch8*", bytes: Array("Exhaust\0".utf8))
+
+        let fans = try SMCFanMonitor(reader: smc).readFans()
+        XCTAssertEqual(fans.map(\.name), ["Left Side", "PCIe", "Exhaust"])
+    }
+
+    func testMode3SilentOverrideFallsBackToFtstUnlock() throws {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 3)
+        smc.values["Ftst"] = byte("Ftst", 0)
+        // Simulate M3/M4/M5 thermalmonitord silently keeping F0Md at Mode 3 until Ftst=1.
+        var silentRevertActive = true
+        smc.beforeWrite = { [weak smc] key, bytes in
+            if key == "Ftst", bytes == [1] {
+                silentRevertActive = false
+            }
+            if key == "F0Md", bytes == [1], silentRevertActive {
+                // Succeeds without throwing, but firmware keeps Mode 3.
+                smc?.overrideNextWrite = [3]
+            }
+        }
+        let hardware = smc.hardware()
+        try hardware.hold(0, rpm: 3600, checkSafety: {})
+        XCTAssertEqual(try hardware.manualTarget(0), 3600)
+        XCTAssertEqual(smc.events, ["F0Md=1", "Ftst=1", "F0Md=1", "F0Tg=3600"])
+    }
+
+    func testFractionalTargetReadbackWithinOneRPMIsAccepted() throws {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 0)
+        smc.beforeWrite = { [weak smc] key, _ in
+            if key == "F0Tg" {
+                let quantized: Float = 3250.4
+                smc?.overrideNextWrite = (0..<4).map { UInt8(truncatingIfNeeded: quantized.bitPattern >> (8 * $0)) }
+            }
+        }
+        let hardware = smc.hardware()
+        try hardware.hold(0, rpm: 3250, checkSafety: {})
+        XCTAssertEqual(try hardware.manualTarget(0), 3250)
     }
 
     func testTemperatureScanRetriesUnreadableMetadataAndValues() {
@@ -233,6 +299,7 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
     var keyInfoResponse: (status: kern_return_t, firmware: UInt8) = (KERN_SUCCESS, 0)
     var readResponse: (status: kern_return_t, firmware: UInt8) = (KERN_SUCCESS, 0)
     var beforeWrite: ((String, [UInt8]) throws -> Void)?
+    var overrideNextWrite: [UInt8]?
 
     func readValue(_ key: String) -> SMCValue? {
         reads.append(key)
@@ -287,7 +354,9 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
             let value = SMCValue(key: original.key, dataType: original.dataType, bytes: bytes)
             self.events.append("\(original.key)=\(Int(value.doubleValue!))")
             try self.beforeWrite?(original.key, bytes)
-            self.values[original.key] = value
+            let storedBytes = self.overrideNextWrite ?? bytes
+            self.overrideNextWrite = nil
+            self.values[original.key] = SMCValue(key: original.key, dataType: original.dataType, bytes: storedBytes)
         }, pause: { _ in })
     }
 }

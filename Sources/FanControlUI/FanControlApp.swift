@@ -19,6 +19,18 @@ public enum FanControlApp {
     @MainActor
     static func makeModel(services: AppServices, isDemo: Bool) -> AppModel {
         let store: PreferenceStore = isDemo ? InMemoryPreferenceStore() : UserDefaultsPreferenceStore.appDomain()
+        if isDemo {
+            let env = ProcessInfo.processInfo.environment
+            let coder = PreferencesCoder(store: store)
+            if env["FANCONTROL_DEMO_CUSTOM"] == "1" {
+                coder.save([0: .custom(rpm: 3600)])
+            }
+            if env["FANCONTROL_DEMO_READOUT"] == "both" {
+                var settings = coder.loadSettings()
+                settings.readout = .both
+                coder.save(settings)
+            }
+        }
         let loginItem: LoginItemControlling = isDemo
             ? UnavailableLoginItem(reason: "Not available in the demo.")
             : SystemLoginItem()
@@ -53,7 +65,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // FANCONTROL_DEMO_OPEN_PANEL=1 opens the demo's panel at launch, for screenshots.
             if model.isDemo, ProcessInfo.processInfo.environment["FANCONTROL_DEMO_OPEN_PANEL"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                    MainActor.assumeIsolated { self?.statusItem?.open() }
+                    MainActor.assumeIsolated {
+                        self?.statusItem?.open()
+                        if ProcessInfo.processInfo.environment["FANCONTROL_DEMO_PRINT_FRAME"] == "1" {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                                MainActor.assumeIsolated {
+                                    if let info = self?.statusItem?.panelCaptureInfo() {
+                                        print(info)
+                                        fflush(stdout)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

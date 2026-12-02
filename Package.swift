@@ -30,7 +30,7 @@ let package = Package(
             name: "MacFanControl",
             dependencies: ["FanControlCore", "SMCKit", "HelperClient", "TemperatureKit", "FanControlUI"]
         ),
-        .executableTarget(name: "smcprobe", dependencies: ["FanControlCore", "SMCKit"]),
+        .executableTarget(name: "smcprobe", dependencies: ["FanControlCore", "SMCKit", "TemperatureKit"]),
 
         .testTarget(name: "FanControlCoreTests", dependencies: ["FanControlCore"]),
         .testTarget(name: "SMCKitTests", dependencies: ["FanControlCore", "SMCKit"]),

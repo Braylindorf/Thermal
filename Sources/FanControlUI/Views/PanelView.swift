@@ -5,8 +5,14 @@ import FanControlCore
 /// The window that opens from the menu bar icon.
 struct PanelView: View {
     @Bindable var model: AppModel
-    @State private var showingSettings = false
+    @State private var showingSettings: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(model: AppModel) {
+        self.model = model
+        let openSettings = model.isDemo && ProcessInfo.processInfo.environment["FANCONTROL_DEMO_SETTINGS"] == "1"
+        _showingSettings = State(initialValue: openSettings)
+    }
 
     private func setShowingSettings(_ show: Bool) {
         withAnimation(reduceMotion ? nil : Motion.page) {
@@ -43,11 +49,20 @@ struct MainPage: View {
     @Bindable var model: AppModel
     let openSettings: () -> Void
 
-    @State private var showingDetails = false
-    @State private var keepingDetailsMounted = false
-    @State private var revealProgress: CGFloat = 0
+    @State private var showingDetails: Bool
+    @State private var keepingDetailsMounted: Bool
+    @State private var revealProgress: CGFloat
     @State private var detailsGeneration = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(model: AppModel, openSettings: @escaping () -> Void) {
+        self.model = model
+        self.openSettings = openSettings
+        let expand = model.isDemo && ProcessInfo.processInfo.environment["FANCONTROL_DEMO_EXPAND_DETAILS"] == "1"
+        _showingDetails = State(initialValue: expand)
+        _keepingDetailsMounted = State(initialValue: expand)
+        _revealProgress = State(initialValue: expand ? 1 : 0)
+    }
 
     private var moduleTransition: AnyTransition {
         reduceMotion ? .identity : .opacity
@@ -66,22 +81,27 @@ struct MainPage: View {
                     .transition(moduleTransition)
             }
 
-            if model.controlAvailable {
-                PresetPicker(model: model)
-            } else if let step = model.setupStep {
-                SetupCard(model: model, step: step)
-            }
-
-            DetailsTogglePill(model: model, expanded: showingDetails, action: toggleDetails)
-
-            if keepingDetailsMounted {
-                VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
-                    FansSection(model: model)
-                    TemperatureSection(model: model)
-                        .detailsStage(max(model.fans.count, 1))
+            if model.isFanless {
+                FanlessInfoPill()
+                TemperatureSection(model: model)
+            } else {
+                if model.controlAvailable {
+                    PresetPicker(model: model)
+                } else if let step = model.setupStep {
+                    SetupCard(model: model, step: step)
                 }
-                .modifier(DetailsRevealModifier(progress: revealProgress))
-                .allowsHitTesting(showingDetails)
+
+                DetailsTogglePill(model: model, expanded: showingDetails, action: toggleDetails)
+
+                if keepingDetailsMounted {
+                    VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
+                        FansSection(model: model)
+                        TemperatureSection(model: model)
+                            .detailsStage(max(model.fans.count, 1))
+                    }
+                    .modifier(DetailsRevealModifier(progress: revealProgress))
+                    .allowsHitTesting(showingDetails)
+                }
             }
         }
         .animation(reduceMotion ? nil : Motion.control, value: model.notice != nil)
@@ -156,6 +176,27 @@ private struct DetailsRevealModifier: ViewModifier, Animatable {
 
     func body(content: Content) -> some View {
         content.environment(\.detailsRevealProgress, progress)
+    }
+}
+
+/// Calm glass note shown on passively cooled Macs (such as Apple Silicon MacBook Air).
+private struct FanlessInfoPill: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "leaf.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.supporting)
+                .accessibilityHidden(true)
+            Text("Passively cooled · No fans")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.primary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, minHeight: 38)
+        .controlCenterCapsuleGlass()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("This Mac is passively cooled and has no fans. Showing temperatures only.")
     }
 }
 

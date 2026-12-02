@@ -18,23 +18,64 @@ public struct SMCFanMonitor: FanMonitoring {
             let minimum = try requiredNumber(reader, prefix + "Mn")
             let maximum = try requiredNumber(reader, prefix + "Mx")
             let mode = modeRegister(reader, index)?.doubleValue
-            let name: String
-            switch count {
-            case 1: name = "Fan"
-            case 2: name = index == 0 ? "Left Fan" : "Right Fan"
-            default: name = "Fan \(index + 1)"
-            }
+            let name = Self.hardwareFanName(reader, index: index) ?? Self.defaultFanName(index: index, count: count)
             return FanReading(index: index, name: name, currentRPM: current, minRPM: minimum, maxRPM: maximum,
                               targetRPM: readsTarget ? reader.readValue(prefix + "Tg")?.doubleValue : nil,
                               isForced: mode.map { $0 == 1 || $0 == 2 }
                                   ?? legacyMask.map { ($0 & (1 << index)) != 0 } ?? false)
         }
     }
+
+    private static func defaultFanName(index: Int, count: Int) -> String {
+        switch count {
+        case 1: return "Fan"
+        case 2: return index == 0 ? "Left Fan" : "Right Fan"
+        default: return "Fan \(index + 1)"
+        }
+    }
+
+    /// Extracts a human-readable fan label from `F<n>ID` (`{fds}` / `fds ` / `ch8*`) when present.
+    static func hardwareFanName(_ reader: any SMCReading, index: Int) -> String? {
+        guard let value = reader.readValue("F\(index)ID") else { return nil }
+        return parseFanID(value)
+    }
+
+    static func parseFanID(_ value: SMCValue) -> String? {
+        let slice: ArraySlice<UInt8>
+        switch value.dataType {
+        case "fds ", "{fds}":
+            // Apple SMC FanTypeDescStruct: 4 metadata bytes followed by 12 ASCII label bytes.
+            guard value.bytes.count > 4 else { return nil }
+            slice = value.bytes.dropFirst(4)
+        case "ch8*":
+            slice = value.bytes[...]
+        default:
+            return nil
+        }
+        let rawBytes = slice.prefix { $0 != 0 }
+        guard !rawBytes.isEmpty, rawBytes.allSatisfy({ (0x20...0x7E).contains($0) }) else { return nil }
+        let trimmed = String(decoding: rawBytes, as: UTF8.self)
+            .split(whereSeparator: \.isWhitespace)
+            .map { word -> String in
+                // Preserve acronyms/mixed-case like "PCIe" or "CPU", capitalize plain lowercase words like "side".
+                let text = String(word)
+                return text == text.lowercased() ? text.capitalized : text
+            }
+            .joined(separator: " ")
+        return trimmed.isEmpty ? nil : trimmed
+    }
 }
 
 func fanCount(_ reader: any SMCReading) throws -> Int {
-    let number = try requiredNumber(reader, "FNum")
-    guard let count = Int(exactly: number), (0...10).contains(count) else {
+    guard let raw = reader.readValue("FNum") else {
+        // Fanless Apple Silicon Macs (e.g. MacBook Air) can omit FNum entirely while still
+        // exposing a live SMC with #KEY and temperature sensors.
+        if let keyCount = reader.readValue("#KEY")?.doubleValue, keyCount > 0 {
+            return 0
+        }
+        throw FanControlError.hardwareUnavailable("Missing or unreadable SMC key FNum.")
+    }
+    guard let number = raw.doubleValue, let count = Int(exactly: number), (0...10).contains(count) else {
         throw FanControlError.hardwareUnavailable("Invalid fan count in FNum.")
     }
     return count
@@ -48,5 +89,5 @@ func requiredNumber(_ reader: any SMCReading, _ key: String) throws -> Double {
 }
 
 func modeRegister(_ reader: any SMCReading, _ index: Int) -> SMCValue? {
-    reader.readValue("F\(index)Md") ?? reader.readValue("F\(index)md")
+    reader.readValue("F\(index)Md") ?? reader.readValue("F\(index)md") ?? reader.readValue("f\(index)md")
 }

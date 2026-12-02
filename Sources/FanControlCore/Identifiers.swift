@@ -28,7 +28,7 @@ public enum FanControlIdentifiers {
 
     /// Version compiled into both the app and the helper. If the installed helper
     /// reports a different value, the app offers to update it.
-    public static let helperVersion = "1.0.1"
+    public static let helperVersion = "1.0.2"
     /// Bumped only when the XPC interface changes incompatibly.
     public static let helperProtocolVersion = 1
 }
@@ -50,6 +50,17 @@ public enum FanSafetyLimits {
     /// Temperature the hottest sensor must fall below before speeds under the rated
     /// maximum are accepted again.
     public static let thermalResumeCelsius: Double = 85
+    /// Minimum plausible sensor reading in Celsius (filters 0.0 and negative sentinel values).
+    public static let minPlausibleCelsius: Double = 1.0
+    /// Maximum plausible sensor reading in Celsius (filters 127–129 °C disconnected sentinels
+    /// and non-thermal SMC config floats while keeping real Silicon/Intel thermal peaks).
+    public static let maxPlausibleCelsius: Double = 125.0
     /// A rated maximum above this is treated as a bad reading and manual control is refused.
     public static let implausibleMaxRPM: Double = 12_000
+
+    /// True when `celsius` looks like a real temperature sensor reading rather than a
+    /// disconnected sentinel or non-thermal SMC register.
+    public static func isPlausibleCelsius(_ celsius: Double) -> Bool {
+        celsius.isFinite && celsius >= minPlausibleCelsius && celsius <= maxPlausibleCelsius
+    }
 }

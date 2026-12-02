@@ -3,16 +3,23 @@ import FanControlCore
 
 struct TemperatureSection: View {
     @Bindable var model: AppModel
-    @State private var expanded = false
+    @State private var expanded: Bool
     /// Stays true until the collapse animation finishes so `SensorList` remains visible right up
     /// to the closing bottom edge of the panel and is unmounted cleanly once collapsed.
-    @State private var keepingListMounted = false
+    @State private var keepingListMounted: Bool
     /// Cached across collapse/expand so reopening opens straight to the measured height.
     @State private var measuredListHeight: CGFloat?
     /// Full height of the disclosure body (8 pt top gap + `SensorList`) so the container can
     /// animate `0 <-> disclosureHeight` while keeping `SensorList` pinned to its top edge.
     @State private var measuredDisclosureHeight: CGFloat?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(model: AppModel) {
+        self.model = model
+        let expandSensors = model.isDemo && ProcessInfo.processInfo.environment["FANCONTROL_DEMO_EXPAND_SENSORS"] == "1"
+        _expanded = State(initialValue: expandSensors)
+        _keepingListMounted = State(initialValue: expandSensors)
+    }
 
     private var unit: TemperatureUnit { model.settings.unit }
 

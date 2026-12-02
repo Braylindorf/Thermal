@@ -132,6 +132,19 @@ final class StatusItemController: NSObject {
         panel.onCancel = { [weak self] in self?.close() }
     }
 
+    /// Screen rect (top-left origin for `screencapture -R`) and window number of the live glass panel.
+    func panelCaptureInfo() -> String? {
+        guard panel.isVisible, let screen = panel.screen ?? NSScreen.main else { return nil }
+        let glass = panel.glassScreenFrame
+        let screenHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+        let pad: CGFloat = 24
+        let x = Int((glass.minX - pad).rounded())
+        let y = Int((screenHeight - glass.maxY - pad).rounded())
+        let w = Int((glass.width + pad * 2).rounded())
+        let h = Int((glass.height + pad * 2).rounded())
+        return "PANEL_CAPTURE window=\(panel.windowNumber) rect=\(x),\(y),\(w),\(h)"
+    }
+
     /// Closes the panel. On macOS 27, while the menu bar's session is running, ending the
     /// session is what closes it, so the item's highlight goes away in step with the panel.
     private func close(auto: Bool = false) {

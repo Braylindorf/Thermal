@@ -155,6 +155,8 @@ public final class AppModel {
     public private(set) var fans: [FanReading] = [] {
         didSet { if fans.map(\.isForced) != oldValue.map(\.isForced) { pollCadenceMayHaveChanged() } }
     }
+    /// True once at least one fan read has succeeded, distinguishing initial load from a fanless Mac.
+    public private(set) var hasLoadedFans = false
     public private(set) var fanReadError: String?
     /// Temperatures as the panel shows them (same publishing rule as `fans`). Always from a
     /// full read: the closed panel's well-known-only reads never land here.
@@ -302,6 +304,11 @@ public final class AppModel {
         return false
     }
 
+    /// True on passively cooled Macs (e.g. Apple Silicon MacBook Air) that report zero fans.
+    public var isFanless: Bool {
+        hasLoadedFans && fanReadError == nil && fans.isEmpty
+    }
+
     /// True while the helper refuses to hold any fan below its rated maximum because the Mac
     /// is too hot. Auto and full speed stay available: nothing cools harder than full speed.
     public var failsafeActive: Bool { helperState?.thermalFailsafeActive ?? false }
@@ -389,10 +396,11 @@ public final class AppModel {
 
     public var pollInterval: TimeInterval {
         let needsHeartbeat = anyFanForced || hasCustomIntent || isSending
+        let showsReadout = isFanless ? settings.readout.showsTemperature : (settings.readout != .iconOnly)
         var interval: TimeInterval
         if isPanelOpen {
             interval = config.foregroundInterval
-        } else if !needsHeartbeat && settings.readout == .iconOnly {
+        } else if !needsHeartbeat && !showsReadout {
             // Nothing on show and nothing for the helper to hear about: poll rarely.
             interval = max(config.idleInterval, config.backgroundInterval)
         } else {
@@ -492,8 +500,8 @@ public final class AppModel {
 
     private func updateMenuBarStatus() {
         updateShownTemperature()
-        let manual = controlAvailable ? !forcedTargets.isEmpty : latestFans.contains { $0.isForced }
-        var spoken = [manual ? "Fans under manual control" : "Fans on automatic"]
+        let manual = isFanless ? false : (controlAvailable ? !forcedTargets.isEmpty : latestFans.contains { $0.isForced })
+        var spoken = [isFanless ? "Passively cooled Mac" : (manual ? "Fans under manual control" : "Fans on automatic")]
         if let shown = shownTemperature {
             spoken.append("hottest \(shown.degrees) degrees \(shown.unit == .celsius ? "Celsius" : "Fahrenheit")")
         }
@@ -590,6 +598,7 @@ public final class AppModel {
         switch await fanTask.value {
         case .success(let readings):
             latestFans = readings
+            if !hasLoadedFans { hasLoadedFans = true }
             if fanReadError != nil { fanReadError = nil }
         case .failure(let error):
             latestFans = []
