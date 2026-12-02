@@ -36,12 +36,15 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
         var target: Int?
         /// Firmware may report a target 1 rpm off.
         var readbackOffset = 0
+        var currentRPM: Int { target ?? 1500 }
     }
 
     let time: VirtualTime
     var random: SeededGenerator
     var faults = Faults()
     var fans = [Fan(range: (1200, 5779)), Fan(range: (1199.4, 6241.75))]
+    /// The simulated Mac needs Ftst to enter manual mode, like M3–M5 firmware.
+    private(set) var isUnlocked = false
     var celsius: [String: Double] = ["Tp01": 60, "Tg01": 55, "Tx9Z": 50]
     var missingSensors: Set<String> = []
     /// Something went wrong that the helper can only answer by taking its fans back.
@@ -93,6 +96,7 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
     func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws {
         try checkSafety()
         if chance(faults.failsHolds) { throw fail("The fan did not enter manual mode.") }
+        if fans[index].target == nil { isUnlocked = true }
         if chance(faults.eventsDuringHolds) {
             let duration = Double.random(in: 0.1...3, using: &random)
             if !time.appIsStopped { appTimeSpentInHolds += duration }
@@ -116,10 +120,13 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
     }
 
     func clearUnlock() throws -> Bool {
-        guard faults.nextUnlockClearFails || chance(faults.flakyHandBacks) else { return false }
-        faults.nextUnlockClearFails = false
-        lastRefusedAuto = time.awake
-        throw fail("The SMC would not clear the unlock.")
+        if faults.nextUnlockClearFails || chance(faults.flakyHandBacks) {
+            faults.nextUnlockClearFails = false
+            lastRefusedAuto = time.awake
+            throw fail("The SMC would not clear the unlock.")
+        }
+        defer { isUnlocked = false }
+        return isUnlocked
     }
 
     func temperatureScan(including needed: Set<String>, countingMisses: Bool)
@@ -134,7 +141,7 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
         if faults.fanReadsAreEmpty { return [] }
         return fans.enumerated().map { index, fan in
             let range = faults.appRangesMissing.contains(index) ? (min: 0, max: 0) : fan.range
-            return FanReading(index: index, name: "Fan \(index + 1)", currentRPM: Double(fan.target ?? 1500), minRPM: range.min,
+            return FanReading(index: index, name: "Fan \(index + 1)", currentRPM: Double(fan.currentRPM), minRPM: range.min,
                               maxRPM: range.max, targetRPM: nil, isForced: fan.target != nil)
         }
     }
@@ -254,6 +261,7 @@ final class SimulatedHelper {
         guard isRunning else { return }
         guard let interval = controller.nextTickDelay(clientConnected: client != nil) else {
             if !hardware.manual.isEmpty { violation("exited while fans were held: \(hardware.manual)") }
+            if hardware.isUnlocked { violation("exited with the Ftst unlock still set") }
             if time.now - launchedAt < SimulatedMac.startInterval { violation("left before launchd would start the next one at once") }
             return stop()
         }
@@ -392,11 +400,11 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
 
     func noteChoice(_ fan: Int) { choices[fan] = (mac.time.newID(), appTime) }
 
-    /// The helper has come back, or the Mac has slept.
+    /// The helper was replaced, lost contact or lost a hold, or the Mac has slept.
     func expectAnotherTry() { settledRefusals = [:] }
 
     private func checkRefusal(_ fan: Int, _ rpm: Int, chosen: Int) {
-        guard let refusal = settledRefusals[fan], refusal.choice == chosen, mac.time.awake - refusal.time > 5 else { return }
+        guard let refusal = settledRefusals[fan], refusal.choice == chosen, appTime - refusal.time > 5 else { return }
         mac.violation("sent \(rpm) to fan \(fan) again by itself after it was turned down")
     }
 
@@ -519,7 +527,7 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
         do { return .ready(try await state()) } catch { return .unreachable(reason: error.localizedDescription) }
     }
 
-    func install() async throws {}
+    func install() async throws { expectAnotherTry() }
     func uninstall() async throws {}
 
     func state() async throws -> HelperState { try await request { controller, _, _ in .success(controller.state()) } }
@@ -543,7 +551,12 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
         do {
             return try await send(fanIndex, rpm, lastSeenRevertID: lastSeenRevertID, choice: choice, sent: sent, isSettled: isSettled)
         } catch FanControlError.rejected(let reason) {
-            if isSettled, choices[fanIndex]?.moment ?? 0 == choice.moment { settledRefusals[fanIndex] = (choice.moment, mac.time.awake) }
+            // A queued write can follow the first refusal. Further refusals for the same
+            // choice must not give periodic retries a fresh grace period.
+            if isSettled, choices[fanIndex]?.moment ?? 0 == choice.moment,
+               settledRefusals[fanIndex]?.choice != choice.moment {
+                settledRefusals[fanIndex] = (choice.moment, appTime)
+            }
             throw FanControlError.rejected(reason)
         }
     }
@@ -565,14 +578,19 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
                 if applied < mac.hardware.top(fanIndex) { (self.wasToldOfHandBack, self.wasToldOfNonThermalRevert) = (false, false) }
                 return .success(applied)
             } catch {
-                if case FanControlError.revertNotSeen = error { mac.count("revert not seen") }
-                if controller.cleanupPending {
+                let reply = TargetReply(error)
+                switch reply {
+                case .revertNotSeen:
+                    mac.count("revert not seen")
+                case .recoveryPending:
                     mac.count("recovery pending")
-                } else if case .failure(.rejected) = TargetReply(error).result {
+                case .rejected:
                     mac.count("refusal")
                     self.lastRefusal[fanIndex] = mac.time.newID()
+                case .requestEnded, .applied:
+                    break
                 }
-                return TargetReply(error).result
+                return reply.result
             }
         }
     }

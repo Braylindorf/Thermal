@@ -27,23 +27,25 @@ final class ControlSimulationTests: XCTestCase {
         let first = environment["THERMAL_SIMULATION_SEED"].flatMap(UInt64.init) ?? 1
         let usual: UInt64 = 60
         let runs = environment["THERMAL_SIMULATION_RUNS"].flatMap(UInt64.init) ?? (environment["THERMAL_SIMULATION_SEED"] == nil ? usual : 1)
+        var completed = 0
         var failures = 0
         var covered: [String: Int] = [:]
         for seed in first..<(first + runs) {
             let run = ControlSimulation(seed: seed, printsLog: environment["THERMAL_SIMULATION_LOG"] != nil)
             let ran = await MainThreadJobs.run(delaying: { run.mac.delay($0) }) { await run.run() }
             guard ran else { return XCTFail("This Swift runtime has no hooks to run its jobs in order") }
+            completed += 1
             for (name, count) in run.covered { covered[name, default: 0] += count }
             guard let failure = run.failure else { continue }
             failures += 1
             XCTFail("Seed \(seed): \(failure)\n" + run.log.suffix(30).joined(separator: "\n"))
             if failures == 5 { break }
         }
-        print("Simulated \(runs) runs from seed \(first): \(failures) failed.", covered.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))
+        print("Simulated \(completed) runs from seed \(first): \(failures) failed.", covered.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))
         // Runs that never get into trouble prove nothing.
-        guard runs >= usual else { return }
+        guard completed >= usual else { return }
         for needed in ["accepted speed", "thermal revert", "quiet revert", "hardware revert", "revert not seen", "restore", "helper crash", "sleep", "relaunch", "curve without inputs",
-                       "wait for launchd", "no range for the app", "refusal", "recovery pending", "temperature shown", "no temperature shown"] {
+                       "wait for launchd", "no range for the app", "refusal", "recovery pending", "temperature shown", "no temperature shown", "fan speed shown"] {
             XCTAssertGreaterThan(covered[needed] ?? 0, 0, "\(needed) never happened")
         }
     }
@@ -69,6 +71,7 @@ final class ControlSimulationTests: XCTestCase {
                 // Too short for the silence to end it.
                 await mac.time.advance(runs) {}
                 XCTAssertEqual(mac.hardware.manual, [0: 3200])
+                XCTAssertTrue(mac.hardware.isUnlocked)
                 mac.crashHelper()
                 control.die()
                 if wait > 1 {
@@ -79,6 +82,7 @@ final class ControlSimulationTests: XCTestCase {
                 XCTAssertTrue(mac.hardware.manual.isEmpty, "after running for \(runs) s")
                 await mac.time.advance(13) {}
                 XCTAssertFalse(mac.helper?.isRunning ?? true, "with nothing left to do")
+                XCTAssertTrue(mac.violations.isEmpty, mac.violations.joined(separator: "\n"))
                 let start = mac.helper?.startedAt
                 await mac.time.advance(30) {}
                 XCTAssertEqual(mac.helper?.startedAt, start, "only a crash brings it back")
@@ -309,6 +313,7 @@ final class ControlSimulation {
         await quit()
         await advance(5)
         if failure == nil, !hardware.manual.isEmpty { fail("fans still held after quitting: \(hardware.manual)") }
+        if failure == nil, hardware.isUnlocked { fail("Ftst unlock still set after quitting") }
         app = nil
     }
 
@@ -797,6 +802,17 @@ final class ControlSimulation {
             }
         }
         if !isRight { fail("\(when): the menu bar shows \(model.menuBarStatus.text ?? "nothing") for \(settings.readout), \(settings.menuBarSensor.title)") }
+        if settings.readout.showsFanSpeed, let peak = hardware.fans.map(\.currentRPM).max() {
+            count("fan speed shown")
+            let expected = peak < 1000 ? "\(peak)" : String(format: "%.1fk", Double(peak) / 1000)
+            let spokenRPM = expected.hasSuffix("k") ? "\(expected.dropLast()) thousand" : expected
+            if shown.last != expected {
+                fail("\(when): the menu bar shows \(shown.last ?? "nothing") for fan speed at \(peak) RPM (expected \(expected))")
+            }
+            if !model.menuBarStatus.spoken.hasSuffix(", fan speed \(spokenRPM) RPM") {
+                fail("\(when): the menu bar says \(model.menuBarStatus.spoken) for fan speed at \(peak) RPM")
+            }
+        }
         if model.menuBarPreviewText != model.menuBarStatus.text { fail("\(when): the preview shows \(model.menuBarPreviewText ?? "nothing")") }
     }
 
