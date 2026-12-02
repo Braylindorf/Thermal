@@ -43,7 +43,7 @@ enum FanStatus: Equatable {
 
     var spoken: String {
         switch self {
-        case .applying(let custom): return custom ? "applying custom speed" : "returning to automatic"
+        case .applying(let custom): return custom ? "applying your speed" : "returning to automatic"
         case .curve(let sensor, let rpm): return "\(sensor) curve, targeting \(Format.rpm(rpm)) rpm"
         case .curveStarting(let sensor): return "\(sensor) curve"
         case .curveWithoutReading: return "automatic until the curve's sensor has a reading"

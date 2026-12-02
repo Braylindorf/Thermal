@@ -42,7 +42,7 @@ struct SettingsPage: View {
                 launchAtLogin
                 if !model.isFanless {
                     Divider()
-                    row(caption: "Puts your Custom speeds back when the app starts. Off: every fan starts on Auto.") {
+                    row(caption: "Puts your fixed speeds and curves back when Thermal starts. When off, every fan starts on Auto.") {
                         SettingSwitch(title: "Restore my fan settings on launch", isOn: $model.settings.restoreOnLaunch)
                     }
                 }

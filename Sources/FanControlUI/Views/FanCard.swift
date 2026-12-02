@@ -335,7 +335,7 @@ private extension Slider where Label == EmptyView, ValueLabel == EmptyView {
     }
 }
 
-/// The Custom speed slider: bounded to exactly the rated range, throttled while dragging,
+/// The Fixed speed slider: bounded to exactly the rated range, throttled while dragging,
 /// final value always sent on release.
 struct SpeedControl: View {
     let model: AppModel
@@ -353,7 +353,7 @@ struct SpeedControl: View {
                 .frame(height: Theme.speedBandHeight)
                 // While too warm, only full speed is accepted, so there is nothing to drag to.
                 .disabled(model.failsafeActive)
-                .accessibilityLabel("\(fan.name) custom speed")
+                .accessibilityLabel("\(fan.name) fixed speed")
                 .accessibilityValue("\(Format.rpm(requested)) rpm")
                 .accessibilityAdjustableAction { slider.adjust($0) }
 
