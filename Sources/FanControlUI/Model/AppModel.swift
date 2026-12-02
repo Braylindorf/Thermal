@@ -395,10 +395,9 @@ public final class AppModel {
         return false
     }
 
-    /// True on passively cooled Macs (e.g. Apple Silicon MacBook Air) that report zero fans.
-    public var isFanless: Bool {
-        hasLoadedFans && fanReadError == nil && fans.isEmpty
-    }
+    /// True on passively cooled Macs (e.g. Apple Silicon MacBook Air) that report zero fans. A
+    /// failed read says nothing about that, so the last one that worked counts.
+    public private(set) var isFanless = false
 
     /// True while the helper refuses to hold any fan below its rated maximum because the Mac
     /// is too hot. Auto and full speed stay available: nothing cools harder than full speed.
@@ -775,7 +774,7 @@ public final class AppModel {
                 spoken.append("\(source.title) temperature unavailable")
             }
         }
-        if settings.readout.showsFanSpeed, !latestFans.isEmpty {
+        if settings.readout.showsFanSpeed, !isFanless, hasLoadedFans || fanReadError != nil {
             if let speed = Format.peakRPM(in: latestFans).map(Format.rpmCompact) {
                 parts.append(speed)
                 // Speak the displayed precision so hidden RPM changes don't update the item.
@@ -936,6 +935,7 @@ public final class AppModel {
                 if let maximum = fan.ratedUpperRPM { ratedMaximums[fan.index] = maximum }
             }
             if !hasLoadedFans { hasLoadedFans = true }
+            if isFanless != readings.isEmpty { isFanless = readings.isEmpty }
             if fanReadError != nil { fanReadError = nil }
         case .failure(let error):
             latestFans = []

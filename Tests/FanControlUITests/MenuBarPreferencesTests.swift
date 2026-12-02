@@ -124,6 +124,69 @@ final class MenuBarReadoutRegressionTests: XCTestCase {
         XCTAssertEqual(h.model.menuBarStatus.text, "— —")
         XCTAssertEqual(h.model.menuBarStatus.spoken, "Fans on automatic, Battery temperature unavailable, fan speed unavailable")
     }
+
+    func testAFailedFanReadKeepsThePlaceForTheSpeed() async {
+        for (readout, usual, missing) in [(MenuBarReadout.fanSpeed, "1.6k", "—"), (.both, "66° 1.6k", "66° —")] {
+            let store = InMemoryPreferenceStore()
+            seed(store, settings: AppSettings(readout: readout, unit: .celsius))
+            let h = Harness(store: store)
+            await h.start()
+            XCTAssertEqual(h.model.menuBarText, usual)
+
+            h.fans.error = .hardwareUnavailable("Fan read failed.")
+            await h.poll()
+            XCTAssertEqual(h.model.menuBarText, missing)
+            XCTAssertEqual(h.model.menuBarPreviewText, missing)
+            XCTAssertTrue(h.model.menuBarStatus.spoken.hasSuffix(", fan speed unavailable"), h.model.menuBarStatus.spoken)
+
+            h.fans.error = nil
+            await h.poll()
+            XCTAssertEqual(h.model.menuBarText, usual)
+        }
+    }
+
+    func testTheFirstFanReadDecidesWhetherASpeedIsMissing() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(readout: .fanSpeed))
+        let h = Harness(store: store)
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        XCTAssertNil(h.model.menuBarText)
+        XCTAssertEqual(h.model.menuBarPreviewText, "1.8k", "an example until then")
+        await h.start()
+        XCTAssertEqual(h.model.menuBarText, "—")
+        XCTAssertEqual(h.model.menuBarPreviewText, "—")
+
+        // It turns out to have none.
+        h.fans.error = nil
+        h.fans.fans = []
+        await h.poll()
+        XCTAssertNil(h.model.menuBarText)
+        XCTAssertNil(h.model.menuBarPreviewText)
+    }
+
+    /// One failed poll doesn't give a MacBook Air fans.
+    func testAFanlessMacStaysFanlessWhenAReadFails() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(readout: .fanSpeed), intent: [0: .custom(rpm: 3000)])
+        let h = Harness(store: store)
+        h.fans.fans = []
+        await h.start()
+        let status = h.model.menuBarStatus
+        XCTAssertNil(status.text)
+
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.poll()
+        XCTAssertTrue(h.model.isFanless)
+        XCTAssertEqual(h.model.menuBarStatus, status)
+        XCTAssertNil(h.model.menuBarPreviewText)
+        XCTAssertEqual(h.model.pollInterval, h.model.config.backgroundInterval, "nothing to hurry for")
+
+        h.fans.error = nil
+        h.fans.fans = FakeFans.standard
+        await h.poll()
+        XCTAssertFalse(h.model.isFanless)
+        XCTAssertEqual(h.model.menuBarText, "1.6k")
+    }
 }
 
 final class PreferenceDecodingRegressionTests: XCTestCase {
