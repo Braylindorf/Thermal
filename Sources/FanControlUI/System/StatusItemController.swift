@@ -94,9 +94,10 @@ final class StatusItemController: NSObject {
         pendingShrink?.cancel()
         pendingShrink = nil
         if let wait = readoutSlot.timeUntilShrink(now: .now) {
+            // The hold runs on while the Mac sleeps, so the wait for its end has to as well.
+            let due = ContinuousClock.now + .seconds(wait + 0.1)
             pendingShrink = Task { [weak self] in
-                // The hold runs on while the Mac sleeps, so the wait for its end has to as well.
-                try? await Task.sleep(for: .seconds(wait + 0.1), clock: .continuous)
+                try? await Task.sleep(until: due, clock: .continuous)
                 guard !Task.isCancelled else { return }
                 self?.renderLabel(force: true)
             }

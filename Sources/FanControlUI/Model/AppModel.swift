@@ -1738,7 +1738,7 @@ public final class AppModel {
         let status = await services.control.status()
         isRemovingHelper = false
         apply(status, generationAtStart: generation, choicesBefore: revision)
-        show("Helper removed. Fans are managed by macOS.", kind: .info)
+        show("Helper removed.", kind: .info)
     }
 
     // MARK: - Settings
