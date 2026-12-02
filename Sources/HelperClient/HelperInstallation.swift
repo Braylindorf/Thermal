@@ -183,6 +183,8 @@ enum HelperInstallation {
       <dict><key>\(FanControlIdentifiers.helperMachServiceName)</key><true/></dict>
       <key>ExitTimeOut</key>
       <integer>20</integer>
+      <key>KeepAlive</key>
+      <dict><key>Crashed</key><true/></dict>
     </dict>
     </plist>
     """

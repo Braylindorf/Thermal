@@ -65,12 +65,15 @@ final class HelperClientTests: XCTestCase {
 
         let plistData = Data(HelperInstallation.launchdPlist.utf8)
         let decoded = try XCTUnwrap(PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any])
-        XCTAssertEqual(Set(decoded.keys), ["Label", "ProgramArguments", "MachServices", "ExitTimeOut"])
+        XCTAssertEqual(Set(decoded.keys), ["Label", "ProgramArguments", "MachServices", "ExitTimeOut", "KeepAlive"])
         XCTAssertEqual(decoded["Label"] as? String, label)
         XCTAssertEqual(decoded["ProgramArguments"] as? [String], [helper])
         XCTAssertEqual(decoded["MachServices"] as? [String: Bool], [FanControlIdentifiers.helperMachServiceName: true])
         // Without this launchd may kill a helper still handing its fans back after five seconds.
         XCTAssertEqual(decoded["ExitTimeOut"] as? Int, 20)
+        // One that crashed may have left a fan held, and no app may be there to start it again.
+        // One that left by itself stays away.
+        XCTAssertEqual(decoded["KeepAlive"] as? [String: Bool], ["Crashed": true])
     }
 
     func testTheRealHelperGivesTheAnswerTheInstallerExpects() throws {
