@@ -49,6 +49,51 @@ final class InstallScriptTests: XCTestCase {
         try assertNewHelperInstalled(mac)
     }
 
+    // MARK: What the files carry
+
+    func testOnlyTheBytesOfTheBundledHelperAreInstalled() throws {
+        for (tool, change) in [("chmod", ["+a", "everyone allow write,delete"]), ("chflags", ["uchg"])] {
+            let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+            try mac.changeSource(tool, change)
+            let result = try mac.install()
+            XCTAssertEqual(result.status, 0, "\(change): \(result.errors)")
+            try assertNewHelperInstalled(mac)
+            XCTAssertEqual(try mac.accessListsAndFlags(), [], "\(change)")
+        }
+    }
+
+    func testOnlyTheBytesOfThePreviousFilesAreRestored() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        let before = try mac.files()
+        for name in [mac.helperName, mac.plistName] {
+            try mac.changeInstalled(name, "chmod", ["+a", "everyone allow write"])
+            try mac.changeInstalled(name, "chmod", ["go+w"])
+        }
+        try mac.set("failing-bootstraps", "1")
+        XCTAssertNotEqual(try mac.install().status, 0)
+        XCTAssertEqual(try mac.files(), before)
+        XCTAssertEqual(try mac.accessListsAndFlags(), [])
+        XCTAssertEqual(mac.runningHelper, old.helper)
+    }
+
+    func testAHelperDirectoryThatOthersCouldWriteIsClosedToThem() throws {
+        for exists in [true, false] {
+            let mac = try ScriptSandbox()
+            if exists {
+                try mac.changeHelperDirectory("0777")
+            } else {
+                try mac.removeHelperDirectory()
+                try mac.passOnAccessFromTheRoot()
+            }
+            let result = try mac.install()
+            XCTAssertEqual(result.status, 0, result.errors)
+            try assertNewHelperInstalled(mac)
+            XCTAssertEqual(try mac.accessListsAndFlags(), [])
+            XCTAssertEqual(try mac.helperDirectoryMode(), exists ? 0o755 : 0o1755)
+            XCTAssertEqual(mac.chowned.first, "PrivilegedHelperTools", "before anything is put in it")
+        }
+    }
+
     // MARK: Trying the new helper first
 
     func testNewHelperIsCheckedBeforeTheOldOneIsTouched() throws {
@@ -382,7 +427,12 @@ private final class ScriptSandbox {
         if registered { try set("running", helper ?? "") }
     }
 
-    deinit { try? manager.removeItem(at: root) }
+    deinit {
+        for name in (try? manager.subpathsOfDirectory(atPath: root.path)) ?? [] {
+            _ = lchflags(root.appendingPathComponent(name).path, 0)
+        }
+        try? manager.removeItem(at: root)
+    }
 
     /// The stand-ins, which find the sandbox they work in through their environment. macOS looks
     /// at every new program before its first run, so one set serves all tests.
@@ -447,12 +497,7 @@ private final class ScriptSandbox {
         /bin/mv "$@" || exit 1
         [ ! -e signal-during-mv ] || kill -s "$(cat signal-during-mv)" "$PPID"
         """,
-        "install": """
-        [ "$1 $2 $3 $4" = '-o root -g wheel' ] || exit 64
-        shift 4
-        exec /usr/bin/install "$@"
-        """,
-        "chown": "[ \"$1\" = root:wheel ] && [ -e \"$2\" ]",
+        "chown": "[ \"$1\" = root:wheel ] && [ -e \"$2\" ] && echo \"${2##*/}\" >> chowned",
         "sleep": "[ ! -e signal-during-sleep ] || kill -s \"$(cat signal-during-sleep)\" \"$PPID\"",
     ]
 
@@ -461,7 +506,7 @@ private final class ScriptSandbox {
     func relocate(_ script: String) -> String {
         var moved = script.replacingOccurrences(of: "/Library/", with: root.path + "/")
         for (tool, path) in [("launchctl", "/bin/launchctl"), ("mv", "/bin/mv"), ("sleep", "/bin/sleep"),
-                             ("install", "/usr/bin/install"), ("chown", "/usr/sbin/chown")] {
+                             ("chown", "/usr/sbin/chown")] {
             moved = moved.replacingOccurrences(of: path, with: "\(Self.tools.path)/\(tool)")
         }
         // The time limits are for a slow Mac and stay, except for the copy that is going to hang.
@@ -475,12 +520,12 @@ private final class ScriptSandbox {
     private func run(_ script: String) throws -> (status: Int32, errors: String) {
         let script = relocate(script)
         let withoutSandbox = script.replacingOccurrences(of: root.path, with: "").replacingOccurrences(of: Self.tools.path, with: "")
-        for real in ["/Library", "/bin/launchctl", "/usr/sbin/chown", "/usr/bin/install"] {
+        for real in ["/Library", "/bin/launchctl", "/usr/sbin/chown"] {
             guard !withoutSandbox.contains(real) else {
                 throw FanControlError.installFailed("The script would use the real \(real).")
             }
         }
-        for count in ["calls", "moves", "checks", "probes"] { try? manager.removeItem(at: root.appendingPathComponent(count)) }
+        for count in ["calls", "moves", "checks", "probes", "chowned"] { try? manager.removeItem(at: root.appendingPathComponent(count)) }
         let process = Process()
         let errors = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -526,6 +571,8 @@ private final class ScriptSandbox {
     var checks: [String] { (state("checks") ?? "").split(separator: "\n").map(String.init) }
     /// What the new helper found around it each time it was asked over its Mach service.
     var probes: [String] { (state("probes") ?? "").split(separator: "\n").map(String.init) }
+    /// What was given to root, in order.
+    var chowned: [String] { (state("chowned") ?? "").split(separator: "\n").map(String.init) }
     var bootouts: Int { launchctlCalls.filter { $0.hasPrefix("bootout") }.count }
 
     func set(_ name: String, _ value: String) throws {
@@ -542,6 +589,49 @@ private final class ScriptSandbox {
 
     func link(_ name: String, to target: URL) throws {
         try manager.createSymbolicLink(at: installed(name), withDestinationURL: target)
+    }
+
+    func changeSource(_ tool: String, _ arguments: [String]) throws { try Self.change(source, tool, arguments) }
+
+    func changeInstalled(_ name: String, _ tool: String, _ arguments: [String]) throws {
+        try Self.change(installed(name), tool, arguments)
+    }
+
+    func changeHelperDirectory(_ mode: String) throws {
+        let directory = root.appendingPathComponent("PrivilegedHelperTools")
+        try Self.change(directory, "chmod", [mode])
+        try Self.change(directory, "chmod", ["+a", Self.inheritedAccess])
+    }
+
+    /// Has a helper directory that the script makes start out with access for everyone.
+    func passOnAccessFromTheRoot() throws { try Self.change(root, "chmod", ["+a", Self.inheritedAccess]) }
+
+    func helperDirectoryMode() throws -> Int? {
+        let path = root.appendingPathComponent("PrivilegedHelperTools").path
+        return try manager.attributesOfItem(atPath: path)[.posixPermissions] as? Int
+    }
+
+    /// The helper directory and the files in both, if they carry an access list or a flag.
+    func accessListsAndFlags() throws -> [String] {
+        let directory = root.appendingPathComponent("PrivilegedHelperTools")
+        return try ([directory.path] + files().keys.sorted().map { installed($0).path }).filter { path in
+            var details = stat()
+            guard lstat(path, &details) == 0 else { throw CocoaError(.fileReadUnknown) }
+            let list = acl_get_link_np(path, ACL_TYPE_EXTENDED)
+            defer { list.map { _ = acl_free(UnsafeMutableRawPointer($0)) } }
+            return list != nil || details.st_flags != 0
+        }
+    }
+
+    private static let inheritedAccess = "everyone allow add_file,delete_child,write,file_inherit,directory_inherit"
+
+    private static func change(_ url: URL, _ tool: String, _ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool == "chflags" ? "/usr/bin/chflags" : "/bin/chmod")
+        process.arguments = arguments + [url.path]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "\(tool) \(arguments)")
     }
 
     private func state(_ name: String) -> String? {

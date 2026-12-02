@@ -85,27 +85,36 @@ enum HelperInstallation {
         ask() {
           /usr/bin/env -i /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 1' "$@" < /dev/null
         }
+        # Fills a file that mktemp made with nothing but the bytes it is given. Copying the file
+        # itself would bring along its access list, which can let anyone write, and its lock.
+        fill() {
+          /bin/cat > "$2"
+          /usr/sbin/chown root:wheel "$2"
+          /bin/chmod "$1" "$2"
+        }
         trap cleanup EXIT
         trap 'exit 1' HUP INT QUIT TERM
-        [ ! -d "$helper" ] && [ ! -d "$plist" ] || exit 1
         if [ ! -d "$helper_dir" ]; then
           /bin/mkdir -m 1755 "$helper_dir"
           made_dir=1
-          /usr/sbin/chown root:wheel "$helper_dir"
         fi
+        # Whoever can write here can replace what launchd runs as root, and new files take on
+        # the directory's access list. So it is made root's alone before anything goes in.
+        /usr/sbin/chown root:wheel "$helper_dir"
+        /bin/chmod -N "$helper_dir"
+        /bin/chmod go-w "$helper_dir"
+        [ ! -d "$helper" ] && [ ! -d "$plist" ] || exit 1
         helper_stage=$(/usr/bin/mktemp "${helper}.XXXXXXXX")
         plist_stage=$(/usr/bin/mktemp "${plist}.XXXXXXXX")
-        /usr/bin/install -o root -g wheel -m 0755 "$source" "$helper_stage"
+        fill 0755 "$helper_stage" < "$source"
         actual=$(/usr/bin/env -i /usr/bin/shasum -a 256 < "$helper_stage")
         if [ "${actual%% *}" != "$expected" ]; then
           echo "The bundled helper changed before installation." >&2
           exit 1
         fi
-        /bin/cat > "$plist_stage" <<'THERMAL_PLIST'
+        fill 0644 "$plist_stage" <<'THERMAL_PLIST'
         \(launchdPlist)
         THERMAL_PLIST
-        /usr/sbin/chown root:wheel "$plist_stage"
-        /bin/chmod 0644 "$plist_stage"
         /usr/bin/plutil -lint "$plist_stage" >/dev/null
         # Have the copy that would be installed show that it starts, reads this Mac's fans and is
         # the version the app expects, while the old helper is still in place.
@@ -118,11 +127,11 @@ enum HelperInstallation {
         # this installer never made one, and what it points at may not be root's alone.
         if [ -f "$helper" ] && [ ! -L "$helper" ]; then
           helper_backup=$(/usr/bin/mktemp "${helper}.XXXXXXXX")
-          /bin/cp -p "$helper" "$helper_backup"
+          fill 0755 "$helper_backup" < "$helper"
         fi
         if [ -f "$plist" ] && [ ! -L "$plist" ]; then
           plist_backup=$(/usr/bin/mktemp "${plist}.XXXXXXXX")
-          /bin/cp -p "$plist" "$plist_backup"
+          fill 0644 "$plist_backup" < "$plist"
         fi
         service_absent || was_loaded=1
         replacing=1

@@ -37,8 +37,8 @@ final class HelperClientTests: XCTestCase {
         }
         let verified = try XCTUnwrap(install.range(of: "/usr/bin/plutil -lint")).lowerBound
         let check = try XCTUnwrap(install.range(of: "\"$helper_stage\" --check")).lowerBound
-        let backUpHelper = try XCTUnwrap(install.range(of: "/bin/cp -p \"$helper\" \"$helper_backup\"")).lowerBound
-        let backUpPlist = try XCTUnwrap(install.range(of: "/bin/cp -p \"$plist\" \"$plist_backup\"")).lowerBound
+        let backUpHelper = try XCTUnwrap(install.range(of: "fill 0755 \"$helper_backup\" < \"$helper\"")).lowerBound
+        let backUpPlist = try XCTUnwrap(install.range(of: "fill 0644 \"$plist_backup\" < \"$plist\"")).lowerBound
         let stop = try XCTUnwrap(install.range(of: "\nstop_service\n")).lowerBound
         let moveHelper = try XCTUnwrap(install.range(of: "/bin/mv -fh \"$helper_stage\" \"$helper\"")).lowerBound
         let movePlist = try XCTUnwrap(install.range(of: "/bin/mv -fh \"$plist_stage\" \"$plist\"")).lowerBound
@@ -54,9 +54,8 @@ final class HelperClientTests: XCTestCase {
         XCTAssertLessThan(movePlist, bootstrap)
         XCTAssertLessThan(bootstrap, probe)
         XCTAssertLessThan(probe, commit)
-        XCTAssertTrue(install.contains("/usr/bin/install -o root -g wheel -m 0755"))
-        XCTAssertTrue(install.contains("/usr/sbin/chown root:wheel \"$plist_stage\""))
-        XCTAssertTrue(install.contains("/bin/chmod 0644 \"$plist_stage\""))
+        XCTAssertTrue(install.contains("\nfill 0755 \"$helper_stage\" < \"$source\"\nactual="), "what was staged is hashed")
+        XCTAssertTrue(install.contains("\nfill 0644 \"$plist_stage\" <<'THERMAL_PLIST'\n"))
         XCTAssertTrue(install.contains("trap cleanup EXIT"))
         XCTAssertEqual(remove.components(separatedBy: "/bin/rm").count, 2)
         XCTAssertTrue(remove.contains("\n/bin/rm -f \"$helper\" \"$plist\"\n"))
