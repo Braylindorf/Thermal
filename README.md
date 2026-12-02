@@ -23,19 +23,33 @@
 
 ---
 
-## Build & Install
+## Install
 
-Requires macOS 14+ (native Liquid Glass UI on macOS 26+) and Xcode / Swift 6 toolchain.
+Requires macOS 14+ (native Liquid Glass UI on macOS 26+) on Apple Silicon.
+
+### Option 1: Download a Release (No developer tools needed)
+
+1. Open the **Releases** page on GitHub and download `Thermal-<version>-arm64.zip`.
+2. Double-click the `.zip` file to unpack it, then drag **Thermal** into your **Applications** folder.
+3. **Allow macOS to open it (one-time step):** Because Thermal is free open-source software and is not notarized with a paid Apple Developer account yet, macOS will block opening it the first time (*"Apple could not verify Thermal"* or *"Thermal is damaged"*). To clear the browser download flag:
+   - Press **`⌘ Space`**, type **`Terminal`**, and press **Return**.
+   - Paste this command and press **Return**:
+     ```sh
+     xattr -cr /Applications/Thermal.app
+     ```
+4. Open **Thermal** from your **Applications** folder and look for the fan icon in your menu bar at the top of the screen.
+5. Click the fan icon and click **Enable Fan Control…** — macOS will ask for your Mac password once to install the small fan-control helper. *(On passively cooled MacBook Airs, no helper is needed and temperatures show immediately.)*
+6. *(Optional)* Click the gear icon → turn on **Launch at login** so Thermal starts automatically with your Mac.
+
+### Option 2: Build from Source (No Gatekeeper warning)
+
+Requires Xcode (or Swift 6 toolchain):
 
 ```sh
 scripts/build-app.sh      # builds build/Thermal.app (ad-hoc signed)
 open "build/Thermal.app"
 scripts/install-app.sh    # optional: copies Thermal.app to /Applications
 ```
-
-> **Note on Gatekeeper & signing:** Release builds are currently ad-hoc signed (no Apple Developer ID). Building locally with `scripts/build-app.sh` works without Gatekeeper prompts. If you download a prebuilt archive from GitHub Releases, macOS Gatekeeper may quarantine it until cleared or built from source.
-
-Turn on **Launch at login** in Thermal's Settings after placing `Thermal.app` in `/Applications`; macOS registers the app at its current location.
 
 ### Developer & Diagnostic Commands
 
