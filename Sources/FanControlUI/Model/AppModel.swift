@@ -207,9 +207,13 @@ public final class AppModel {
         didSet {
             guard settings != oldValue else { return }
             coder.save(settings)
+            if settings.menuBarSensor != oldValue.menuBarSensor {
+                shownTemperature = nil
+            }
             updateMenuBarStatus()
             if settings.readout != oldValue.readout { pollCadenceMayHaveChanged() }
-            if settings.readout.showsTemperature && !oldValue.readout.showsTemperature {
+            if (settings.readout.showsTemperature && !oldValue.readout.showsTemperature)
+                || (settings.menuBarSensor != oldValue.menuBarSensor && settings.readout.showsTemperature) {
                 requestRefresh()
             }
         }
@@ -325,10 +329,14 @@ public final class AppModel {
     /// setting the helper keeps (and still accepts) while its thermal failsafe is active.
     var intentIsFullSpeedOnly: Bool {
         hasCustomIntent && intent.allSatisfy { index, mode in
-            guard let rpm = mode.customRPM else { return true }
-            let fan = latestFans.first { $0.index == index } ?? fans.first { $0.index == index }
-            guard let fan, let top = fan.clampedRPM(fan.maxRPM) else { return false }
-            return rpm >= top
+            switch mode {
+            case .auto: return true
+            case .sensorBased: return false
+            case .custom(let rpm):
+                let fan = latestFans.first { $0.index == index } ?? fans.first { $0.index == index }
+                guard let fan, let top = fan.clampedRPM(fan.maxRPM) else { return false }
+                return rpm >= top
+            }
         }
     }
 
@@ -349,6 +357,26 @@ public final class AppModel {
     }
 
     var hasCustomIntent: Bool { intent.values.contains { $0.isCustom } }
+    public var hasSensorBasedIntent: Bool { intent.values.contains { $0.isSensorBased } }
+
+    public static let maxSavedPresets = 4
+
+    public var activeSavedPresetID: UUID? {
+        guard controlAvailable, !fans.isEmpty else { return nil }
+        return settings.savedPresets.first { preset in
+            fans.allSatisfy { fan in
+                mode(for: fan.index) == (preset.modes[fan.index] ?? .auto)
+            }
+        }?.id
+    }
+
+    public var canSaveCurrentAsPreset: Bool {
+        controlAvailable
+            && hasCustomIntent
+            && activePreset == nil
+            && activeSavedPresetID == nil
+            && settings.savedPresets.count < Self.maxSavedPresets
+    }
 
     public func mode(for fanIndex: Int) -> FanMode { intent[fanIndex] ?? .auto }
 
@@ -366,6 +394,7 @@ public final class AppModel {
     /// The preset that matches what the fans are really doing, or nil (custom).
     public var activePreset: FanPreset? {
         guard !fans.isEmpty else { return nil }
+        if hasSensorBasedIntent { return nil }
         if controlAvailable {
             if forcedTargets.isEmpty { return .auto }
         } else {
@@ -442,6 +471,32 @@ public final class AppModel {
         return (known.isEmpty ? readings : known).max { $0.celsius < $1.celsius }
     }
 
+    /// Resolves a sensor-curve source against a set of temperature readings.
+    public func temperature(for source: CurveSensor, in readings: [TemperatureReading]? = nil) -> TemperatureReading? {
+        let pool = readings ?? (latestTemperatures.isEmpty ? temperatures : latestTemperatures)
+        switch source {
+        case .hottest:
+            return Self.hottest(in: pool)
+        case .group(let group):
+            let members = pool.filter { $0.group == group }
+            let known = members.filter(\.isWellKnown)
+            return (known.isEmpty ? members : known).max { $0.celsius < $1.celsius }
+        case .sensor(let id, _):
+            return pool.first { $0.id == id }
+        }
+    }
+
+    /// Temperature reading chosen for the menu bar readout, respecting `settings.menuBarSensor`.
+    public func menuBarTemperatureReading(in readings: [TemperatureReading]? = nil) -> TemperatureReading? {
+        let pool = readings ?? latestTemperatures
+        switch settings.menuBarSensor {
+        case .hottest:
+            return Self.hottest(in: pool)
+        case .group(let group):
+            return temperature(for: .group(group), in: pool) ?? Self.hottest(in: pool)
+        }
+    }
+
     public var headlineTemperatures: [HeadlineTemperature] {
         let source = headlineSource
         let priority: [SensorGroup] = [.cpu, .gpu, .storage, .battery, .memory, .power, .airflow, .other]
@@ -491,7 +546,7 @@ public final class AppModel {
     }
 
     private func updateShownTemperature() {
-        guard let hot = Self.hottest(in: latestTemperatures) else {
+        guard let hot = menuBarTemperatureReading(in: latestTemperatures) else {
             shownTemperature = nil
             return
         }
@@ -612,10 +667,14 @@ public final class AppModel {
 
         let fanService = services.fans
         let temperatureService = services.temperatures
-        // Temperatures only when something shows them; discovery waits until then too. The
-        // closed panel's menu bar needs only the hottest well-known sensor.
-        let wantTemperatures = isPanelOpen || settings.readout.showsTemperature
-        let wellKnownOnly = !isPanelOpen
+        // Temperatures only when something shows them or a sensor-based curve needs them.
+        // The closed panel's menu bar and group-based curves need only the well-known sensors.
+        let wantTemperatures = isPanelOpen || settings.readout.showsTemperature || hasSensorBasedIntent
+        let needsSpecificSensor = intent.values.contains { mode in
+            if case .sensorBased(let curve) = mode, case .sensor = curve.sensor { return true }
+            return false
+        }
+        let wellKnownOnly = !isPanelOpen && !needsSpecificSensor
 
         let fanTask = Task.detached(priority: .utility) { () -> Result<[FanReading], Error> in
             Result { try fanService.readFans() }
@@ -651,6 +710,7 @@ public final class AppModel {
             latestTemperatures = await temperatureTask.value
             latestTemperaturesAreComplete = !wellKnownOnly
             publishReadings(force: false)
+            evaluateSensorCurves(force: false)
         }
         updateMenuBarStatus()
         isRefreshing = false
@@ -859,7 +919,9 @@ public final class AppModel {
             if !forcedTargets.isEmpty { enqueue(.allAuto) }
             return
         }
-        for fan in fans {
+        let activeFans = latestFans.isEmpty ? fans : latestFans
+        var needsTempForCurve = false
+        for fan in activeFans {
             switch mode(for: fan.index) {
             case .auto:
                 if forcedTargets[fan.index] != nil { enqueue(.auto(fan: fan.index)) }
@@ -869,6 +931,42 @@ public final class AppModel {
                 } else {
                     intent[fan.index] = nil
                 }
+            case .sensorBased(let curve):
+                guard fan.hasValidRange else {
+                    intent[fan.index] = nil
+                    continue
+                }
+                if let reading = temperature(for: curve.sensor, in: latestTemperatures),
+                   let desired = curve.targetRPM(forCelsius: reading.celsius, fan: fan) {
+                    enqueue(.target(fan: fan.index, rpm: desired, throttled: false))
+                } else {
+                    needsTempForCurve = true
+                }
+            }
+        }
+        if needsTempForCurve { requestRefresh() }
+    }
+
+    /// Evaluates every active sensor-based fan curve against the newest temperatures and
+    /// enqueues updates only when hysteresis allows (or `force` is true).
+    private func evaluateSensorCurves(force: Bool, throttled: Bool = false) {
+        guard hasSensorBasedIntent, controlAvailable, !failsafeActive, !isAsleep, !isQuitting,
+              !pendingLaunchRestore else { return }
+        if !force && isSending { return }
+        let activeFans = latestFans.isEmpty ? fans : latestFans
+        for fan in activeFans {
+            guard case .sensorBased(let curve) = mode(for: fan.index), fan.hasValidRange else { continue }
+            guard let reading = temperature(for: curve.sensor, in: latestTemperatures) else {
+                // If we have live temperature readings and the target sensor vanished, safely
+                // hand the fan back to macOS rather than holding a stale speed blind.
+                if !latestTemperatures.isEmpty, forcedTargets[fan.index] != nil {
+                    enqueue(.auto(fan: fan.index))
+                }
+                continue
+            }
+            guard let desired = curve.targetRPM(forCelsius: reading.celsius, fan: fan) else { continue }
+            if force || curve.shouldUpdate(currentTarget: forcedTargets[fan.index], newTarget: desired, fan: fan) {
+                enqueue(.target(fan: fan.index, rpm: desired, throttled: throttled))
             }
         }
     }
@@ -912,21 +1010,71 @@ public final class AppModel {
         case .auto:
             clearSuspension()
             pendingPreset = nil
-            intent[fanIndex] = nil
-            persistIntent()
-            enqueue(.auto(fan: fanIndex))
+            if settings.linkFans && fans.count > 1 {
+                intent = [:]
+                persistIntent()
+                enqueue(.allAuto)
+            } else {
+                intent[fanIndex] = nil
+                persistIntent()
+                enqueue(.auto(fan: fanIndex))
+            }
         case .custom(let rpm):
             guard canUseCustom(fan) else { return }
             setCustomSpeed(Double(rpm), for: fanIndex, isFinal: true)
+        case .sensorBased(let curve):
+            guard canUseCustom(fan) else { return }
+            setSensorCurve(curve, for: fanIndex, isFinal: true)
         }
     }
 
-    /// Switches a fan to Custom, starting from where it is now so nothing jumps.
+    /// Switches a fan to Fixed custom speed, starting from where it is now so nothing jumps.
     public func beginCustom(for fanIndex: Int) {
         guard let fan = fans.first(where: { $0.index == fanIndex }), canUseCustom(fan) else { return }
         let measured = latestFans.first(where: { $0.index == fanIndex })?.currentRPM ?? fan.currentRPM
         let start = Double(forcedTargets[fanIndex] ?? Int(measured))
         setCustomSpeed(start, for: fanIndex, isFinal: true)
+    }
+
+    /// Switches a fan to a Sensor-based curve (reusing an existing curve or defaulting to CPU 55–90 °C).
+    public func beginSensorCurve(for fanIndex: Int) {
+        guard let fan = fans.first(where: { $0.index == fanIndex }), canUseCustom(fan) else { return }
+        let existingCurve = mode(for: fanIndex).sensorCurve
+            ?? intent.values.compactMap(\.sensorCurve).first
+            ?? SensorCurve()
+        setSensorCurve(existingCurve, for: fanIndex, isFinal: true)
+    }
+
+    /// Updates a fan's sensor-based curve (synced across all fans when `settings.linkFans` is on).
+    public func setSensorCurve(_ rawCurve: SensorCurve, for fanIndex: Int, isFinal: Bool) {
+        guard controlAvailable, !failsafeActive,
+              let fan = fans.first(where: { $0.index == fanIndex }),
+              fan.hasValidRange else { return }
+        let curve = SensorCurve(sensor: rawCurve.sensor, minTempC: rawCurve.minTempC, maxTempC: rawCurve.maxTempC)
+        clearSuspension()
+        pendingPreset = nil
+
+        let targetFans = (settings.linkFans && fans.count > 1)
+            ? fans.filter(\.hasValidRange)
+            : [fan]
+        var changed = false
+        for f in targetFans {
+            if intent[f.index] != .sensorBased(curve) {
+                intent[f.index] = .sensorBased(curve)
+                changed = true
+            }
+        }
+        if isFinal {
+            persistIntent()
+        } else if !changed {
+            return
+        }
+
+        if temperature(for: curve.sensor, in: latestTemperatures) != nil {
+            evaluateSensorCurves(force: true, throttled: !isFinal)
+        } else {
+            requestRefresh()
+        }
     }
 
     /// The UI boundary for speeds: snaps to a 25 rpm grid, then clamps to exactly the rated range.
@@ -937,14 +1085,70 @@ public final class AppModel {
               let rpm = fan.clampedRPM(Self.snap(requested, for: fan)) else { return }
         clearSuspension()
         pendingPreset = nil
-        let previous = intent[fanIndex]
-        intent[fanIndex] = .custom(rpm: rpm)
+
+        let fraction = (Double(rpm) - fan.minRPM) / max(1, fan.maxRPM - fan.minRPM)
+        let targetFans: [(FanReading, Int)]
+        if settings.linkFans && fans.count > 1 {
+            targetFans = fans.compactMap { other in
+                if other.index == fan.index { return (other, rpm) }
+                let scaled = other.minRPM + fraction * (other.maxRPM - other.minRPM)
+                guard let clamped = other.clampedRPM(Self.snap(scaled, for: other)) else { return nil }
+                return (other, clamped)
+            }
+        } else {
+            targetFans = [(fan, rpm)]
+        }
+
+        var anyChanged = false
+        for (targetFan, targetRPM) in targetFans {
+            if intent[targetFan.index] != .custom(rpm: targetRPM) {
+                intent[targetFan.index] = .custom(rpm: targetRPM)
+                anyChanged = true
+            }
+        }
         if isFinal {
             persistIntent()
-        } else if previous == .custom(rpm: rpm) {
+        } else if !anyChanged {
             return // nothing new to send mid-drag
         }
-        enqueue(.target(fan: fanIndex, rpm: rpm, throttled: !isFinal))
+        for (targetFan, targetRPM) in targetFans {
+            enqueue(.target(fan: targetFan.index, rpm: targetRPM, throttled: !isFinal))
+        }
+    }
+
+    // MARK: - Saved Presets
+
+    public func saveCurrentAsPreset(named rawName: String) {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, canSaveCurrentAsPreset else { return }
+        var snapshot: [Int: FanMode] = [:]
+        for fan in fans {
+            snapshot[fan.index] = mode(for: fan.index)
+        }
+        settings.savedPresets.append(SavedPreset(name: name, modes: snapshot))
+    }
+
+    public func applySavedPreset(_ preset: SavedPreset) {
+        guard controlAvailable else { return }
+        if failsafeActive {
+            show("Saved presets return once your Mac cools below \(resumeTemperatureText).", kind: .info)
+            return
+        }
+        clearSuspension()
+        pendingPreset = nil
+        var newIntent: [Int: FanMode] = [:]
+        for fan in fans {
+            let desired = preset.modes[fan.index] ?? .auto
+            if desired.isCustom && !fan.hasValidRange { continue }
+            if desired.isCustom { newIntent[fan.index] = desired }
+        }
+        intent = newIntent
+        persistIntent()
+        applyIntent()
+    }
+
+    public func deleteSavedPreset(id: UUID) {
+        settings.savedPresets.removeAll { $0.id == id }
     }
 
     static func snap(_ value: Double, for fan: FanReading) -> Double {

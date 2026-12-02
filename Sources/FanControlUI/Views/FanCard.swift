@@ -38,11 +38,67 @@ struct FansSection: View {
             .detailsStage(0)
         } else {
             VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
-                ForEach(Array(model.fans.enumerated()), id: \.element.id) { stage, fan in
+                if model.fans.count > 1 && model.controlAvailable {
+                    LinkFansPill(model: model)
+                        .detailsStage(0)
+                }
+                let stageOffset = (model.fans.count > 1 && model.controlAvailable) ? 1 : 0
+                ForEach(Array(model.fans.enumerated()), id: \.element.id) { idx, fan in
                     FanCard(model: model, fan: fan)
-                        .detailsStage(stage)
+                        .detailsStage(idx + stageOffset)
                 }
             }
+        }
+    }
+}
+
+/// Compact toggle pill shown when a Mac has 2+ fans, linking speed sliders and sensor curves.
+private struct LinkFansPill: View {
+    @Bindable var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let linked = model.settings.linkFans
+        Button {
+            withAnimation(reduceMotion ? nil : Motion.control) {
+                model.settings.linkFans.toggle()
+            }
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: linked ? "link" : "link")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(linked ? Color.white : Color.secondary)
+                Text(linked ? "Fans linked" : "Link all fans")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(linked ? Color.white : Color.primary)
+                Spacer(minLength: 4)
+                Text(linked ? "Synced" : "Independent")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(linked ? Color.white.opacity(0.85) : Color.secondary)
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 32)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(LinkFansButtonStyle(linked: linked))
+        .accessibilityLabel(linked ? "Unlink fans" : "Link all fans")
+        .accessibilityHint("When linked, changing one fan's mode, speed, or curve adjusts every fan together.")
+    }
+}
+
+private struct LinkFansButtonStyle: ButtonStyle {
+    let linked: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let base = configuration.label
+            .controlCenterCapsuleGlass(tint: linked ? Color.accentColor : nil, interactive: true)
+        if #available(macOS 26.0, *) {
+            base
+        } else {
+            base
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
+                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
         }
     }
 }
@@ -90,7 +146,10 @@ struct FanCard: View {
             .accessibilityValue("\(Format.rpm(fan.currentRPM)) rpm, \(statusSpoken)")
 
             ZStack {
-                if mode.isCustom && model.controlAvailable && fan.hasValidRange {
+                if case .sensorBased(let curve) = mode, model.controlAvailable, fan.hasValidRange {
+                    CurveControl(model: model, fan: fan, curve: curve)
+                        .transition(.opacity)
+                } else if mode.isFixed && model.controlAvailable && fan.hasValidRange {
                     SpeedControl(model: model, fan: fan)
                         .transition(.opacity)
                 } else {
@@ -98,7 +157,7 @@ struct FanCard: View {
                         .transition(.opacity)
                 }
             }
-            .animation(reduceMotion ? nil : Motion.control, value: mode.isCustom)
+            .animation(reduceMotion ? nil : Motion.control, value: modeKind)
 
             if model.controlAvailable && !fan.hasValidRange {
                 Text("This fan's rated range couldn't be read, so manual control is off for it.")
@@ -109,15 +168,30 @@ struct FanCard: View {
         .controlCenterGlass(cornerRadius: Theme.moduleRadius)
     }
 
+    private enum ModeKind: Hashable { case auto, fixed, curve }
+
+    private var modeKind: ModeKind {
+        switch mode {
+        case .auto: return .auto
+        case .custom: return .fixed
+        case .sensorBased: return .curve
+        }
+    }
+
     private var modePicker: some View {
         Picker("\(fan.name) mode", selection: Binding(
-            get: { mode.isCustom },
-            set: { custom in
-                if custom { model.beginCustom(for: fan.index) } else { model.setMode(.auto, for: fan.index) }
+            get: { modeKind },
+            set: { kind in
+                switch kind {
+                case .auto: model.setMode(.auto, for: fan.index)
+                case .fixed: model.beginCustom(for: fan.index)
+                case .curve: model.beginSensorCurve(for: fan.index)
+                }
             }
         )) {
-            Text("Auto").tag(false)
-            Text("Custom").tag(true)
+            Text("Auto").tag(ModeKind.auto)
+            Text("Fixed").tag(ModeKind.fixed)
+            Text("Curve").tag(ModeKind.curve)
         }
         .pickerStyle(.segmented)
         .labelsHidden()
@@ -129,16 +203,23 @@ struct FanCard: View {
     }
 
     private var customHelp: String {
-        if model.failsafeActive { return "Custom returns once your Mac cools below \(model.resumeTemperatureText)." }
+        if model.failsafeActive { return "Manual modes return once your Mac cools below \(model.resumeTemperatureText)." }
         if !fan.hasValidRange { return "This fan's rated range couldn't be read." }
-        return "Auto lets macOS decide. Custom holds the speed you choose."
+        return "Auto lets macOS decide. Fixed holds one speed. Curve scales speed with a temperature sensor."
     }
 
     @ViewBuilder private var statusText: some View {
         Group {
             if isApplying {
                 Text("Applying…")
-            } else if mode.isCustom {
+            } else if case .sensorBased(let curve) = mode {
+                if let applied {
+                    Label("Curve · \(Format.rpm(applied))", systemImage: "chart.line.uptrend.xyaxis")
+                        .labelStyle(TightLabel())
+                } else {
+                    Text("\(curve.sensor.displayName) curve")
+                }
+            } else if mode.isFixed {
                 if let applied {
                     Label("Holding \(Format.rpm(applied))", systemImage: "lock.fill")
                         .labelStyle(TightLabel())
@@ -160,7 +241,11 @@ struct FanCard: View {
 
     private var statusSpoken: String {
         if isApplying { return mode.isCustom ? "applying custom speed" : "returning to automatic" }
-        if mode.isCustom {
+        if case .sensorBased(let curve) = mode {
+            return applied.map { "\(curve.sensor.displayName) curve, targeting \(Format.rpm($0)) rpm" }
+                ?? "\(curve.sensor.displayName) curve"
+        }
+        if mode.isFixed {
             return applied.map { "held at \(Format.rpm($0)) rpm" } ?? "applying custom speed"
         }
         return isResting ? "resting, macOS has stopped it while cool" : "automatic"
@@ -254,6 +339,137 @@ struct SpeedControl: View {
             .foregroundStyle(.supporting)
             .monospacedDigit()
             .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Sensor-based curve control: pick a temperature source and ramp start/full thresholds.
+struct CurveControl: View {
+    let model: AppModel
+    let fan: FanReading
+    let curve: SensorCurve
+
+    private var unit: TemperatureUnit { model.settings.unit }
+
+    private var currentReading: TemperatureReading? {
+        model.temperature(for: curve.sensor)
+    }
+
+    private var namedSensors: [TemperatureReading] {
+        model.temperatures.filter(\.isWellKnown)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Picker("Sensor", selection: Binding(
+                    get: { curve.sensor },
+                    set: { newSensor in
+                        var updated = curve
+                        updated.sensor = newSensor
+                        model.setSensorCurve(updated, for: fan.index, isFinal: true)
+                    }
+                )) {
+                    ForEach(CurveSensor.defaultGroupChoices, id: \.self) { choice in
+                        Text(choice.displayName).tag(choice)
+                    }
+                    if !namedSensors.isEmpty {
+                        Divider()
+                        ForEach(namedSensors) { reading in
+                            Text(reading.name).tag(CurveSensor.sensor(id: reading.id, name: reading.name))
+                        }
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(model.failsafeActive)
+                .accessibilityLabel("\(fan.name) curve sensor")
+
+                Spacer(minLength: 6)
+
+                if let reading = currentReading {
+                    Text(Format.temperature(reading.celsius, unit: unit))
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(HeatLevel(celsius: reading.celsius).color)
+                } else {
+                    Text("—")
+                        .font(.caption)
+                        .foregroundStyle(.supporting)
+                }
+            }
+
+            VStack(spacing: 4) {
+                HStack {
+                    Text("Start ramp")
+                        .foregroundStyle(.supporting)
+                    Spacer()
+                    Text(Format.temperature(curve.minTempC, unit: unit))
+                        .fontWeight(.medium)
+                        .monospacedDigit()
+                }
+                .font(.caption)
+
+                Slider(
+                    value: Binding(
+                        get: { curve.minTempC },
+                        set: { value in
+                            let rounded = value.rounded()
+                            var updated = curve
+                            updated.minTempC = rounded
+                            if updated.maxTempC < rounded + SensorCurve.minimumSpanC {
+                                updated.maxTempC = rounded + SensorCurve.minimumSpanC
+                            }
+                            model.setSensorCurve(updated, for: fan.index, isFinal: false)
+                        }
+                    ),
+                    in: SensorCurve.minAllowedTempC...(SensorCurve.maxAllowedTempC - SensorCurve.minimumSpanC),
+                    onEditingChanged: { editing in
+                        if !editing { model.setSensorCurve(curve, for: fan.index, isFinal: true) }
+                    }
+                )
+                .controlSize(.small)
+                .disabled(model.failsafeActive)
+                .accessibilityLabel("Start ramp temperature")
+                .accessibilityValue(Format.temperatureSpoken(curve.minTempC, unit: unit))
+            }
+
+            VStack(spacing: 4) {
+                HStack {
+                    Text("Full speed")
+                        .foregroundStyle(.supporting)
+                    Spacer()
+                    Text(Format.temperature(curve.maxTempC, unit: unit))
+                        .fontWeight(.medium)
+                        .monospacedDigit()
+                }
+                .font(.caption)
+
+                Slider(
+                    value: Binding(
+                        get: { curve.maxTempC },
+                        set: { value in
+                            let rounded = value.rounded()
+                            var updated = curve
+                            updated.maxTempC = rounded
+                            if updated.minTempC > rounded - SensorCurve.minimumSpanC {
+                                updated.minTempC = rounded - SensorCurve.minimumSpanC
+                            }
+                            model.setSensorCurve(updated, for: fan.index, isFinal: false)
+                        }
+                    ),
+                    in: (SensorCurve.minAllowedTempC + SensorCurve.minimumSpanC)...SensorCurve.maxAllowedTempC,
+                    onEditingChanged: { editing in
+                        if !editing { model.setSensorCurve(curve, for: fan.index, isFinal: true) }
+                    }
+                )
+                .controlSize(.small)
+                .disabled(model.failsafeActive)
+                .accessibilityLabel("Full speed temperature")
+                .accessibilityValue(Format.temperatureSpoken(curve.maxTempC, unit: unit))
+            }
         }
     }
 }

@@ -1,24 +1,146 @@
 import SwiftUI
 import FanControlCore
 
-/// Silent · Auto · Full Blast. The solid highlight follows what the fans are really doing;
-/// a preset that was just picked shows as applying until the helper has answered.
+/// Silent · Auto · Full Blast, plus an optional compact row of user-saved presets.
+/// The solid highlight follows what the fans are really doing; a preset that was just
+/// picked shows as applying until the helper has answered.
 struct PresetPicker: View {
     let model: AppModel
 
     var body: some View {
         let active = model.activePreset
         let pending = model.pendingPreset
-        HStack(spacing: 8) {
-            ForEach(FanPreset.allCases) { preset in
-                PresetButton(
-                    preset: preset,
-                    state: PresetTileState(preset: preset, active: active, pending: pending),
-                    disabledReason: model.unavailableReason(for: preset)
-                ) {
-                    model.applyPreset(preset)
+        VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
+            HStack(spacing: 8) {
+                ForEach(FanPreset.allCases) { preset in
+                    PresetButton(
+                        preset: preset,
+                        state: PresetTileState(preset: preset, active: active, pending: pending),
+                        disabledReason: model.unavailableReason(for: preset)
+                    ) {
+                        model.applyPreset(preset)
+                    }
                 }
             }
+
+            if !model.settings.savedPresets.isEmpty || model.canSaveCurrentAsPreset {
+                SavedPresetsRow(model: model)
+            }
+        }
+    }
+}
+
+/// Compact floating Liquid Glass capsules for user-saved presets and inline saving.
+private struct SavedPresetsRow: View {
+    let model: AppModel
+    @State private var isNaming = false
+    @State private var draftName = ""
+    @FocusState private var nameFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if isNaming {
+            HStack(spacing: 6) {
+                TextField("Preset name", text: $draftName)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .focused($nameFocused)
+                    .onSubmit(commitSave)
+                    .onExitCommand(perform: cancelSave)
+                Button("Save", action: commitSave)
+                    .nativeGlassButton(prominent: true)
+                    .controlSize(.small)
+                    .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button(action: cancelSave) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Cancel")
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .controlCenterCapsuleGlass()
+            .onAppear { nameFocused = true }
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(model.settings.savedPresets) { preset in
+                        let isActive = model.activeSavedPresetID == preset.id
+                        Button {
+                            model.applySavedPreset(preset)
+                        } label: {
+                            Text(preset.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isActive ? Color.white : Color.primary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 30)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(SavedPresetChipStyle(isActive: isActive))
+                        .contextMenu {
+                            Button("Delete \"\(preset.name)\"", role: .destructive) {
+                                model.deleteSavedPreset(id: preset.id)
+                            }
+                        }
+                        .accessibilityAddTraits(isActive ? .isSelected : [])
+                    }
+
+                    if model.canSaveCurrentAsPreset {
+                        Button {
+                            draftName = ""
+                            withAnimation(reduceMotion ? nil : Motion.control) {
+                                isNaming = true
+                            }
+                        } label: {
+                            Label("Save Preset", systemImage: "plus")
+                                .labelStyle(TightLabel())
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.supporting)
+                                .padding(.horizontal, 11)
+                                .frame(minHeight: 30)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(SavedPresetChipStyle(isActive: false))
+                    }
+                }
+            }
+            .scrollClipDisabled()
+        }
+    }
+
+    private func commitSave() {
+        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        model.saveCurrentAsPreset(named: trimmed)
+        draftName = ""
+        withAnimation(reduceMotion ? nil : Motion.control) {
+            isNaming = false
+        }
+    }
+
+    private func cancelSave() {
+        draftName = ""
+        withAnimation(reduceMotion ? nil : Motion.control) {
+            isNaming = false
+        }
+    }
+}
+
+private struct SavedPresetChipStyle: ButtonStyle {
+    let isActive: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let base = configuration.label
+            .controlCenterCapsuleGlass(tint: isActive ? Color.accentColor : nil, interactive: true)
+        if #available(macOS 26.0, *) {
+            base
+        } else {
+            base
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
         }
     }
 }

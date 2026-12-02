@@ -25,6 +25,17 @@ public enum FanControlApp {
             if env["FANCONTROL_DEMO_CUSTOM"] == "1" {
                 coder.save([0: .custom(rpm: 3600)])
             }
+            if env["FANCONTROL_DEMO_CURVE"] == "1" {
+                let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 85)
+                coder.save([0: .sensorBased(curve), 1: .sensorBased(curve)])
+                var settings = coder.loadSettings()
+                settings.linkFans = true
+                settings.savedPresets = [
+                    SavedPreset(name: "Quiet Curve", modes: [0: .sensorBased(curve), 1: .sensorBased(curve)]),
+                    SavedPreset(name: "Render", modes: [0: .custom(rpm: 4200), 1: .custom(rpm: 4500)]),
+                ]
+                coder.save(settings)
+            }
             if env["FANCONTROL_DEMO_READOUT"] == "both" {
                 var settings = coder.loadSettings()
                 settings.readout = .both

@@ -70,6 +70,29 @@ struct SettingsPage: View {
                 }
             }
 
+            if !model.isFanless && !model.settings.savedPresets.isEmpty {
+                group("Saved Presets") {
+                    ForEach(Array(model.settings.savedPresets.enumerated()), id: \.element.id) { index, preset in
+                        if index > 0 { Divider() }
+                        HStack {
+                            Text(preset.name)
+                                .font(.callout)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Button(role: .destructive) {
+                                model.deleteSavedPreset(id: preset.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.supporting)
+                            .accessibilityLabel("Delete \(preset.name)")
+                        }
+                    }
+                }
+            }
+
             if !model.isFanless || helperIsInstalled {
                 group("Fan Control Helper") {
                     helperSection
@@ -133,13 +156,32 @@ struct SettingsPage: View {
                 .labelsHidden()
                 .accessibilityLabel("Menu bar readout")
             }
+
+            if model.settings.readout.showsTemperature {
+                HStack(spacing: 8) {
+                    Text("Sensor")
+                        .font(.callout)
+                        .foregroundStyle(.supporting)
+                    Spacer()
+                    Picker("Menu bar sensor", selection: $model.settings.menuBarSensor) {
+                        ForEach(MenuBarTemperatureSource.choices, id: \.self) { choice in
+                            Text(choice.title).tag(choice)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                    .accessibilityLabel("Menu bar temperature sensor")
+                }
+            }
         }
     }
 
     private var menuBarPreviewText: String? {
         var parts: [String] = []
         if model.settings.readout.showsTemperature {
-            let celsius = model.hottest?.celsius ?? 58
+            let celsius = model.menuBarTemperatureReading()?.celsius ?? model.hottest?.celsius ?? 58
             parts.append(Format.temperatureShort(celsius, unit: model.settings.unit))
         }
         if !model.isFanless && model.settings.readout.showsFanSpeed {

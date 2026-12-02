@@ -54,6 +54,9 @@ final class DemoMachine: @unchecked Sendable {
             fans[0].forcedTarget = 3600
             fans[0].currentRPM = 3420
         }
+        if env["FANCONTROL_DEMO_CURVE"] == "1" {
+            installed = true
+        }
         if env["FANCONTROL_DEMO_FAILSAFE"] == "1" {
             installed = true
             fans[0].forcedTarget = 2400

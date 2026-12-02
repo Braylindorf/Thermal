@@ -94,23 +94,23 @@ Close the remaining gaps so the claim *"most efficient, lightweight, and nicest-
 Features that users consistently expect from a top-tier Mac fan controller (Macs Fan Control, TG Pro, Stats).
 
 ### 3.1 Sensor-based fan curves (Highest-impact missing feature)
-- [ ] **Why:** Fixed RPM forces users to manually adjust speeds whenever workload changes. Dynamic sensor-based control is the #1 reason people install a Mac fan controller.
-- [ ] **Scope (keep it clean & Apple-native, not bloated):**
-  - Extend `FanMode` (`Sources/FanControlUI/Model/Preferences.swift`) with `.sensorBased(sensorKey: String, minTempC: Double, maxTempC: Double)` (or targeting a group like `"CPU (Hottest)"` / `"GPU (Hottest)"` so curves stay portable across M1–M5 chip generations!).
-  - Linear ramp from `fan.minRPM` at `minTempC` to `fan.maxRPM` at `maxTempC`, with hysteresis / smoothing (e.g. step only when target changes by `>= 50 RPM` or temp shifts by `>= 1.5 °C`) so fans never audibly hunt up and down.
-  - **Architecture decision:** Evaluate whether the curve loop runs in the app (sending clamped `setTarget` calls to the existing minimal helper, preserving the helper's tiny attack surface and watchdog safety) vs. inside the helper. Running in the app keeps the privileged helper ultra-minimal and safe (if the app crashes, watchdog returns fans to macOS; 102 °C failsafe still overrides everything).
-  - Add a clean, minimal curve editor inside `FanCard` (Mode segmented control: `Auto | Custom | Sensor`, or inside `Custom`: `Constant RPM` vs `Sensor-based`).
-- [ ] **Tests:** Unit tests for curve interpolation, hysteresis/deadband, missing-sensor fallback to Auto, and failsafe interaction.
+- [x] **Why:** Fixed RPM forces users to manually adjust speeds whenever workload changes. Dynamic sensor-based control is the #1 reason people install a Mac fan controller.
+- [x] **Scope (keep it clean & Apple-native, not bloated):**
+  - Extended `FanMode` (`Sources/FanControlUI/Model/Preferences.swift`) with `.sensorBased(SensorCurve)` supporting `CurveSensor` targets (`.group(.cpu)`, `.group(.gpu)`, `.group(.storage)`, `.group(.battery)`, `.hottest`, or any individual SMC sensor key).
+  - Linear ramp from `fan.minRPM` at `minTempC` to `fan.maxRPM` at `maxTempC`, snapped to 25 RPM with `75 RPM` hysteresis deadband (and immediate endpoint application) so fans never hunt on 1 °C noise.
+  - Runs safely in `AppModel` on top of the minimal root helper (preserving helper bounds clamping, 30s watchdog, and 102 °C thermal failsafe), and safely hands fans back to Auto if a targeted sensor disappears.
+  - Added compact `Auto | Fixed | Curve` mode switcher and `CurveControl` UI inside `FanCard`.
+- [x] **Tests:** Added unit tests for curve interpolation, clamping, hysteresis, dynamic tracking, and missing-sensor fallback in `Tests/FanControlUITests/AppModelTests.swift`.
 
 ### 3.2 Linked / synchronized fan control
-- [ ] **Why:** On dual-fan MacBook Pros and Mac Studio, almost nobody wants Left Fan at 3,200 RPM and Right Fan at 1,400 RPM — they want one slider to control both proportionally.
-- [ ] **Implementation:**
-  - Add a `"Link fans"` toggle (visible when `fans.count > 1`) that adjusts all fans together as a matched percentage of each fan's rated range (`minRPM...maxRPM`).
-  - Keep individual per-fan override one click away when unlinked.
+- [x] **Why:** On dual-fan MacBook Pros and Mac Studio, almost nobody wants Left Fan at 3,200 RPM and Right Fan at 1,400 RPM — they want one slider to control both proportionally.
+- [x] **Implementation:**
+  - Added `AppSettings.linkFans` and a compact Liquid Glass `LinkFansPill` toggle above fan cards on 2+ fan Macs.
+  - When linked, Fixed speed drags scale proportionally across each fan's rated range (`minRPM...maxRPM`), and mode/curve changes sync across every fan.
 
 ### 3.3 Custom saved presets & menu bar sensor selection
-- [ ] **Custom presets:** Allow saving 1–3 user-defined presets (mixing Auto / Constant / Sensor-based rules) alongside Silent / Auto / Full Blast, plus optional global keyboard shortcuts.
-- [ ] **Selectable menu bar sensor:** In Settings → Display → Menu bar, allow choosing *which* temperature is shown beside the icon: `Hottest (Auto)`, `CPU`, `GPU`, `Storage`, `Battery`, or a specific sensor.
+- [x] **Custom presets:** Added `SavedPreset` (up to 4 user-named presets storing any mix of Auto / Fixed / Sensor Curve modes), inline `+ Save Preset` Liquid Glass chip row under `PresetPicker`, right-click delete + Settings management, and persistent storage.
+- [x] **Selectable menu bar sensor:** Added `AppSettings.menuBarSensor` (`MenuBarTemperatureSource`: Hottest, CPU, GPU, Storage, Battery, Memory) in Settings → Display → Menu bar with live preview pill and graceful fallback.
 
 ---
 

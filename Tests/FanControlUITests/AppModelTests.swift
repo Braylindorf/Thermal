@@ -975,3 +975,142 @@ final class DemoServicesTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+final class Phase3FeatureTests: XCTestCase {
+    func testSensorCurveInterpolationClampingAndHysteresis() {
+        let fan = FanReading(index: 0, name: "Fan", currentRPM: 1500, minRPM: 1200, maxRPM: 5200, targetRPM: nil, isForced: false)
+        let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 90)
+
+        XCTAssertEqual(curve.targetRPM(forCelsius: 40, fan: fan), 1200, "below start clamps to rated min")
+        XCTAssertEqual(curve.targetRPM(forCelsius: 50, fan: fan), 1200)
+        XCTAssertEqual(curve.targetRPM(forCelsius: 70, fan: fan), 3200, "midpoint maps to midpoint RPM")
+        XCTAssertEqual(curve.targetRPM(forCelsius: 90, fan: fan), 5200)
+        XCTAssertEqual(curve.targetRPM(forCelsius: 105, fan: fan), 5200, "above full clamps to rated max")
+
+        // Hysteresis skips tiny intermediate moves, applies large moves and endpoints immediately.
+        XCTAssertTrue(curve.shouldUpdate(currentTarget: nil, newTarget: 3200, fan: fan))
+        XCTAssertFalse(curve.shouldUpdate(currentTarget: 3200, newTarget: 3250, fan: fan))
+        XCTAssertTrue(curve.shouldUpdate(currentTarget: 3200, newTarget: 3275, fan: fan))
+        XCTAssertTrue(curve.shouldUpdate(currentTarget: 1225, newTarget: 1200, fan: fan), "min endpoint applies")
+        XCTAssertTrue(curve.shouldUpdate(currentTarget: 5175, newTarget: 5200, fan: fan), "max endpoint applies")
+    }
+
+    func testSensorBasedFanTracksTemperatureAndHandlesMissingSensor() async {
+        let h = Harness()
+        await h.start()
+        // Panel is closed, temperatures haven't been read yet. Setting a curve reads them and applies RPM.
+        let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 90)
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+
+        // FakeTemperatures hottest CPU is Tp02 = 66 C -> (66-50)/40 = 0.40 of (1200..5779) = ~3031 -> 3025
+        XCTAssertEqual(h.model.mode(for: 0), .sensorBased(curve))
+        XCTAssertNil(h.model.activePreset, "a sensor curve is never reported as a fixed preset")
+        let firstRPM = try! XCTUnwrap(h.control.forced[0])
+        XCTAssertEqual(firstRPM, 3025)
+
+        // Small jitter (66 -> 66.2) stays inside 75 RPM hysteresis: no extra helper write.
+        let writesBeforeJitter = h.control.targetCalls.count
+        h.temperatures.set("Tp02", 66.2)
+        await h.model.refresh()
+        await h.settle()
+        XCTAssertEqual(h.control.targetCalls.count, writesBeforeJitter)
+
+        // Significant rise (66 -> 82 C -> 0.80 -> ~4863 -> 4875) sends a new target.
+        h.temperatures.set("Tp02", 82)
+        await h.model.refresh()
+        await h.settle()
+        XCTAssertEqual(h.control.forced[0], 4875)
+
+        // If the targeted sensor group disappears, safely hand that fan back to macOS.
+        h.temperatures.readings = h.temperatures.readings.filter { $0.group != .cpu }
+        await h.model.refresh()
+        await h.settle()
+        XCTAssertNil(h.control.forced[0])
+    }
+
+    func testLinkedFansScaleProportionallyAndSyncModes() async {
+        let h = Harness()
+        await h.start()
+        h.model.settings.linkFans = true
+
+        // Fan 0 range: 1200..5779, Fan 1 range: 1200..6241. Setting Fan 0 to midpoint (~50%) scales Fan 1 to ~50%.
+        let mid0 = 1200 + (5779 - 1200) / 2 // 3489 -> snaps to 3500
+        h.model.setCustomSpeed(Double(mid0), for: 0, isFinal: true)
+        await h.settle()
+
+        XCTAssertEqual(h.control.forced[0], 3500)
+        let rpm1 = try! XCTUnwrap(h.control.forced[1])
+        XCTAssertGreaterThan(rpm1, 3600, "linked asymmetric fan scales proportionally to its wider range")
+        XCTAssertLessThan(rpm1, 3850)
+
+        // Switching Fan 0 to Curve applies the curve to both fans.
+        let curve = SensorCurve(sensor: .group(.gpu), minTempC: 50, maxTempC: 80)
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.model.mode(for: 0), .sensorBased(curve))
+        XCTAssertEqual(h.model.mode(for: 1), .sensorBased(curve))
+
+        // Switching Fan 1 to Auto hands all fans back to Auto.
+        h.model.setMode(.auto, for: 1)
+        await h.settle()
+        XCTAssertEqual(h.model.mode(for: 0), .auto)
+        XCTAssertEqual(h.model.mode(for: 1), .auto)
+        XCTAssertTrue(h.control.forced.isEmpty)
+    }
+
+    func testSavedPresetsSaveApplyDeleteAndPersist() async {
+        let store = InMemoryPreferenceStore()
+        let h = Harness(store: store)
+        await h.start()
+
+        let curve = SensorCurve(sensor: .group(.cpu), minTempC: 55, maxTempC: 90)
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        h.model.setCustomSpeed(2400, for: 1, isFinal: true)
+        await h.settle()
+
+        XCTAssertTrue(h.model.canSaveCurrentAsPreset)
+        h.model.saveCurrentAsPreset(named: "Quiet Work")
+        XCTAssertEqual(h.model.settings.savedPresets.count, 1)
+        let saved = h.model.settings.savedPresets[0]
+        XCTAssertEqual(h.model.activeSavedPresetID, saved.id)
+        XCTAssertFalse(h.model.canSaveCurrentAsPreset, "already matches a saved preset")
+
+        // Switch away to Auto, then re-apply the saved preset.
+        h.model.applyPreset(.auto)
+        await h.settle()
+        XCTAssertNil(h.model.activeSavedPresetID)
+
+        h.model.applySavedPreset(saved)
+        await h.settle()
+        XCTAssertEqual(h.model.mode(for: 0), .sensorBased(curve))
+        XCTAssertEqual(h.model.mode(for: 1), .custom(rpm: 2400))
+        XCTAssertEqual(h.model.activeSavedPresetID, saved.id)
+
+        // Reload from store: saved preset survives persistence.
+        let reloaded = Harness(store: store)
+        XCTAssertEqual(reloaded.model.settings.savedPresets, [saved])
+
+        h.model.deleteSavedPreset(id: saved.id)
+        XCTAssertTrue(h.model.settings.savedPresets.isEmpty)
+    }
+
+    func testMenuBarSensorSelectionUsesChosenGroupWithFallback() async {
+        let h = Harness()
+        await h.start()
+        h.model.settings.unit = .celsius
+        h.model.settings.readout = .temperature
+        await h.settle()
+        XCTAssertEqual(h.model.menuBarText, "66°", "defaults to hottest well-known sensor (CPU 66 C)")
+
+        h.model.settings.menuBarSensor = .group(.battery)
+        await h.settle()
+        XCTAssertEqual(h.model.menuBarText, "31°", "switches immediately to Battery (31 C)")
+
+        // Choosing a group with no sensors falls back gracefully to hottest.
+        h.model.settings.menuBarSensor = .group(.memory)
+        await h.settle()
+        XCTAssertEqual(h.model.menuBarText, "66°")
+    }
+}
