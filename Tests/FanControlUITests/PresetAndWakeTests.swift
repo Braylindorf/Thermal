@@ -249,6 +249,67 @@ final class SavedPresetInEffectTests: XCTestCase {
         }
     }
 
+    /// 3,200 RPM is held again in the end, after the older request has had its turn.
+    func testAFixedSpeedPresetIsNotActiveWhileAnOlderRequestIsOnItsWay() async {
+        let preset = SavedPreset(name: "Fixed", modes: [0: .custom(rpm: 3200)])
+        for (older, whileItWaits) in [(FanMode.custom(rpm: 4000), [0: 4000]), (.auto, [:])] {
+            let h = await holding3200(saved: preset)
+            XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+            let old = Gate(), new = Gate()
+            h.control.writeGate = old
+            h.model.setMode(older, for: 0)
+            await waitUntil { old.waiting == 1 }
+            h.model.applySavedPreset(preset)
+            XCTAssertEqual(h.model.forcedTargets, [0: 3200])
+            XCTAssertNil(h.model.activeSavedPresetID, "\(older) is about to land")
+            h.control.writeGate = new
+            old.open()
+            await waitUntil { new.waiting == 1 }
+            XCTAssertEqual(h.model.forcedTargets, whileItWaits)
+            XCTAssertNil(h.model.activeSavedPresetID)
+            new.open()
+            await h.settle()
+            XCTAssertEqual(h.control.forced, [0: 3200])
+            XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        }
+    }
+
+    /// Nothing the helper holds has changed then, so the chip has to hear of it some other way.
+    func testAFixedSpeedPresetIsDrawnActiveOnceAnOlderSpeedWasRefused() async {
+        let preset = SavedPreset(name: "Fixed", modes: [0: .custom(rpm: 3200)])
+        let h = await holding3200(saved: preset)
+        let old = Gate()
+        h.control.writeGate = old
+        h.model.setCustomSpeed(4000, for: 0, isFinal: true)
+        await waitUntil { old.waiting == 1 }
+        h.model.applySavedPreset(preset)
+        let drawnAgain = expectation(description: "drawn again")
+        withObservationTracking { XCTAssertNil(h.model.activeSavedPresetID) } onChange: { drawnAgain.fulfill() }
+        h.control.nextTargetError = .rejected("No.")
+        old.open()
+        await h.settle()
+        XCTAssertEqual(h.control.forced, [0: 3200])
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        await fulfillment(of: [drawnAgain], timeout: 1)
+    }
+
+    func testPickingAnActiveFixedSpeedPresetAgainKeepsItActive() async {
+        let preset = SavedPreset(name: "Fixed", modes: [0: .custom(rpm: 3200)])
+        let h = await holding3200(saved: preset)
+        let write = Gate()
+        h.control.writeGate = write
+        h.model.applySavedPreset(preset)
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        await waitUntil { write.waiting == 1 }
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [3200])
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        write.open()
+        await waitUntil { !h.model.isSending }
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        await h.settle()
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+    }
+
     /// The helper has set it, but its answer never came.
     func testACurveDoesNotSettleWhileItIsOpenWhatAnOlderWriteCameTo() async {
         let preset = cpuPreset(55, 80)

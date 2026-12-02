@@ -478,10 +478,21 @@ public final class AppModel {
         let isOnAuto = held == nil && !isRecoveringFan(fan) && !isApplying(fan.index)
         switch mode(for: fan.index) {
         case .auto: return isOnAuto
-        case .custom(let rpm): return held != nil && held == fan.clampedRPM(Double(rpm))
+        case .custom(let rpm):
+            guard let held, held == fan.clampedRPM(Double(rpm)) else { return false }
+            return !isAboutToLeave(held, fan.index)
         case .sensorBased:
             guard !failedFans.contains(fan.index) else { return false }
             return held == nil ? isOnAuto && curvesWithoutReading.contains(fan.index) : !newCurves.contains(fan.index)
+        }
+    }
+
+    /// True while a request for anything but the speed it is held at is queued for this fan or with
+    /// the helper. Reads `applyingFans` first, which tells the views when that is over.
+    private func isAboutToLeave(_ held: Int, _ fanIndex: Int) -> Bool {
+        isApplying(fanIndex) && (queue + (currentOp.map { [$0] } ?? [])).contains { op in
+            if case .target(fanIndex, held, _) = op { return false }
+            return op == .allAuto || op.fan == fanIndex
         }
     }
 
