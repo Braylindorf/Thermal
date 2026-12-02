@@ -6,6 +6,40 @@ import XCTest
 /// Drives the app's session over real XPC connections to a stand-in helper in this process.
 /// Nothing here reaches the installed helper, its files or the administrator prompt.
 final class HelperSessionTests: XCTestCase {
+    // MARK: Installing the helper
+
+    func testInstallEndsOnceTheAppItselfHasAnAnswer() async throws {
+        let mac = FakeMac(files: (false, false))
+        try await mac.session.install()
+        XCTAssertEqual(mac.installations, 1)
+        XCTAssertEqual(mac.helper.opened, 1)
+        guard case .ready = await mac.session.status() else { return XCTFail("the new helper answers") }
+    }
+
+    func testReadsLeaveTheNewHelperToTheInstallersProbe() async throws {
+        // It serves one connection at a time, and both files are there before the probe runs.
+        for failure in [nil, FanControlError.installCancelled] {
+            let mac = FakeMac(files: (true, false), holdsInstallation: true, installFailure: failure)
+            let before = await mac.session.status()
+            let install = Task { try await mac.session.install() }
+            await waitUntil("installation begins") { mac.installations == 1 }
+            mac.completeFiles()
+
+            let during = await mac.session.status()
+            XCTAssertEqual(during, before)
+            await assertThrows(.rejected("Helper setup is in progress.")) { _ = try await mac.session.state() }
+            XCTAssertEqual(mac.helper.opened, 0, "the app took the probe's place")
+
+            mac.finishInstallation()
+            if let failure {
+                await assertThrows(failure) { try await install.value }
+            } else {
+                try await install.value
+            }
+            guard case .ready = await mac.session.status() else { return XCTFail("the helper is asked again") }
+        }
+    }
+
     // MARK: Removing the helper
 
     func testUninstallConfirmsAutoFirst() async throws {
@@ -188,9 +222,11 @@ private final class FakeMac: @unchecked Sendable {
     private let lock = NSLock()
     private let gate = DispatchSemaphore(value: 0)
     private var files: (Bool, Bool)
+    private var installationCount = 0
     private var removalCount = 0
 
-    init(files: (Bool, Bool) = (true, true), timeout: TimeInterval = 5, holdsRemoval: Bool = false) {
+    init(files: (Bool, Bool) = (true, true), timeout: TimeInterval = 5, holdsInstallation: Bool = false,
+         installFailure: FanControlError? = nil, holdsRemoval: Bool = false) {
         self.files = files
         let endpoint = helper.listener.endpoint
         session = HelperSession(environment: HelperEnvironment(
@@ -199,6 +235,13 @@ private final class FakeMac: @unchecked Sendable {
                 return self.lock.withLock { self.files }
             },
             connect: { NSXPCConnection(listenerEndpoint: endpoint) },
+            install: { [weak self] in
+                guard let self else { return }
+                self.lock.withLock { self.installationCount += 1 }
+                if holdsInstallation { _ = self.gate.wait(timeout: .now() + 20) }
+                if let installFailure { throw installFailure }
+                self.completeFiles()
+            },
             uninstall: { [weak self] in
                 guard let self else { return }
                 self.lock.withLock {
@@ -211,6 +254,9 @@ private final class FakeMac: @unchecked Sendable {
         ))
     }
 
+    var installations: Int { lock.withLock { installationCount } }
+    func completeFiles() { lock.withLock { files = (true, true) } }
+    func finishInstallation() { gate.signal() }
     var removals: Int { lock.withLock { removalCount } }
     func finishRemoval() { gate.signal() }
 }

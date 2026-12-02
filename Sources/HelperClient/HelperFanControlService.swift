@@ -23,6 +23,7 @@ public final class HelperFanControlService: FanControlService {
 struct HelperEnvironment: Sendable {
     var installedFiles: @Sendable () -> (helper: Bool, plist: Bool)
     var connect: @Sendable () -> NSXPCConnection
+    var install: @Sendable () throws -> Void
     var uninstall: @Sendable () throws -> Void
     /// How long a request may take, unless it is known to need longer.
     var timeout: TimeInterval
@@ -36,6 +37,9 @@ struct HelperEnvironment: Sendable {
         connect: {
             NSXPCConnection(machServiceName: FanControlIdentifiers.helperMachServiceName, options: .privileged)
         },
+        install: {
+            try HelperInstallation.install(source: HelperInstallation.bundledHelper(nextTo: Bundle.main.executableURL))
+        },
         uninstall: { try HelperInstallation.uninstall() },
         timeout: 4
     )
@@ -45,6 +49,10 @@ actor HelperSession {
     private let environment: HelperEnvironment
     private var connection: (link: NSXPCConnection, id: UUID)?
     private var changingInstallation = false
+    /// The new helper serves one connection at a time, and the installer undoes its work unless
+    /// it gets that one. So nothing here may connect while it runs.
+    private var installerRunning = false
+    private var lastStatus = HelperStatus.notInstalled
     private var outstandingControls = 0
     /// Every request awaiting its answer, reads included: closing the connection cuts them off.
     private var outstandingRequests = 0
@@ -62,7 +70,13 @@ actor HelperSession {
         return files.helper && files.plist
     }
 
+    /// While the installer runs, this is what was last known.
     func status() async -> HelperStatus {
+        if !installerRunning { lastStatus = await currentStatus() }
+        return lastStatus
+    }
+
+    private func currentStatus() async -> HelperStatus {
         let files = installedFiles
         guard files.helper || files.plist else { return .notInstalled }
         // Reported as a broken helper, so that the app offers both reinstalling and removing it.
@@ -78,6 +92,7 @@ actor HelperSession {
 
     func state() async throws -> HelperState {
         guard installed else { throw FanControlError.helperNotInstalled }
+        guard !installerRunning else { throw FanControlError.rejected("Helper setup is in progress.") }
         let state = try await fetchState()
         guard state.protocolVersion == FanControlIdentifiers.helperProtocolVersion else {
             throw FanControlError.helperUnreachable("Unsupported helper protocol version \(state.protocolVersion).")
@@ -133,12 +148,11 @@ actor HelperSession {
         try beginInstallation()
         defer { changingInstallation = false }
         try await waitForControls()
-        let source = try HelperInstallation.bundledHelper(nextTo: Bundle.main.executableURL)
-        try await Task.detached(priority: .userInitiated) { try HelperInstallation.install(source: source) }.value
+        try await runInstaller()
         resetConnection()
 
-        // The installer saw it run. If it has left again by now, launchd can hold back its next
-        // start for ten seconds.
+        // It has answered the installer. If it has left again by now, launchd can hold back its
+        // next start for ten seconds.
         let deadline = ContinuousClock.now + .seconds(20)
         var lastFailure = "The installed helper did not answer."
         repeat {
@@ -193,6 +207,13 @@ actor HelperSession {
         }
         changingInstallation = true
         disconnectOwed = false
+    }
+
+    private func runInstaller() async throws {
+        installerRunning = true
+        defer { installerRunning = false }
+        let installFiles = environment.install
+        try await Task.detached(priority: .userInitiated) { try installFiles() }.value
     }
 
     private func waitForControls() async throws {
