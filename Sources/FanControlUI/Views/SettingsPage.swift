@@ -6,6 +6,8 @@ struct SettingsPage: View {
     @Bindable var model: AppModel
     let back: () -> Void
     @State private var confirmingRemoval = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -45,29 +47,19 @@ struct SettingsPage: View {
             }
 
             group("Display") {
-                row {
-                    Text("Menu bar")
-                    Spacer()
-                    Picker("Menu bar", selection: $model.settings.readout) {
-                        ForEach(MenuBarReadout.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .fixedSize()
-                    .accessibilityLabel("Menu bar readout")
-                }
+                menuBarSection
                 Divider()
                 row {
                     Text("Temperature")
                     Spacer()
-                    Picker("Temperature unit", selection: $model.settings.unit) {
-                        Text("°C").tag(TemperatureUnit.celsius).accessibilityLabel("Celsius")
-                        Text("°F").tag(TemperatureUnit.fahrenheit).accessibilityLabel("Fahrenheit")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
-                    .accessibilityLabel("Temperature unit")
+                    GlassSegmentedControl(
+                        label: "Temperature unit",
+                        options: [
+                            .init(title: "°C", value: TemperatureUnit.celsius, accessibilityLabel: "Celsius"),
+                            .init(title: "°F", value: TemperatureUnit.fahrenheit, accessibilityLabel: "Fahrenheit"),
+                        ],
+                        selection: model.settings.unit
+                    ) { model.settings.unit = $0 }
                 }
                 Divider()
                 row(caption: "Sensors without a known name are hidden unless this is on.") {
@@ -96,15 +88,79 @@ struct SettingsPage: View {
                 Button { NSApp.terminate(nil) } label: {
                     Label("Quit Mac Fan Control", systemImage: "power")
                         .font(.callout.weight(.medium))
-                        .labelStyle(QuitLabelStyle())
+                        .labelStyle(CompactIconLabelStyle())
                 }
                 .glassCapsuleButton()
-                .controlSize(.regular)
             }
         }
-        .toggleStyle(.switch)
-        .controlSize(.small)
         .onExitCommand(perform: back) // Esc returns to the main panel
+    }
+
+    // MARK: Menu bar display
+
+    private var menuBarSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Menu bar")
+                Spacer(minLength: 8)
+                menuBarPreviewPill
+            }
+            .font(.callout)
+
+            GlassSegmentedControl(
+                label: "Menu bar readout",
+                options: [
+                    .init(title: "Icon", value: MenuBarReadout.iconOnly, accessibilityLabel: MenuBarReadout.iconOnly.title),
+                    .init(title: "Temp", value: MenuBarReadout.temperature, accessibilityLabel: MenuBarReadout.temperature.title),
+                    .init(title: "Speed", value: MenuBarReadout.fanSpeed, accessibilityLabel: MenuBarReadout.fanSpeed.title),
+                    .init(title: "Both", value: MenuBarReadout.both, accessibilityLabel: MenuBarReadout.both.title),
+                ],
+                selection: model.settings.readout,
+                expandsToFill: true
+            ) { model.settings.readout = $0 }
+        }
+    }
+
+    private var menuBarPreviewText: String? {
+        var parts: [String] = []
+        if model.settings.readout.showsTemperature {
+            let celsius = model.hottest?.celsius ?? 58
+            parts.append(Format.temperatureShort(celsius, unit: model.settings.unit))
+        }
+        if model.settings.readout.showsFanSpeed {
+            let rpm = model.fans.map(\.currentRPM).max() ?? 1800
+            parts.append(Format.rpmCompact(rpm))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    private var menuBarPreviewPill: some View {
+        HStack(spacing: 4) {
+            Image(systemName: model.anyFanForced ? "fan.fill" : "fan")
+                .font(.system(size: 11, weight: .medium))
+            if let text = menuBarPreviewText {
+                Text(text)
+                    .font(.caption.weight(.medium))
+                    .monospacedDigit()
+            }
+        }
+        .foregroundStyle(.supporting)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background {
+            Capsule()
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06))
+                .overlay {
+                    Capsule()
+                        .strokeBorder(
+                            Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08),
+                            lineWidth: 0.5
+                        )
+                }
+        }
+        .animation(reduceMotion ? nil : Motion.control, value: model.settings.readout)
+        .animation(reduceMotion ? nil : Motion.control, value: model.settings.unit)
+        .accessibilityHidden(true)
     }
 
     // MARK: Launch at login
@@ -127,7 +183,7 @@ struct SettingsPage: View {
         }
         if state == .needsApproval {
             Button("Open Login Items…") { model.openLoginItemsSettings() }
-                .controlSize(.small)
+                .glassActionButton(tone: .neutral, minHeight: 28)
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
@@ -135,13 +191,13 @@ struct SettingsPage: View {
     // MARK: Helper
 
     @ViewBuilder private var helperSection: some View {
-        let statusText: String = {
+        let statusInfo: (text: String, color: Color?) = {
             switch model.helperStatus {
-            case nil: return "Checking…"
-            case .notInstalled: return "Not installed"
-            case .needsUpdate: return "Update available"
-            case .unreachable: return "Installed, not responding"
-            case .ready: return "Installed"
+            case nil: return ("Checking…", nil)
+            case .notInstalled: return ("Not installed", .secondary)
+            case .needsUpdate: return ("Update available", .orange)
+            case .unreachable: return ("Installed, not responding", .orange)
+            case .ready: return ("Installed", .green)
             }
         }()
         let installed: Bool = {
@@ -151,53 +207,91 @@ struct SettingsPage: View {
             }
         }()
 
-        HStack {
+        HStack(spacing: 8) {
             Text("Status")
             Spacer()
-            Text(statusText).foregroundStyle(.supporting)
+            HStack(spacing: 6) {
+                if let dotColor = statusInfo.color {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                } else {
+                    ProgressView().controlSize(.mini)
+                }
+                Text(statusInfo.text).foregroundStyle(.supporting)
+            }
         }
         .font(.callout)
 
         if installed {
-            if confirmingRemoval {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Fans go back to macOS, then the helper and its launch settings are removed. macOS asks for your administrator password.")
-                        .font(.caption)
-                        .foregroundStyle(.supporting)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        Spacer()
-                        Button("Cancel") { confirmingRemoval = false }
-                        Button(role: .destructive) {
-                            confirmingRemoval = false
-                            Task { await model.removeHelper() }
+            Group {
+                if confirmingRemoval {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.red)
+                                .accessibilityHidden(true)
+                            Text("Remove Fan Control Helper?")
+                                .font(.callout.weight(.semibold))
+                        }
+                        Text("Fans go back to macOS, then the helper and its launch settings are removed. macOS asks for your administrator password.")
+                            .font(.caption)
+                            .foregroundStyle(.supporting)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 8) {
+                            Button("Cancel") {
+                                withAnimation(reduceMotion ? nil : Motion.control) {
+                                    confirmingRemoval = false
+                                }
+                            }
+                            .glassActionButton(tone: .neutral, fullWidth: true, minHeight: 32)
+
+                            Button(role: .destructive) {
+                                withAnimation(reduceMotion ? nil : Motion.control) {
+                                    confirmingRemoval = false
+                                }
+                                Task { await model.removeHelper() }
+                            } label: {
+                                Text("Remove Helper")
+                            }
+                            .glassActionButton(tone: .destructiveProminent, fullWidth: true, minHeight: 32)
+                        }
+                    }
+                    .padding(11)
+                    .card(radius: 14, tint: .red)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+                } else {
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text("Removing it hands every fan back to macOS.")
+                            .font(.caption)
+                            .foregroundStyle(.supporting)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            withAnimation(reduceMotion ? nil : Motion.control) {
+                                confirmingRemoval = true
+                            }
                         } label: {
-                            Text("Remove Helper")
+                            ZStack {
+                                Label("Remove Helper…", systemImage: "trash")
+                                    .labelStyle(CompactIconLabelStyle())
+                                    .opacity(model.isRemovingHelper ? 0 : 1)
+                                if model.isRemovingHelper {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.mini)
+                                        Text("Removing…")
+                                    }
+                                }
+                            }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
+                        .glassActionButton(tone: .destructive, fullWidth: true, minHeight: 34)
+                        .disabled(model.isRemovingHelper)
                     }
-                    .controlSize(.small)
-                }
-            } else {
-                HStack {
-                    Text("Removing it hands every fan back to macOS.")
-                        .font(.caption)
-                        .foregroundStyle(.supporting)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button {
-                        confirmingRemoval = true
-                    } label: {
-                        ZStack {
-                            Text("Remove Helper…").opacity(model.isRemovingHelper ? 0 : 1)
-                            if model.isRemovingHelper { ProgressView().controlSize(.mini) }
-                        }
-                    }
-                    .disabled(model.isRemovingHelper)
-                    .controlSize(.small)
+                    .transition(.opacity)
                 }
             }
+            .animation(reduceMotion ? nil : Motion.control, value: confirmingRemoval)
         } else {
             Text("Nothing is installed. Enable fan control from the main panel when you want to change fan speeds.")
                 .font(.caption)
@@ -242,28 +336,32 @@ struct DemoControls: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Button("Simulate Overheating") { demo.simulateOverheat() }
+            Button("Overheat") { demo.simulateOverheat() }
+                .glassActionButton(tone: .neutral, fullWidth: true, minHeight: 30)
+                .accessibilityLabel("Simulate Overheating")
             Button("Restart Helper") { demo.simulateHelperRestart() }
+                .glassActionButton(tone: .neutral, fullWidth: true, minHeight: 30)
         }
-        .controlSize(.small)
-        HStack {
+        VStack(alignment: .leading, spacing: 6) {
             Text("Next setup")
-            Spacer()
-            Picker("Next setup", selection: $outcome) {
-                ForEach(DemoInstallOutcome.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .fixedSize()
-            .accessibilityLabel("Next setup")
+                .font(.callout)
+            GlassSegmentedControl(
+                label: "Next setup",
+                options: [
+                    .init(title: "Succeed", value: DemoInstallOutcome.succeed, accessibilityLabel: DemoInstallOutcome.succeed.title),
+                    .init(title: "Cancel", value: DemoInstallOutcome.cancel, accessibilityLabel: DemoInstallOutcome.cancel.title),
+                    .init(title: "Fail", value: DemoInstallOutcome.fail, accessibilityLabel: DemoInstallOutcome.fail.title),
+                ],
+                selection: outcome,
+                expandsToFill: true
+            ) { outcome = $0 }
         }
-        .font(.callout)
         .onAppear { outcome = demo.nextInstallOutcome }
         .onChange(of: outcome) { _, value in demo.nextInstallOutcome = value }
     }
 }
 
-/// Label on the leading edge, switch on the trailing edge, like System Settings.
+/// Label on the leading edge, Liquid Glass switch on the trailing edge, like System Settings.
 struct SettingSwitch: View {
     let title: String
     @Binding var isOn: Bool
@@ -273,15 +371,15 @@ struct SettingSwitch: View {
             Text(title)
             Spacer(minLength: 8)
             Toggle(title, isOn: $isOn)
-                .toggleStyle(.switch)
+                .toggleStyle(GlassSwitchToggleStyle())
                 .labelsHidden()
                 .accessibilityLabel(title)
         }
     }
 }
 
-/// The power glyph a touch smaller than the words, the way the system sets its own.
-private struct QuitLabelStyle: LabelStyle {
+/// Leading glyph a touch smaller than the words, the way the system sets its own pill buttons.
+private struct CompactIconLabelStyle: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 6) {
             configuration.icon.imageScale(.small).fontWeight(.semibold)

@@ -45,11 +45,11 @@ struct NoticeBanner: View {
                     Spacer()
                     if !isFailsafe {
                         Button("Dismiss") { model.dismissNotice() }
-                            .controlSize(.small)
+                            .glassActionButton(tone: .neutral, minHeight: 28)
                     }
                     if model.suspendedIntent != nil {
                         Button("Restore My Speeds") { model.restoreSuspendedSettings() }
-                            .controlSize(.small)
+                            .glassActionButton(tone: .accent, minHeight: 28)
                             .disabled(!model.canRestoreSuspended)
                     }
                 }
@@ -167,7 +167,7 @@ struct SetupCard: View {
                             .opacity(model.isInstalling ? 1 : 0)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .glassActionButton(tone: .accent, fullWidth: true, minHeight: 34)
                     .disabled(model.isInstalling)
                     .accessibilityLabel(model.isInstalling ? "Waiting for administrator approval" : copy.button)
                 }

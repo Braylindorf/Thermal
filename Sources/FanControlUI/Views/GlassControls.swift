@@ -11,11 +11,13 @@ struct GlassSegmentedControl<Value: Hashable>: View {
         let title: String
         let value: Value
         var isEnabled = true
+        var accessibilityLabel: String? = nil
     }
 
     let label: String
     let options: [Option]
     let selection: Value
+    var expandsToFill = false
     let onSelect: (Value) -> Void
 
     @State private var segmentFrames: [Value: CGRect] = [:]
@@ -44,22 +46,31 @@ struct GlassSegmentedControl<Value: Hashable>: View {
 
     private var lensMetrics: (x: CGFloat, width: CGFloat, height: CGFloat)? {
         guard let selectedRect = segmentFrames[selection] else { return nil }
-        guard isDragging, let dragX = dragLensX,
-              let firstValue = options.first?.value,
-              let lastValue = options.last?.value,
-              let firstRect = segmentFrames[firstValue],
-              let lastRect = segmentFrames[lastValue],
+        guard isDragging, let dragX = dragLensX else {
+            return (selectedRect.minX, selectedRect.width, selectedRect.height)
+        }
+        let orderedRects = options.compactMap { segmentFrames[$0.value] }
+        guard let firstRect = orderedRects.first,
+              let lastRect = orderedRects.last,
               lastRect.minX > firstRect.minX else {
             return (selectedRect.minX, selectedRect.width, selectedRect.height)
         }
         let clampedX = min(max(dragX, firstRect.minX), lastRect.minX)
-        let progress = (clampedX - firstRect.minX) / (lastRect.minX - firstRect.minX)
-        let width = firstRect.width + (lastRect.width - firstRect.width) * progress
+        let width: CGFloat = {
+            for pair in zip(orderedRects, orderedRects.dropFirst()) {
+                if clampedX <= pair.1.minX || pair.1.minX == lastRect.minX {
+                    let span = max(pair.1.minX - pair.0.minX, 1)
+                    let t = min(max((clampedX - pair.0.minX) / span, 0), 1)
+                    return pair.0.width + (pair.1.width - pair.0.width) * t
+                }
+            }
+            return selectedRect.width
+        }()
         return (clampedX, width, selectedRect.height)
     }
 
     var body: some View {
-        HStack(spacing: 0) {
+        let content = HStack(spacing: 0) {
             ForEach(options, id: \.value) { option in
                 let chosen = option.value == activeValue
                 Button {
@@ -68,8 +79,11 @@ struct GlassSegmentedControl<Value: Hashable>: View {
                     Text(option.title)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: Theme.pillSegmentHeight)
+                        .padding(.horizontal, expandsToFill ? 8 : 12)
+                        .frame(
+                            maxWidth: expandsToFill ? .infinity : nil,
+                            minHeight: Theme.pillSegmentHeight
+                        )
                         .foregroundStyle(chosen ? AnyShapeStyle(.primary) : AnyShapeStyle(.supporting))
                         .opacity(option.isEnabled ? 1 : 0.4)
                         .contentShape(Capsule())
@@ -84,7 +98,7 @@ struct GlassSegmentedControl<Value: Hashable>: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!option.isEnabled)
-                .accessibilityLabel(option.title)
+                .accessibilityLabel(option.accessibilityLabel ?? option.title)
                 .accessibilityAddTraits(option.value == selection ? .isSelected : [])
             }
         }
@@ -138,7 +152,14 @@ struct GlassSegmentedControl<Value: Hashable>: View {
                 .fill(trackFill)
                 .overlay { Capsule().strokeBorder(trackBorder, lineWidth: contrast == .increased ? 1 : 0.5) }
         }
-        .fixedSize()
+
+        Group {
+            if expandsToFill {
+                content.frame(maxWidth: .infinity)
+            } else {
+                content.fixedSize()
+            }
+        }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: activeValue)
         // A light tick on a Force Touch trackpad as a drag snaps the lens to another option.
         .sensoryFeedback(.alignment, trigger: dragTarget) { old, new in
@@ -239,20 +260,14 @@ private struct GlassLens: View {
     }
 }
 
-/// Makes a Liquid Glass control respond to the pointer the way the system's own controls do:
-/// a soft sheen that follows the pointer while hovering, the glass swelling and brightening
-/// under a press, and a springy settle with a slight wobble when it is let go.
-///
-/// Apply it after the glass so the sheen sits on top of the glass's specular rim and the whole
-/// lens (glass, tint and label) scales as one piece.
+/// Makes a Liquid Glass control respond to presses the way Control Center controls do:
+/// the glass swells and uniformly brightens slightly while pressed, then settles back with a
+/// soft spring when released. Hovering does not project a cursor-tracking highlight.
 struct LiquidGlassInteraction<S: Shape>: ViewModifier {
     let shape: S
     let isPressed: Bool
     var pressScale: CGFloat
 
-    @State private var hovering = false
-    /// Where the pointer last was, kept after it leaves so the sheen fades out in place.
-    @State private var lastPointer: CGPoint?
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -260,43 +275,20 @@ struct LiquidGlassInteraction<S: Shape>: ViewModifier {
 
     private var pressed: Bool { isPressed && isEnabled }
 
-    private var sheenOpacity: Double {
-        if reduceTransparency || !isEnabled { return 0 }
-        let dark = colorScheme == .dark
-        if pressed { return dark ? 0.26 : 0.5 }
-        if hovering { return dark ? 0.13 : 0.3 }
-        return 0
+    private var pressHighlightOpacity: Double {
+        guard pressed, !reduceTransparency else { return 0 }
+        return colorScheme == .dark ? 0.14 : 0.28
     }
 
     func body(content: Content) -> some View {
         content
-            .onContinuousHover(coordinateSpace: .local) { phase in
-                switch phase {
-                case .active(let location):
-                    lastPointer = location
-                    if !hovering { hovering = true }
-                case .ended:
-                    hovering = false
-                }
-            }
             .overlay {
-                GeometryReader { proxy in
-                    let size = proxy.size
-                    let center = lastPointer.map {
-                        UnitPoint(x: $0.x / max(size.width, 1), y: $0.y / max(size.height, 1))
-                    } ?? .center
-                    RadialGradient(
-                        colors: [Color.white, Color.white.opacity(0)],
-                        center: center,
-                        startRadius: 0,
-                        endRadius: max(size.width, size.height) * (pressed ? 1.0 : 0.8)
-                    )
-                    .opacity(sheenOpacity)
+                shape
+                    .fill(Color.white)
+                    .opacity(pressHighlightOpacity)
                     .blendMode(.plusLighter)
-                }
-                .clipShape(shape)
-                .allowsHitTesting(false)
-                .animation(reduceMotion ? nil : Motion.hover, value: sheenOpacity)
+                    .allowsHitTesting(false)
+                    .animation(reduceMotion ? nil : (pressed ? Motion.press : Motion.release), value: pressed)
             }
             .scaleEffect(pressed && !reduceMotion ? pressScale : 1)
             .animation(reduceMotion ? nil : (pressed ? Motion.press : Motion.release), value: pressed)
@@ -304,9 +296,178 @@ struct LiquidGlassInteraction<S: Shape>: ViewModifier {
 }
 
 extension View {
-    /// Adds pointer sheen, press swell and a springy release to a Liquid Glass control.
+    /// Adds press highlight, press swell and a springy release to a Liquid Glass control.
     func liquidGlassInteraction<S: Shape>(_ shape: S, isPressed: Bool, pressScale: CGFloat = 1.05) -> some View {
         modifier(LiquidGlassInteraction(shape: shape, isPressed: isPressed, pressScale: pressScale))
+    }
+}
+
+/// A Liquid Glass toggle switch matching macOS 26+ Control Center & Settings switches:
+/// an elongated pill thumb inside a translucent capsule track that swells into a clear
+/// refractive glass lens when pressed or dragged.
+struct GlassSwitchToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        GlassSwitchControl(configuration: configuration)
+    }
+}
+
+private struct GlassSwitchControl: View {
+    let configuration: ToggleStyleConfiguration
+
+    @State private var isInteracting = false
+    @State private var isDragging = false
+    @State private var dragProgress: CGFloat?
+    @State private var dragStartProgress: CGFloat = 0
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private let trackWidth: CGFloat = 42
+    private let trackHeight: CGFloat = 22
+    private let inset: CGFloat = 2
+    private let thumbWidth: CGFloat = 24
+    private let thumbHeight: CGFloat = 18
+
+    private var travel: CGFloat { trackWidth - inset * 2 - thumbWidth }
+    private var progress: CGFloat { dragProgress ?? (configuration.isOn ? 1 : 0) }
+    private var displayedOn: Bool { progress >= 0.5 }
+
+    private var offTrackFill: Color {
+        if contrast == .increased { return Color.primary.opacity(0.28) }
+        return colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.14)
+    }
+
+    private var trackBorder: Color {
+        if contrast == .increased { return Color.primary.opacity(0.5) }
+        return colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.10)
+    }
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let glassActive = isInteracting && !reduceMotion
+
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(offTrackFill)
+                .overlay {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.accentColor.opacity(0.95),
+                                    Color.accentColor,
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .opacity(progress)
+                }
+                .overlay {
+                    Capsule()
+                        .strokeBorder(trackBorder, lineWidth: contrast == .increased ? 1 : 0.5)
+                }
+
+            GlassSwitchThumb(
+                isInteracting: glassActive,
+                dark: dark,
+                increasedContrast: contrast == .increased,
+                reduceTransparency: reduceTransparency
+            )
+            .frame(width: thumbWidth, height: thumbHeight)
+            .offset(x: inset + progress * travel)
+            .scaleEffect(x: glassActive ? 1.18 : 1, y: glassActive ? 1.26 : 1)
+            .animation(reduceMotion ? nil : Motion.lens, value: configuration.isOn)
+            .animation(reduceMotion ? nil : (glassActive ? Motion.press : Motion.release), value: glassActive)
+        }
+        .frame(width: trackWidth, height: trackHeight)
+        .contentShape(Capsule())
+        .opacity(isEnabled ? 1 : 0.42)
+        .animation(reduceMotion ? nil : Motion.control, value: configuration.isOn)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard isEnabled else { return }
+                    if !isInteracting {
+                        dragStartProgress = configuration.isOn ? 1 : 0
+                        isInteracting = true
+                    }
+                    if abs(value.translation.width) > 3 {
+                        isDragging = true
+                        let next = dragStartProgress + value.translation.width / max(travel, 1)
+                        dragProgress = min(max(next, 0), 1)
+                    }
+                }
+                .onEnded { value in
+                    guard isEnabled else { return }
+                    let hitRect = CGRect(x: -12, y: -12, width: trackWidth + 24, height: trackHeight + 24)
+                    let target: Bool
+                    if isDragging {
+                        target = progress >= 0.5
+                    } else if hitRect.contains(value.location) {
+                        target = !configuration.isOn
+                    } else {
+                        target = configuration.isOn
+                    }
+                    isInteracting = false
+                    isDragging = false
+                    dragProgress = nil
+                    if target != configuration.isOn {
+                        configuration.isOn = target
+                    }
+                }
+        )
+        .sensoryFeedback(.alignment, trigger: displayedOn)
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) {
+                configuration.label
+            }
+        }
+    }
+}
+
+private struct GlassSwitchThumb: View {
+    let isInteracting: Bool
+    let dark: Bool
+    let increasedContrast: Bool
+    let reduceTransparency: Bool
+
+    var body: some View {
+        let refractive = isInteracting && !reduceTransparency
+        let topFill = Color.white.opacity(refractive ? (dark ? 0.24 : 0.42) : 0.98)
+        let bottomFill = Color.white.opacity(refractive ? (dark ? 0.12 : 0.24) : 0.88)
+        let rimTop = Color.white.opacity(refractive ? 0.85 : 0.95)
+        let rimBottom = Color.white.opacity(refractive ? 0.28 : (dark ? 0.22 : 0.35))
+
+        let pill = Capsule()
+            .fill(
+                LinearGradient(
+                    colors: [topFill, bottomFill],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [rimTop, rimBottom],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: increasedContrast ? 1 : 0.75
+                    )
+            }
+            .shadow(color: .black.opacity(dark ? 0.30 : 0.18), radius: refractive ? 3.5 : 2, y: 1)
+
+        if #available(macOS 26.0, *), !reduceTransparency {
+            pill.glassEffect(.clear, in: Capsule())
+        } else {
+            pill
+        }
     }
 }
 
@@ -321,7 +482,7 @@ struct ControlCenterIconButtonStyle: ButtonStyle {
             .frame(width: size, height: size)
             .contentShape(Circle())
             .controlCenterCircleGlass(interactive: true)
-            .liquidGlassInteraction(Circle(), isPressed: configuration.isPressed, pressScale: 1.1)
+            .liquidGlassInteraction(Circle(), isPressed: configuration.isPressed, pressScale: 1.08)
     }
 }
 
@@ -335,7 +496,107 @@ struct ControlCenterCapsuleButtonStyle: ButtonStyle {
             .frame(minHeight: 30)
             .contentShape(Capsule())
             .controlCenterCapsuleGlass(interactive: true)
-            .liquidGlassInteraction(Capsule(), isPressed: configuration.isPressed, pressScale: 1.06)
+            .liquidGlassInteraction(Capsule(), isPressed: configuration.isPressed, pressScale: 1.05)
+    }
+}
+
+/// A Liquid Glass capsule button designed to sit inside an existing floating glass module
+/// (without stacking a second dark legibility scrim underneath).
+struct GlassActionButtonStyle: ButtonStyle {
+    enum Tone {
+        case neutral
+        case accent
+        case destructive
+        case destructiveProminent
+    }
+
+    var tone: Tone = .neutral
+    var fullWidth: Bool = false
+    var minHeight: CGFloat = 30
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func makeBody(configuration: Configuration) -> some View {
+        let dark = colorScheme == .dark
+        let pressed = configuration.isPressed && isEnabled
+
+        configuration.label
+            .font(.callout.weight(isProminent ? .semibold : .medium))
+            .foregroundStyle(foregroundColor(dark: dark))
+            .padding(.horizontal, 14)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: minHeight)
+            .contentShape(Capsule())
+            .controlCenterCapsuleGlass(
+                tint: glassTint(dark: dark, pressed: pressed),
+                includeBaseScrim: false,
+                interactive: true
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        borderGradient(dark: dark),
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
+                    .allowsHitTesting(false)
+            }
+            .liquidGlassInteraction(Capsule(), isPressed: configuration.isPressed, pressScale: fullWidth ? 1.025 : 1.04)
+            .opacity(isEnabled ? 1 : 0.45)
+    }
+
+    private var isProminent: Bool {
+        tone == .accent || tone == .destructiveProminent
+    }
+
+    private func foregroundColor(dark: Bool) -> Color {
+        switch tone {
+        case .neutral:
+            return .primary
+        case .accent, .destructiveProminent:
+            return .white
+        case .destructive:
+            return dark ? Color(red: 1.0, green: 0.48, blue: 0.45) : Color(red: 0.82, green: 0.13, blue: 0.13)
+        }
+    }
+
+    private func glassTint(dark: Bool, pressed: Bool) -> Color {
+        switch tone {
+        case .neutral:
+            if dark {
+                return Color.white.opacity(pressed ? 0.18 : 0.11)
+            }
+            return Color.white.opacity(pressed ? 0.76 : 0.56)
+        case .accent:
+            return Color.accentColor.opacity(pressed ? 0.92 : 0.84)
+        case .destructive:
+            if dark {
+                return Color.red.opacity(pressed ? 0.34 : 0.22)
+            }
+            return Color.red.opacity(pressed ? 0.22 : 0.13)
+        case .destructiveProminent:
+            return Color.red.opacity(pressed ? 0.94 : 0.82)
+        }
+    }
+
+    private func borderGradient(dark: Bool) -> LinearGradient {
+        let top: Color
+        let bottom: Color
+        switch tone {
+        case .neutral:
+            top = Color.white.opacity(dark ? 0.28 : 0.72)
+            bottom = Color.white.opacity(dark ? 0.08 : 0.18)
+        case .accent:
+            top = Color.white.opacity(0.36)
+            bottom = Color.white.opacity(0.10)
+        case .destructive:
+            top = Color.red.opacity(dark ? 0.46 : 0.32)
+            bottom = Color.red.opacity(dark ? 0.16 : 0.12)
+        case .destructiveProminent:
+            top = Color.white.opacity(0.36)
+            bottom = Color.red.opacity(0.24)
+        }
+        return LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom)
     }
 }
 
@@ -343,5 +604,14 @@ extension View {
     /// A clear capsule Liquid Glass button with Control Center legibility backing.
     @ViewBuilder func glassCapsuleButton() -> some View {
         buttonStyle(ControlCenterCapsuleButtonStyle())
+    }
+
+    /// A Liquid Glass capsule button styled for use inside a floating glass card.
+    @ViewBuilder func glassActionButton(
+        tone: GlassActionButtonStyle.Tone = .neutral,
+        fullWidth: Bool = false,
+        minHeight: CGFloat = 30
+    ) -> some View {
+        buttonStyle(GlassActionButtonStyle(tone: tone, fullWidth: fullWidth, minHeight: minHeight))
     }
 }

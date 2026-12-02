@@ -45,8 +45,6 @@ enum Motion {
     static let press: Animation = .spring(duration: 0.2, bounce: 0.18)
     /// Glass settling back with a soft wobble when the button is let go.
     static let release: Animation = .spring(duration: 0.5, bounce: 0.42)
-    /// The pointer sheen fading in and out on hover.
-    static let hover: Animation = .easeOut(duration: 0.18)
     /// Live readouts rolling to a new value.
     static let readout: Animation = .smooth(duration: 0.4)
 }
@@ -137,7 +135,7 @@ extension View {
 /// Control Center-grade clear Liquid Glass surface.
 ///
 /// - Interactive controls (presets, circular icon buttons, pills) use SwiftUI's native
-///   `.glassEffect(.clear.interactive(), in: shape)` directly for macOS 26+ pointer lensing.
+///   `.glassEffect(.clear.interactive(), in: shape)` directly for macOS 26+ press response.
 /// - Non-interactive floating cards (fan cards, temperatures, notices, settings groups) are
 ///   backed by AppKit's `NSGlassEffectView(style: .clear)` directly (outside any
 ///   `GlassEffectContainer`) with the smoked legibility backing placed inside `contentView`
