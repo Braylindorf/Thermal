@@ -1111,6 +1111,96 @@ final class Phase3FeatureTests: XCTestCase {
         XCTAssertTrue(h.model.settings.savedPresets.isEmpty)
     }
 
+    func testASavedPresetIsActiveOnlyOnceItIsInEffect() async {
+        let curve = SensorCurve(sensor: .group(.cpu), minTempC: 55, maxTempC: 90)
+        for modes in [[0: FanMode.custom(rpm: 2400)], [0: .sensorBased(curve)], [0: .sensorBased(curve), 1: .custom(rpm: 9000)]] {
+            let preset = SavedPreset(name: "Quiet Work", modes: modes)
+            let h = Harness()
+            h.model.settings.savedPresets = [preset]
+            await h.start()
+
+            let write = Gate()
+            h.control.writeGate = write
+            h.model.applySavedPreset(preset)
+            await waitUntil { write.waiting == 1 }
+            XCTAssertNil(h.model.activeSavedPresetID, "on its way")
+            write.open()
+            await h.settle()
+            XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+
+            for fan in modes.keys {
+                h.control.targetErrors = [:]
+                h.model.applyPreset(.auto)
+                await h.settle()
+                h.control.targetErrors = [fan: .rejected("No.")]
+                h.model.applySavedPreset(preset)
+                await h.settle()
+                XCTAssertEqual(h.model.status(for: h.model.fans[fan]), .notApplied)
+                XCTAssertNil(h.model.activeSavedPresetID, "refused")
+                XCTAssertFalse(h.model.canSaveCurrentAsPreset, "these choices are saved, whatever became of them")
+            }
+        }
+    }
+
+    func testASavedPresetIsNotActiveWhileAFanItLeavesOnAutoIsStillHeld() async {
+        let preset = SavedPreset(name: "Left only", modes: [0: .custom(rpm: 2400)])
+        let h = Harness()
+        h.model.settings.savedPresets = [preset]
+        await h.start()
+        h.model.setCustomSpeed(3000, for: 1, isFinal: true)
+        await h.settle()
+        h.control.autoError = .rejected("No.")
+        h.model.applySavedPreset(preset)
+        await h.settle()
+        XCTAssertEqual(h.control.forced, [0: 2400, 1: 3000])
+        XCTAssertNil(h.model.activeSavedPresetID)
+        XCTAssertFalse(h.model.canSaveCurrentAsPreset)
+
+        h.control.autoError = nil
+        await h.poll()
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+    }
+
+    func testASavedPresetStaysActiveWhileItsCurveMovesOrHasNoReading() async {
+        let preset = SavedPreset(name: "Curve", modes: [0: .sensorBased(SensorCurve(sensor: .group(.cpu), minTempC: 55, maxTempC: 90))])
+        let h = Harness()
+        h.model.settings.savedPresets = [preset]
+        await h.start()
+        h.model.applySavedPreset(preset)
+        await h.settle()
+        let before = h.control.forced[0]
+
+        let write = Gate()
+        h.control.writeGate = write
+        h.temperatures.set("Tp02", 80)
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { write.waiting == 1 }
+        XCTAssertTrue(h.model.isApplying(0))
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        write.open()
+        await poll.value
+        await h.settle()
+        XCTAssertNotEqual(h.control.forced[0], before)
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+
+        h.temperatures.readings = []
+        await h.poll()
+        XCTAssertTrue(h.control.forced.isEmpty)
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id, "there is nothing for the curve to send")
+    }
+
+    func testNothingIsSavedAsAPresetWhileTheFansAreUnreadable() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(2400, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertTrue(h.model.canSaveCurrentAsPreset)
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.poll()
+        h.model.saveCurrentAsPreset(named: "Empty")
+        XCTAssertTrue(h.model.settings.savedPresets.isEmpty)
+    }
+
     func testMenuBarSensorSelectionUsesChosenGroup() async {
         let h = Harness()
         await h.start()

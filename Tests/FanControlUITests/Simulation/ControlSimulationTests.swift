@@ -525,6 +525,12 @@ final class ControlSimulation {
                 }
             }
         }
+        let chosen = model.settings.savedPresets.first { preset in (0...1).allSatisfy { model.mode(for: $0) == preset.modes[$0] ?? .auto } }
+        if model.failedFans.isEmpty {
+            expect(model.activeSavedPresetID == chosen?.id, "the active saved preset isn't the one in effect")
+        } else if model.latestFans.contains(where: { model.status(for: $0) == .notApplied }) {
+            expect(model.activeSavedPresetID == nil, "a saved preset is active though a fan isn't following it")
+        }
         expect(model.menuBarStatus.manual == !hardware.manual.isEmpty, "the menu bar shows manual: \(model.menuBarStatus.manual)")
         expect(app?.activity.held == (hardware.manual.isEmpty ? 0 : 1), "\(app?.activity.held ?? 0) activities held")
         let suspended = model.suspendedIntent ?? [:]

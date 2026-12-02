@@ -397,20 +397,40 @@ public final class AppModel {
 
     public static let maxSavedPresets = 4
 
+    /// The saved preset that is in effect. One that is still on its way, or that the helper turned
+    /// down for any fan, isn't.
     public var activeSavedPresetID: UUID? {
-        guard controlAvailable, !fans.isEmpty else { return nil }
+        guard controlAvailable, fans.allSatisfy(isInEffect) else { return nil }
+        return chosenSavedPreset?.id
+    }
+
+    /// The saved preset with the same choices as the user's current ones, whatever became of them.
+    private var chosenSavedPreset: SavedPreset? {
+        guard !fans.isEmpty else { return nil }
         return settings.savedPresets.first { preset in
             fans.allSatisfy { fan in
                 mode(for: fan.index) == (preset.modes[fan.index] ?? .auto)
             }
-        }?.id
+        }
+    }
+
+    /// True when the helper does for this fan what the user chose. A curve stays in effect between
+    /// two speeds, and while it has no reading to work one out from.
+    private func isInEffect(_ fan: FanReading) -> Bool {
+        let held = forcedTargets[fan.index]
+        switch mode(for: fan.index) {
+        case .auto: return held == nil
+        case .custom(let rpm): return held != nil && held == fan.clampedRPM(Double(rpm))
+        case .sensorBased: return !failedFans.contains(fan.index) && (held != nil || isWaitingForReading(fan.index))
+        }
     }
 
     public var canSaveCurrentAsPreset: Bool {
         controlAvailable
+            && !fans.isEmpty
             && hasCustomIntent
             && activePreset == nil
-            && activeSavedPresetID == nil
+            && chosenSavedPreset == nil
             && settings.savedPresets.count < Self.maxSavedPresets
     }
 
