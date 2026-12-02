@@ -208,7 +208,7 @@ final class InstallScriptTests: XCTestCase {
 
     func testInterruptionsRollBackAndCannotStopTheRollback() throws {
         // The stand-in signals the script every time it runs, so during the restore as well.
-        for (signal, tool) in [("HUP", "mv"), ("INT", "mv"), ("TERM", "mv"), ("TERM", "bootstrap"),
+        for (signal, tool) in [("HUP", "mv"), ("INT", "mv"), ("TERM", "mv"), ("QUIT", "mv"), ("TERM", "bootstrap"),
                                ("TERM", "check"), ("TERM", "kickstart"), ("HUP", "sleep"), ("INT", "sleep"),
                                ("TERM", "sleep")] {
             let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)

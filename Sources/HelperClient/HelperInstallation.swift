@@ -56,7 +56,7 @@ enum HelperInstallation {
         cleanup() {
           code=$?
           # From here on nothing may stop a restore halfway.
-          trap '' HUP INT TERM PIPE
+          trap '' HUP INT QUIT TERM PIPE
           set +e
           if [ -n "$replacing" ]; then
             code=1
@@ -111,7 +111,7 @@ enum HelperInstallation {
           ! service_absent
         }
         trap cleanup EXIT
-        trap 'exit 1' HUP INT TERM
+        trap 'exit 1' HUP INT QUIT TERM
         [ ! -d "$helper" ] && [ ! -d "$plist" ] || exit 1
         if [ ! -d "$helper_dir" ]; then
           /bin/mkdir -m 1755 "$helper_dir"
