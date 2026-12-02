@@ -451,12 +451,18 @@ public final class AppModel {
         fan.currentRPM < 100 ? .resting : .automatic
     }
 
-    /// True for a curve whose sensor isn't among the temperatures that were read: there is no
-    /// speed to send, and nothing for the helper to do, until it is.
+    /// True for a curve without the readings it needs: there is no speed to send, and nothing for
+    /// the helper to do, until they are in.
     private func isWaitingForReading(_ fanIndex: Int) -> Bool {
-        guard hasReadTemperatures, !failedFans.contains(fanIndex),
-              case .sensorBased(let curve) = mode(for: fanIndex) else { return false }
-        return temperature(for: curve.sensor, in: latestTemperatures) == nil
+        !failedFans.contains(fanIndex) && lacksReadings(fanIndex)
+    }
+
+    /// True when the last completed reads leave this fan's curve nothing to work out a speed from:
+    /// no temperature from its sensor, or no rated range for the fan.
+    private func lacksReadings(_ fanIndex: Int) -> Bool {
+        guard case .sensorBased(let curve) = mode(for: fanIndex) else { return false }
+        guard latestFans.contains(where: { $0.index == fanIndex && $0.hasValidRange }) else { return true }
+        return hasReadTemperatures && temperature(for: curve.sensor, in: latestTemperatures) == nil
     }
 
     public var canRestoreSuspended: Bool {
@@ -751,6 +757,8 @@ public final class AppModel {
             && !latestFans.contains { mode(for: $0.index).isCustom && !isWaitingForReading($0.index) }
             && !isSending
             && helperRefreshTask == nil
+            // It forgets a revert when it exits. Without the fans, this one couldn't be acted on yet.
+            && (helperState?.lastAutomaticRevert.map { $0.id == lastSeenRevertID } ?? true)
             && !failsafeActive
             && !failsafeTookControl
     }
@@ -999,8 +1007,10 @@ public final class AppModel {
         if !hasHeardFromHelper { lastSeenRevertID = state.lastAutomaticRevert?.id }
         hasHeardFromHelper = true
         // Without the fans there is no telling which speeds are full ones, or which can be sent.
+        // Auto needs neither.
         guard !latestFans.isEmpty || !hasCustomIntent else {
             forcedTargets = state.forcedTargets
+            handBackUnwantedSpeeds()
             return
         }
 
@@ -1084,12 +1094,7 @@ public final class AppModel {
     /// `chosen` the speeds just chosen for these fans, whatever it holds.
     private func applyIntent(chosen: Set<Int> = []) {
         guard controlAvailable else { return }
-        for index in forcedTargets.keys.sorted() {
-            let mode = mode(for: index)
-            // Also one at an old speed that its curve can no longer change. Auto is the safe direction.
-            guard mode == .auto || (mode.isSensorBased && failedFans.contains(index)) else { continue }
-            if !coolsFullyWhileSetAside(index) { handBack(index) }
-        }
+        handBackUnwantedSpeeds()
         for fan in latestFans where !failedFans.contains(fan.index) {
             guard chosen.contains(fan.index) || (forcedTargets[fan.index] == nil && !applyingFans.contains(fan.index)),
                   let rpm = mode(for: fan.index).customRPM.flatMap({ fan.clampedRPM(Double($0)) }) else { continue }
@@ -1099,10 +1104,23 @@ public final class AppModel {
         if !isRefreshing { followSensorCurves() }
     }
 
-    /// True for a curve that reached full speed before the failsafe set it aside. The helper keeps
-    /// holding that, and macOS couldn't cool harder.
+    /// Returns the fans on Auto that the helper still holds. Also one at an old speed that its curve
+    /// can no longer change. Auto is the safe direction.
+    private func handBackUnwantedSpeeds() {
+        for index in forcedTargets.keys.sorted() {
+            let mode = mode(for: index)
+            guard mode == .auto || (mode.isSensorBased && failedFans.contains(index)) else { continue }
+            if !coolsFullyWhileSetAside(index) { handBack(index) }
+        }
+    }
+
+    /// True for a curve that reached full speed before the failsafe set it aside, or will once the
+    /// fans can be read. The helper keeps holding that, and macOS couldn't cool harder.
     private func coolsFullyWhileSetAside(_ index: Int) -> Bool {
-        guard failsafeActive, suspendedIntent?[index]?.isSensorBased == true, let held = forcedTargets[index] else { return false }
+        guard failsafeActive, (suspendedIntent?[index] ?? intent[index])?.isSensorBased == true,
+              let held = forcedTargets[index] else { return false }
+        // An unreadable fan is at full speed too: the helper holds nothing slower in the heat.
+        guard latestFans.contains(where: { $0.index == index }) else { return true }
         return isFullSpeed(.custom(rpm: held), for: index)
     }
 
@@ -1110,17 +1128,15 @@ public final class AppModel {
     /// hysteresis allows; with `edited`, just those fans, whatever the change.
     private func followSensorCurves(edited: Set<Int>? = nil, throttled: Bool = false) {
         guard hasSensorBasedIntent, controlAvailable, !failsafeActive, !isAsleep, !isQuitting, !isRemovingHelper else { return }
+        // Hand a fan back to macOS rather than hold a stale speed blind, whatever became of its last
+        // update. The curve stays the user's choice, so one that wasn't refused takes over again with
+        // the next readings.
+        for index in forcedTargets.keys.sorted() where lacksReadings(index) { handBack(index) }
         for fan in latestFans {
             guard edited?.contains(fan.index) ?? !failedFans.union(unansweredFans).contains(fan.index),
-                  case .sensorBased(let curve) = mode(for: fan.index), fan.hasValidRange else { continue }
-            guard let reading = temperature(for: curve.sensor, in: latestTemperatures) else {
-                // The read is in and the sensor isn't (or nothing was readable): hand the fan
-                // back to macOS rather than holding a stale speed blind. The curve stays the
-                // user's choice, so it takes over again with the next reading.
-                if hasReadTemperatures, forcedTargets[fan.index] != nil { handBack(fan.index) }
-                continue
-            }
-            guard let desired = curve.targetRPM(forCelsius: reading.celsius, fan: fan) else { continue }
+                  case .sensorBased(let curve) = mode(for: fan.index),
+                  let reading = temperature(for: curve.sensor, in: latestTemperatures),
+                  let desired = curve.targetRPM(forCelsius: reading.celsius, fan: fan) else { continue }
             if edited != nil || curve.shouldUpdate(currentTarget: forcedTargets[fan.index], newTarget: desired, fan: fan) {
                 enqueue(.target(fan: fan.index, rpm: desired, throttled: throttled))
             }

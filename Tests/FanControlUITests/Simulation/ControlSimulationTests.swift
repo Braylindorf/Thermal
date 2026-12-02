@@ -31,7 +31,7 @@ final class ControlSimulationTests: XCTestCase {
         print("Simulated \(runs) runs from seed \(first): \(failures) failed.", covered.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))
         // Runs that never get into trouble prove nothing.
         guard runs >= usual else { return }
-        for needed in ["accepted speed", "thermal revert", "quiet revert", "hardware revert", "revert not seen", "restore", "helper crash", "sleep", "relaunch"] {
+        for needed in ["accepted speed", "thermal revert", "quiet revert", "hardware revert", "revert not seen", "restore", "helper crash", "sleep", "relaunch", "curve without inputs"] {
             XCTAssertGreaterThan(covered[needed] ?? 0, 0, "\(needed) never happened")
         }
     }
@@ -79,6 +79,8 @@ final class ControlSimulation {
     /// Speeds set aside because they kept getting lost. They stay saved for the next launch.
     private var keptSaved: [Int: FanMode] = [:]
     private var seenReverts: Set<String> = []
+    /// Since when each curve has had nothing to go by while nothing kept the app from saying so.
+    private var withoutInputsSince: [Int: TimeInterval] = [:]
 
     private let printsLog: Bool
 
@@ -257,7 +259,7 @@ final class ControlSimulation {
     // MARK: What goes wrong
 
     private func trouble() async {
-        switch Int.random(in: 0..<23, using: &random) {
+        switch Int.random(in: 0..<25, using: &random) {
         case 0, 1, 2, 20, 21, 22:
             let sensor = pick(["Tp01", "Tg01", "Tx9Z"]), celsius = pick([45, 65, 80, 84, 86, 95, 101, 102, 104, 104, 108])
             hardware.celsius[sensor] = Double(celsius)
@@ -314,6 +316,15 @@ final class ControlSimulation {
             kill()
             await advance(pick([0, 1, 20]))
             await launch()
+        case 23, 24:
+            note("the app can read neither fans nor temperatures")
+            hardware.faults.fanReadsFail = chance(0.7)
+            hardware.faults.fanReadsAreEmpty = !hardware.faults.fanReadsFail
+            hardware.faults.appTemperaturesFail = true
+            await advance(pick([1, 3, 40]))
+            guard chance(0.7) else { return }
+            note("the app can read them again")
+            (hardware.faults.fanReadsFail, hardware.faults.fanReadsAreEmpty, hardware.faults.appTemperaturesFail) = (false, false, false)
         default: clearFaults()
         }
     }
@@ -432,6 +443,30 @@ final class ControlSimulation {
             note("app: \(describe(model.intent)), set aside \(describe(suspended)), \(model.notice.map { "\($0)" } ?? "no notice")")
         }
         remember()
+        checkCurvesHaveInputs()
+    }
+
+    /// A poll, after a request whose answer was lost has timed out and another has followed it.
+    private static let handBackTime = 20.0
+
+    /// No curve keeps its fan at an old speed once a whole round of reads was no use to it.
+    private func checkCurvesHaveInputs() {
+        let faults = hardware.faults
+        let isHindered = isAsleep || time.appIsStopped || !model.controlAvailable || model.failsafeActive || faults.refusesAuto
+            || faults.lostReplies > 0 || faults.slowReplies > 0 || faults.busyThreads > 0
+        let hasFans = !faults.fanReadsFail && !faults.fanReadsAreEmpty
+        for fan in 0...1 {
+            guard !isHindered, let curve = model.mode(for: fan).sensorCurve,
+                  !hasFans || model.temperature(for: curve.sensor, in: hardware.readTemperatures()) == nil else {
+                withoutInputsSince[fan] = nil
+                continue
+            }
+            let since = withoutInputsSince[fan] ?? time.awake
+            withoutInputsSince[fan] = since
+            guard time.awake - since > Self.handBackTime else { continue }
+            if !hasFans && faults.appTemperaturesFail { count("curve without inputs") }
+            if let held = hardware.manual[fan] { fail("fan \(fan) is still at \(held) after \(time.awake - since) s without inputs for its curve") }
+        }
     }
 
     // MARK: Once it is quiet

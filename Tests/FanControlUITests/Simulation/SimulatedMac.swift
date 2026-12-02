@@ -15,6 +15,8 @@ struct Faults {
     var fanReadsFail = false
     var fanReadsAreEmpty = false
     var rangesFail = false
+    /// The app reads no temperature, while the helper still does.
+    var appTemperaturesFail = false
     /// The chance of something happening while the helper is still putting a fan into manual mode.
     var eventsDuringHolds = 0.0
 }
@@ -123,6 +125,7 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
     func readTemperatures() -> [TemperatureReading] { readTemperatures(wellKnownOnly: false) }
 
     func readTemperatures(wellKnownOnly: Bool) -> [TemperatureReading] {
+        if faults.appTemperaturesFail { return [] }
         let groups: [(String, SensorGroup, Bool)] = [("Tp01", .cpu, true), ("Tg01", .gpu, true), ("Tx9Z", .other, false)]
         let all = groups.filter { !missingSensors.contains($0.0) }.map { id, group, known in
             TemperatureReading(id: id, name: id, group: group, celsius: celsius[id]!, isWellKnown: known)

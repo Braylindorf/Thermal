@@ -587,6 +587,170 @@ final class MissingReadingsTests: XCTestCase {
     }
 }
 
+/// A curve whose fan can't be read, which loses every other fan's reading too.
+@MainActor
+final class MissingFansTests: XCTestCase {
+    private let unreadable = FanControlError.hardwareUnavailable("Fan read failed.")
+
+    func testALostFanListHandsTheCurvesFanBackAndTheCurveResumesByItself() async {
+        let noRange = FakeFans.standard.map {
+            FanReading(index: $0.index, name: $0.name, currentRPM: $0.currentRPM, minRPM: 0, maxRPM: 0, targetRPM: nil, isForced: false)
+        }
+        // Failed, empty, without this fan and without its range, each with and without temperatures.
+        let reads: [(fans: [FanReading], error: FanControlError?)] = [
+            (FakeFans.standard, unreadable), ([], nil), ([FakeFans.standard[1]], nil), (noRange, nil),
+        ]
+        for (number, read) in reads.enumerated() {
+            for hasTemperatures in [false, true] {
+                let name = "read \(number), temperatures: \(hasTemperatures)"
+                let h = Harness()
+                await h.start()
+                h.model.setSensorCurve(curve, for: 0, isFinal: true)
+                h.model.setCustomSpeed(3000, for: 1, isFinal: true)
+                await h.settle()
+                XCTAssertEqual(h.control.forced, [0: 3025, 1: 3000])
+                let readings = h.temperatures.readings
+
+                h.control.clearCalls()
+                h.fans.fans = read.fans
+                h.fans.error = read.error
+                if !hasTemperatures { h.temperatures.readings = [] }
+                await h.poll(3)
+                XCTAssertEqual(h.control.forced, [1: 3000], "\(name): the fixed speed needs no reading")
+                XCTAssertEqual(h.control.calls.filter { $0 != .state }, [.setAuto(0)], "\(name): handed back once")
+                XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [0: .sensorBased(curve), 1: .custom(rpm: 3000)], name)
+                XCTAssertNil(h.model.notice, name)
+
+                h.fans.fans = FakeFans.standard
+                h.fans.error = nil
+                h.temperatures.readings = readings
+                await h.poll()
+                XCTAssertEqual(h.control.forced, [0: 3025, 1: 3000], name)
+            }
+        }
+    }
+
+    func testACurveWhoseUpdateFailedIsHandedBackTooOnceTheFansAreLost() async {
+        for error in [FanControlError.helperUnreachable("The request timed out."), .rejected("No.")] {
+            let h = Harness()
+            await h.start()
+            h.model.setSensorCurve(curve, for: 0, isFinal: true)
+            await h.settle()
+
+            // A new speed is on its way when a read that finds no fans comes in.
+            let read = HardwareReadGate(), write = Gate()
+            h.fans.fans = []
+            h.fans.readGate = read
+            let poll = Task { await h.model.refresh() }
+            await waitUntil { read.waiting }
+            h.control.writeGate = write
+            h.control.nextTargetError = error
+            let steeper = SensorCurve(sensor: .group(.cpu), minTempC: 40, maxTempC: 70)
+            h.model.setSensorCurve(steeper, for: 0, isFinal: true)
+            await waitUntil { write.waiting == 1 }
+            read.open()
+            await waitUntil { h.model.latestFans.isEmpty }
+            write.open()
+            await poll.value
+            await h.settle()
+            await h.poll()
+            XCTAssertEqual(h.control.forced, [:], "\(error)")
+            XCTAssertEqual(h.model.mode(for: 0), .sensorBased(steeper))
+        }
+    }
+
+    func testAFailedHandBackIsRetriedWhileTheFansAreUnreadable() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3250, for: 0, isFinal: true)
+        h.model.setCustomSpeed(3000, for: 1, isFinal: true)
+        await h.settle()
+        h.control.autoError = .rejected("No.")
+        h.model.setMode(.auto, for: 0)
+        await h.settle()
+        h.fans.error = unreadable
+        await h.poll()
+        XCTAssertEqual(h.control.forced, [0: 3250, 1: 3000])
+
+        h.control.autoError = nil
+        await h.poll()
+        XCTAssertEqual(h.control.forced, [1: 3000], "Auto needs no reading")
+    }
+
+    func testFullSpeedInTheHeatIsKeptWhileTheFansAreUnreadable() async {
+        let h = Harness()
+        await h.start()
+        h.temperatures.set("Tp02", 101)
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        h.control.failsafe = true
+        await h.poll()
+        XCTAssertEqual(h.model.suspendedIntent, [0: .sensorBased(curve)])
+        XCTAssertEqual(h.control.forced, [0: 5779])
+
+        h.control.clearCalls()
+        h.fans.error = unreadable
+        await h.poll(2)
+        XCTAssertEqual(h.autoCalls, 0, "macOS couldn't cool harder")
+        XCTAssertEqual(h.control.forced, [0: 5779])
+    }
+
+    func testFullSpeedIsKeptWhenTheHeatRefusesASlowerOneAsTheFansAreLost() async {
+        let h = Harness()
+        await h.start()
+        h.temperatures.set("Tp02", 101)
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.control.forced, [0: 5779])
+
+        let read = HardwareReadGate(), write = Gate()
+        h.fans.fans = []
+        h.fans.readGate = read
+        h.temperatures.set("Tp02", 80)
+        h.control.failsafe = true
+        h.control.writeGate = write
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { read.waiting }
+        h.model.setSensorCurve(SensorCurve(sensor: .group(.gpu), minTempC: 50, maxTempC: 90), for: 0, isFinal: true)
+        await waitUntil { write.waiting == 1 }
+        read.open()
+        await waitUntil { h.model.latestFans.isEmpty }
+        write.open()
+        await poll.value
+        await h.settle()
+        await h.poll()
+        XCTAssertTrue(h.model.failsafeActive)
+        XCTAssertTrue(h.model.failedFans.contains(0))
+        XCTAssertEqual(h.control.forced, [0: 5779])
+
+        h.control.failsafe = false
+        await h.poll()
+        XCTAssertEqual(h.control.forced, [:], "cooled down, and still nothing to go by")
+    }
+
+    /// The helper forgets its reverts when it exits, and with the fans unreadable the app can't
+    /// yet tell which speeds this one ended.
+    func testTheHelperStaysUntilARevertItReportedHasBeenActedOn() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3250, for: 0, isFinal: true)
+        await h.settle()
+        h.control.clearCalls()
+
+        h.fans.error = unreadable
+        h.control.dropControl(reason: "The SMC reclaimed control.")
+        await h.poll(2)
+        XCTAssertFalse(h.model.helperCanSleep)
+        XCTAssertEqual(h.control.disconnectCount, 0)
+
+        h.fans.error = nil
+        await h.poll()
+        XCTAssertEqual(h.model.notice, .reverted(reason: "The SMC reclaimed control."))
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertTrue(h.model.helperCanSleep)
+    }
+}
+
 @MainActor
 final class IdleDisconnectTests: XCTestCase {
     func testClosingThePanelLetsARefreshFinishBeforeTheHelperGoes() async {
