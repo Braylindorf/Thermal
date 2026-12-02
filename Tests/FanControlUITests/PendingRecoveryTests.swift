@@ -73,6 +73,33 @@ final class PendingRecoveryTests: XCTestCase {
         XCTAssertNil(h.model.message)
     }
 
+    /// The app learns of the trip at any point between two tries of the helper.
+    func testFullSpeedSurvivesAThermalRevertWhoseHandBackNeedsASecondTry() async {
+        for panelOpen in [true, false] {
+            for (autoFails, unlockFails) in [(Set([1]), false), ([], true)] {
+                for step in 0..<12 {
+                    await recovering { mac, model, _ in
+                        mac.hardware.faults.refusesAuto = false
+                        model.setPanelOpen(true)
+                        await mac.time.advance(5) {}
+                        model.setCustomSpeed(5779, for: 0, isFinal: true)
+                        model.setCustomSpeed(3000, for: 1, isFinal: true)
+                        model.setPanelOpen(panelOpen)
+                        await mac.time.advance(10 + Double(step) * 0.2) {}
+                        XCTAssertEqual(mac.hardware.manual, [0: 5779, 1: 3000])
+                        mac.hardware.faults.nextAutoFails = autoFails
+                        mac.hardware.faults.nextUnlockClearFails = unlockFails
+                        mac.hardware.celsius["Tp01"] = 104
+                        await mac.time.advance(12) {}
+                        XCTAssertEqual(mac.hardware.manual, [0: 5779], "panel open \(panelOpen), unlock \(unlockFails), step \(step)")
+                        XCTAssertEqual(model.suspendedIntent, [1: .custom(rpm: 3000)])
+                        XCTAssertEqual(model.failedFans, [])
+                    }
+                }
+            }
+        }
+    }
+
     func testChoosingAutoEndsTheWait() async {
         await recovering { mac, model, asked in
             model.setPanelOpen(true)

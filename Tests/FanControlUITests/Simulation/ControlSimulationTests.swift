@@ -11,7 +11,18 @@ import FanControlCore
 /// `THERMAL_SIMULATION_LOG=1` prints what happened in each.
 @MainActor
 final class ControlSimulationTests: XCTestCase {
-    func testRandomUseStaysSafeAndEndsInAgreement() async {
+    func testRandomUseStaysSafeAndEndsInAgreement() {
+        // XCTest's own wait for an async test takes longer over each job than the job itself.
+        var isDone = false
+        Task {
+            await simulate()
+            isDone = true
+            CFRunLoopStop(CFRunLoopGetMain())
+        }
+        while !isDone { CFRunLoopRun() }
+    }
+
+    private func simulate() async {
         let environment = ProcessInfo.processInfo.environment
         let first = environment["THERMAL_SIMULATION_SEED"].flatMap(UInt64.init) ?? 1
         let usual: UInt64 = 60
@@ -31,7 +42,8 @@ final class ControlSimulationTests: XCTestCase {
         print("Simulated \(runs) runs from seed \(first): \(failures) failed.", covered.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))
         // Runs that never get into trouble prove nothing.
         guard runs >= usual else { return }
-        for needed in ["accepted speed", "thermal revert", "quiet revert", "hardware revert", "revert not seen", "restore", "helper crash", "sleep", "relaunch", "curve without inputs"] {
+        for needed in ["accepted speed", "thermal revert", "quiet revert", "hardware revert", "revert not seen", "restore", "helper crash", "sleep", "relaunch", "curve without inputs",
+                       "wait for launchd", "no range for the app", "refusal", "recovery pending", "temperature shown", "no temperature shown"] {
             XCTAssertGreaterThan(covered[needed] ?? 0, 0, "\(needed) never happened")
         }
     }
@@ -62,7 +74,6 @@ final class ControlSimulationTests: XCTestCase {
                 if wait > 1 {
                     await mac.time.advance(wait - 2) {}
                     XCTAssertEqual(mac.hardware.manual, [0: 3200], "launchd lets ten seconds pass between two starts")
-                    XCTAssertNil(mac.connect())
                 }
                 await mac.time.advance(2) {}
                 XCTAssertTrue(mac.hardware.manual.isEmpty, "after running for \(runs) s")
@@ -71,6 +82,28 @@ final class ControlSimulationTests: XCTestCase {
                 let start = mac.helper?.startedAt
                 await mac.time.advance(30) {}
                 XCTAssertEqual(mac.helper?.startedAt, start, "only a crash brings it back")
+            }
+        }
+    }
+
+    func testARequestWaitsForLaunchdAsLongAsTheAppWaitsForAnAnswer() async {
+        for (runs, isAnswered) in [(8.0, true), (3, false)] {
+            let mac = SimulatedMac(seed: 1)
+            _ = await MainThreadJobs.run(delaying: { _ in false }) {
+                let control = SimulatedControl(mac: mac)
+                Task { _ = await control.status() }
+                await mac.time.advance(runs) {}
+                mac.crashHelper()
+                await mac.time.advance(0.1) {}
+                var status: HelperStatus?
+                Task { status = await control.status() }
+                await mac.time.advance(1.8) {}
+                XCTAssertNil(status, "the helper may start ten seconds after the last time")
+                await mac.time.advance(2.3) {}
+                guard let status else { return XCTFail("the app waits four seconds") }
+                if case .ready = status { XCTAssertTrue(isAnswered) } else { XCTAssertFalse(isAnswered) }
+                control.die()
+                await mac.time.advance(20) {}
             }
         }
     }
@@ -214,6 +247,11 @@ final class ControlSimulation {
     private var seenReverts: Set<String> = []
     /// Since when each curve has had nothing to go by while nothing kept the app from saying so.
     private var withoutInputsSince: [Int: TimeInterval] = [:]
+    /// What the menu bar item showed last, and under which settings.
+    private var lastMenuBar: (status: MenuBarStatus, settings: AppSettings)?
+    /// Since when the app has hidden manual control, or claimed it, while nothing kept it from knowing better.
+    private var hiddenSince: TimeInterval?
+    private var claimedSince: TimeInterval?
 
     private let printsLog: Bool
 
@@ -304,7 +342,9 @@ final class ControlSimulation {
 
     /// What the user does to the fans: to all of them, to those that were set aside, or to one and
     /// those linked to it.
-    private enum Reach { case nothing, everyFan(evenInHeat: Bool), setAside, fan(Int, isFinal: Bool) }
+    private enum Reach {
+        case nothing, everyFan(evenInHeat: Bool), preset([Int: FanMode]), setAside, fan(Int, isFinal: Bool)
+    }
 
     /// Everything the user does changes the app's mind at once, so what it changed is theirs.
     private func act(_ name: String, _ reach: Reach = .nothing, _ body: (AppModel) -> Void) {
@@ -313,19 +353,25 @@ final class ControlSimulation {
         look()
         var isOffered = model.controlAvailable && !model.fans.isEmpty && !model.failsafeActive
         let couldRestore = model.canRestoreSuspended
+        // Nothing can be chosen for a fan without a range.
+        let usable = Set(model.fans.filter(\.hasValidRange).map(\.index))
         body(model)
         var reached: Set<Int> = []
         switch reach {
         case .nothing: break
         case .everyFan(let evenInHeat):
-            reached = [0, 1]
+            reached = usable
             if evenInHeat { isOffered = model.controlAvailable && !model.fans.isEmpty }
+        case .preset(let modes):
+            reached = [0, 1]
+            isOffered = isOffered && usable.isSuperset(of: modes.filter(\.value.isCustom).keys)
         case .setAside:
             reached = Set(lastSuspended.keys)
             isOffered = couldRestore
         case .fan(let fan, let isFinal):
-            reached = model.settings.linkFans ? [0, 1] : [fan]
-            for other in Set([0, 1]).subtracting(reached)
+            let linked: Set = model.settings.linkFans ? [0, 1] : [fan]
+            reached = usable.contains(fan) ? linked.intersection(usable) : []
+            for other in Set([0, 1]).subtracting(linked)
             where model.mode(for: other) != lastIntent[other] ?? .auto || model.suspendedIntent?[other] != lastSuspended[other] {
                 fail("that changed fan \(other) too")
             }
@@ -377,10 +423,14 @@ final class ControlSimulation {
             if chance(0.15) {
                 act("delete preset") { $0.deleteSavedPreset(id: preset.id) }
             } else {
-                act("use saved preset", .everyFan(evenInHeat: false)) { $0.applySavedPreset(preset) }
+                act("use saved preset", .preset(preset.modes)) { $0.applySavedPreset(preset) }
             }
         case 13: act("panel \(app?.model.isPanelOpen == true ? "closed" : "open")") { $0.setPanelOpen(!$0.isPanelOpen) }
-        case 14: act("readout") { $0.settings.readout = $0.settings.readout == .iconOnly ? .temperature : .iconOnly }
+        case 14:
+            let readout = pick(MenuBarReadout.allCases), source = pick(MenuBarTemperatureSource.choices), unit = pick(TemperatureUnit.allCases)
+            act("menu bar shows \(readout), \(source.title) in \(unit)") {
+                ($0.settings.readout, $0.settings.menuBarSensor, $0.settings.unit) = (readout, source, unit)
+            }
         default:
             if app?.model.canRestoreSuspended == true {
                 count("restore")
@@ -394,7 +444,7 @@ final class ControlSimulation {
     // MARK: What goes wrong
 
     private func trouble() async {
-        switch Int.random(in: 0..<25, using: &random) {
+        switch Int.random(in: 0..<27, using: &random) {
         case 0, 1, 2, 20, 21, 22:
             let sensor = pick(["Tp01", "Tg01", "Tx9Z"]), celsius = pick([45, 65, 80, 84, 86, 95, 101, 102, 104, 104, 108])
             hardware.celsius[sensor] = Double(celsius)
@@ -420,6 +470,7 @@ final class ControlSimulation {
         case 9:
             count("helper crash")
             note("helper crashes")
+            app?.control.expectAnotherTry()
             mac.crashHelper()
         case 10:
             hardware.faults.refusesAuto.toggle()
@@ -429,11 +480,16 @@ final class ControlSimulation {
             hardware.faults.eventsDuringHolds = pick([0, 0.5])
             note("holds fail \(hardware.faults.failsHolds), take long \(hardware.faults.eventsDuringHolds)")
         case 12:
-            let kind = Int.random(in: 0...3, using: &random)
+            let kind = Int.random(in: 0...5, using: &random)
             hardware.faults.fanReadsFail = kind == 1
             hardware.faults.fanReadsAreEmpty = kind == 2
-            hardware.faults.rangesFail = kind == 3
-            note("fan reads: \(["work", "fail", "are empty", "have no range"][kind])")
+            hardware.faults.rangesFail = kind == 3 || kind == 5
+            hardware.faults.appRangesMissing = kind < 4 ? [] : pick([[0], [1], [0, 1]])
+            note("fan reads: \(["work", "fail", "are empty", "have no range for the helper", "have no range for the app", "have no range"][kind]) \(hardware.faults.appRangesMissing.sorted())")
+            if kind >= 4 {
+                count("no range for the app")
+                await advance(pick([1, 3, 40]))
+            }
         case 13, 14:
             guard !isAsleep else { return }
             note("the app gets no time")
@@ -451,6 +507,13 @@ final class ControlSimulation {
             kill()
             await advance(pick([0, 1, 20]))
             await launch()
+        case 25, 26:
+            switch Int.random(in: 0..<3, using: &random) {
+            case 0: hardware.faults.flakyHandBacks = pick([0, 0.3, 0.6])
+            case 1: hardware.faults.nextAutoFails = pick([[0], [1]])
+            default: hardware.faults.nextUnlockClearFails = true
+            }
+            note("hand-backs fail \(hardware.faults.flakyHandBacks), next for \(hardware.faults.nextAutoFails.sorted()), unlock \(hardware.faults.nextUnlockClearFails)")
         case 23, 24:
             note("the app can read neither fans nor temperatures")
             hardware.faults.fanReadsFail = chance(0.7)
@@ -486,6 +549,7 @@ final class ControlSimulation {
         if chance(0.2) { await advance(0.5) }
         note("awake")
         isAsleep = false
+        app?.control.expectAnotherTry()
         Task { await model.systemDidWake() }
         await advance(0)
     }
@@ -505,6 +569,7 @@ final class ControlSimulation {
         if chance(0.1) { model.settings.restoreOnLaunch.toggle() }
         count("relaunch")
         app = Launch(model: model, control: control, store: store, activity: activity)
+        (lastMenuBar, hiddenSince, claimedSince) = (nil, nil, nil)
         note("launch with \(describe(model.intent)), restoring: \(model.settings.restoreOnLaunch)")
         if !model.settings.restoreOnLaunch {
             Task { await model.start() }
@@ -572,7 +637,35 @@ final class ControlSimulation {
         }
         remember()
         checkCurvesHaveInputs()
+        checkMenuBar()
     }
+
+    /// The menu bar item and the cards say who has the fans. They may be behind by a round of requests.
+    private func checkMenuBar() {
+        let status = model.menuBarStatus, settings = model.settings
+        if let last = lastMenuBar, last.settings == settings, last.status != status, last.status.text == status.text,
+           last.status.manual == status.manual, last.status.spoken.hasPrefix("Passively") == status.spoken.hasPrefix("Passively") {
+            fail("only the spoken text changed, from \(last.status.spoken) to \(status.spoken)")
+        }
+        lastMenuBar = (status, settings)
+
+        let faults = hardware.faults
+        let canKnow = !isAsleep && !time.appIsStopped && model.controlAvailable && !faults.fanReadsFail && !faults.fanReadsAreEmpty
+            && faults.lostReplies == 0 && faults.slowReplies == 0 && faults.busyThreads == 0
+        let isHidden = canKnow && !hardware.manual.isEmpty && !status.manual
+        hiddenSince = isHidden ? hiddenSince ?? time.awake : nil
+        if let hiddenSince, time.awake - hiddenSince > Self.answerTime {
+            fail("nothing says that \(describe(hardware.manual)) is held, for \(time.awake - hiddenSince) s")
+        }
+        let isClaimed = canKnow && model.fans.contains { model.status(for: $0) == .manual && hardware.manual[$0.index] == nil }
+        claimedSince = isClaimed ? claimedSince ?? time.awake : nil
+        if let claimedSince, time.awake - claimedSince > Self.answerTime {
+            fail("manual control is claimed for a fan on Auto, for \(time.awake - claimedSince) s")
+        }
+    }
+
+    /// The slowest poll and what its request can take.
+    private static let answerTime = 14.0
 
     /// A poll, after a request whose answer was lost has timed out and another has followed it.
     private static let handBackTime = 20.0
@@ -580,12 +673,13 @@ final class ControlSimulation {
     /// No curve keeps its fan at an old speed once a whole round of reads was no use to it.
     private func checkCurvesHaveInputs() {
         let faults = hardware.faults
-        let isHindered = isAsleep || time.appIsStopped || !model.controlAvailable || model.failsafeActive || faults.refusesAuto
+        let isHindered = isAsleep || time.appIsStopped || !model.controlAvailable || model.failsafeActive
+            || faults.refusesAuto || faults.flakyHandBacks > 0
             || faults.lostReplies > 0 || faults.slowReplies > 0 || faults.busyThreads > 0
         let hasFans = !faults.fanReadsFail && !faults.fanReadsAreEmpty
         for fan in 0...1 {
             guard !isHindered, let curve = model.mode(for: fan).sensorCurve,
-                  !hasFans || model.temperature(for: curve.sensor, in: hardware.readTemperatures()) == nil else {
+                  !hasFans || faults.appRangesMissing.contains(fan) || model.temperature(for: curve.sensor, in: hardware.readTemperatures()) == nil else {
                 withoutInputsSince[fan] = nil
                 continue
             }
@@ -611,10 +705,20 @@ final class ControlSimulation {
             await check("after restoring")
             if failure == nil, model.suspendedIntent != nil { fail("restoring left \(describe(model.suspendedIntent!)) behind") }
         }
-        guard failure == nil, !model.intent.values.contains(where: \.isCustom) else { return }
+        // Speeds that were all turned down leave the helper nothing to do either.
+        let refused = model.failedFans
+        guard failure == nil, hardware.manual.isEmpty, model.intent.allSatisfy({ !$0.value.isCustom || refused.contains($0.key) }) else { return }
         if model.isPanelOpen { act("panel closed") { $0.setPanelOpen(false) } }
         await advance(65)
         if mac.helper?.isRunning == true { fail("the helper stays with nothing to do") }
+        guard failure == nil, !refused.isEmpty else { return }
+        count("refusal kept")
+        if model.settings.readout == .iconOnly, model.pollInterval != model.config.idleInterval { fail("polls every \(model.pollInterval) s for nothing") }
+        // The next helper's start is no news.
+        act("panel open") { $0.setPanelOpen(true) }
+        await advance(pick([3, 20]))
+        if model.failedFans != refused || !hardware.manual.isEmpty { fail("opening the panel turned the refused \(refused) into \(model.failedFans), held \(describe(hardware.manual))") }
+        if chance(0.5) { act("panel closed") { $0.setPanelOpen(false) } }
     }
 
     private func check(_ when: String) async {
@@ -653,6 +757,10 @@ final class ControlSimulation {
                 }
             }
         }
+        for fan in model.failedFans {
+            expect(app?.control.lastRefusal[fan] ?? -1 > app?.control.choices[fan]?.moment ?? 0, "fan \(fan) was given up on though the helper never turned it down for good")
+        }
+        checkReadout(when)
         let chosen = model.settings.savedPresets.first { preset in (0...1).allSatisfy { model.mode(for: $0) == preset.modes[$0] ?? .auto } }
         if model.failedFans.isEmpty {
             expect(model.activeSavedPresetID == chosen?.id, "the active saved preset isn't the one in effect")
@@ -668,6 +776,28 @@ final class ControlSimulation {
         let alsoSaved = saved.filter { model.intent[$0.key] == nil }
         expect(saved.filter { model.intent[$0.key] != nil } == model.intent, "saved \(describe(saved)), not \(describe(model.intent))")
         expect(alsoSaved.allSatisfy { keptSaved[$0.key] == $0.value }, "\(describe(alsoSaved)) is still saved")
+    }
+
+    /// The menu bar shows what the hardware says.
+    private func checkReadout(_ when: String) {
+        let settings = model.settings
+        var shown = model.menuBarStatus.text?.split(separator: " ").map(String.init) ?? []
+        var isRight = shown.count == (settings.readout.showsTemperature ? 1 : 0) + (settings.readout.showsFanSpeed ? 1 : 0)
+        if settings.readout.showsTemperature, isRight {
+            let source: CurveSensor
+            if case .group(let group) = settings.menuBarSensor { source = .group(group) } else { source = .hottest }
+            let text = shown.removeFirst()
+            if let celsius = model.temperature(for: source, in: hardware.readTemperatures())?.celsius {
+                count("temperature shown")
+                // It only follows a whole degree (`steadyDegrees`).
+                isRight = Double(text.dropLast()).map { abs($0 - Format.convert(celsius, to: settings.unit)) < 1.01 } ?? false
+            } else {
+                count("no temperature shown")
+                isRight = text == "—"
+            }
+        }
+        if !isRight { fail("\(when): the menu bar shows \(model.menuBarStatus.text ?? "nothing") for \(settings.readout), \(settings.menuBarSensor.title)") }
+        if model.menuBarPreviewText != model.menuBarStatus.text { fail("\(when): the preview shows \(model.menuBarPreviewText ?? "nothing")") }
     }
 
     // MARK: Words

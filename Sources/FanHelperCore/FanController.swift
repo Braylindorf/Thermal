@@ -27,7 +27,7 @@ package final class FanController {
     private let logger = Logger(subsystem: FanControlIdentifiers.helperLabel, category: "control")
     private var targets: [Int: Int] = [:]
     private var targetConfirmation: (checkedAt: TimeInterval, targets: [Int: Int])?
-    private var cleanupPending = true
+    private(set) var cleanupPending = true
     /// Startup and disconnect recovery get a second check on a later tick.
     private var secondPassOwed = false
     private var startedAt: TimeInterval = 0

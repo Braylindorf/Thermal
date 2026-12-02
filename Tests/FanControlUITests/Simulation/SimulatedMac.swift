@@ -6,6 +6,11 @@ import FanControlCore
 /// What is wrong with the Mac right now.
 struct Faults {
     var refusesAuto = false
+    /// Single steps of a hand-back fail: this often, the next time for these fans, or the next time
+    /// the unlock is cleared.
+    var flakyHandBacks = 0.0
+    var nextAutoFails: Set<Int> = []
+    var nextUnlockClearFails = false
     /// Whole requests get lost on the way back to the app.
     var lostReplies = 0.0
     var slowReplies = 0.0
@@ -14,7 +19,10 @@ struct Faults {
     var failsHolds = 0.0
     var fanReadsFail = false
     var fanReadsAreEmpty = false
+    /// The helper can't read a rated range.
     var rangesFail = false
+    /// Fans whose rated range comes out unusable when the app reads it.
+    var appRangesMissing: Set<Int> = []
     /// The app reads no temperature, while the helper still does.
     var appTemperaturesFail = false
     /// The chance of something happening while the helper is still putting a fan into manual mode.
@@ -99,7 +107,7 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
     }
 
     func setAuto(_ index: Int) throws -> Bool {
-        if faults.refusesAuto {
+        if faults.refusesAuto || chance(faults.flakyHandBacks) || faults.nextAutoFails.remove(index) != nil {
             lastRefusedAuto = time.awake
             throw fail("The SMC would not return to Auto.")
         }
@@ -107,7 +115,12 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
         return fans[index].target != nil
     }
 
-    func clearUnlock() throws -> Bool { false }
+    func clearUnlock() throws -> Bool {
+        guard faults.nextUnlockClearFails || chance(faults.flakyHandBacks) else { return false }
+        faults.nextUnlockClearFails = false
+        lastRefusedAuto = time.awake
+        throw fail("The SMC would not clear the unlock.")
+    }
 
     func temperatureScan(including needed: Set<String>, countingMisses: Bool)
         -> (hottest: (key: String, celsius: Double)?, readings: [String: Double]) {
@@ -120,8 +133,9 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
         if faults.fanReadsFail { throw FanControlError.hardwareUnavailable("Fan read failed.") }
         if faults.fanReadsAreEmpty { return [] }
         return fans.enumerated().map { index, fan in
-            FanReading(index: index, name: "Fan \(index + 1)", currentRPM: Double(fan.target ?? 1500), minRPM: fan.range.min,
-                       maxRPM: fan.range.max, targetRPM: nil, isForced: fan.target != nil)
+            let range = faults.appRangesMissing.contains(index) ? (min: 0, max: 0) : fan.range
+            return FanReading(index: index, name: "Fan \(index + 1)", currentRPM: Double(fan.target ?? 1500), minRPM: range.min,
+                              maxRPM: range.max, targetRPM: nil, isForced: fan.target != nil)
         }
     }
 
@@ -297,10 +311,22 @@ final class SimulatedHelper {
 /// One XPC connection.
 final class SimulatedLink {
     private(set) var isClosed = false
-    let helper: SimulatedHelper
+    /// Nil until launchd has started it.
+    private var helper: SimulatedHelper?
+    /// Sent before there was a helper to take it.
+    private var held: [(SimulatedHelper) -> Void] = []
     private var waiting: [Int: () -> Void] = [:]
 
-    init(helper: SimulatedHelper) { self.helper = helper }
+    func reach(_ helper: SimulatedHelper) {
+        self.helper = helper
+        helper.connect(self)
+        for message in held { message(helper) }
+        held = []
+    }
+
+    func send(_ message: @escaping (SimulatedHelper) -> Void) {
+        if let helper { message(helper) } else { held.append(message) }
+    }
 
     func wait(_ id: Int, onLoss: @escaping () -> Void) { waiting[id] = onLoss }
     func stopWaiting(_ id: Int) { waiting[id] = nil }
@@ -311,7 +337,7 @@ final class SimulatedLink {
         let lost = waiting.sorted { $0.key < $1.key }.map(\.value)
         waiting = [:]
         lost.forEach { $0() }
-        helper.disconnect(self)
+        helper?.disconnect(self)
     }
 }
 
@@ -344,6 +370,13 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
     private var hasHeldASpeed = false
     /// When the user last chose something for each fan. These times count only while the app can run.
     private(set) var choices: [Int: (moment: Int, time: TimeInterval)] = [:]
+    /// When the helper last turned a speed down for good, for each fan. That it hasn't got the fans
+    /// back yet is no such reason.
+    private(set) var lastRefusal: [Int: Int] = [:]
+    /// The choices it did that for, and when, until there is reason to think the answer is different now.
+    private var settledRefusals: [Int: (choice: Int, time: TimeInterval)] = [:]
+    private var lastHeld: Set<Int> = []
+    private var recentSpeeds: [TimeInterval] = []
     /// The last speed for each fan that reached the helper, and when the user had chosen it.
     private var received: [Int: Received] = [:]
     private struct Received {
@@ -359,6 +392,14 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
 
     func noteChoice(_ fan: Int) { choices[fan] = (mac.time.newID(), appTime) }
 
+    /// The helper has come back, or the Mac has slept.
+    func expectAnotherTry() { settledRefusals = [:] }
+
+    private func checkRefusal(_ fan: Int, _ rpm: Int, chosen: Int) {
+        guard let refusal = settledRefusals[fan], refusal.choice == chosen, mac.time.awake - refusal.time > 5 else { return }
+        mac.violation("sent \(rpm) to fan \(fan) again by itself after it was turned down")
+    }
+
     func die() {
         isDead = true
         link?.close()
@@ -366,7 +407,7 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
     }
 
     private func request<T>(timeout: TimeInterval = 4, checksIn: Bool = true, attempting attempt: (fan: Int, rpm: Int)? = nil,
-                            _ action: @escaping (FanController, SimulatedLink) -> Result<T, FanControlError>) async throws -> T {
+                            _ action: @escaping (FanController, SimulatedLink, SimulatedHelper) -> Result<T, FanControlError>) async throws -> T {
         guard !isDead else { throw FanControlError.helperUnreachable("The app is gone.") }
         outstanding += 1
         disconnectOwed = false
@@ -375,8 +416,8 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
             if disconnectOwed, outstanding == 0 { closeIdleLink() }
         }
         let time = mac.time
-        if link == nil || link?.isClosed == true { link = mac.connect() }
-        guard let link else { throw FanControlError.helperUnreachable("The helper could not be started.") }
+        let link = link.flatMap { $0.isClosed ? nil : $0 } ?? mac.connect()
+        self.link = link
         let id = time.newID(), asked = appTime
         do {
             let value: T = try await withCheckedThrowingContinuation { continuation in
@@ -392,12 +433,14 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
                 link.wait(id) { answer(.failure(.helperUnreachable("The connection was lost."))) }
                 lastArrival = max(lastArrival, time.awake + mac.latency())
                 time.after(lastArrival - time.awake) { [mac] in
-                    link.helper.request(link, checksIn: checksIn, attempting: attempt) { controller in
-                        let result = action(controller, link)
-                        guard !mac.losesReply() else { return }
-                        time.after(mac.latency(), isApp: true) {
-                            guard !link.isClosed else { return }
-                            answer(result)
+                    link.send { helper in
+                        helper.request(link, checksIn: checksIn, attempting: attempt) { controller in
+                            let result = action(controller, link, helper)
+                            guard !mac.losesReply() else { return }
+                            time.after(mac.latency(), isApp: true) {
+                                guard !link.isClosed else { return }
+                                answer(result)
+                            }
                         }
                     }
                 }
@@ -408,6 +451,7 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
         } catch {
             if case FanControlError.revertNotSeen(let revert) = error { heard(of: revert, asked: (id, asked)) }
             if case FanControlError.helperUnreachable = error {
+                expectAnotherTry()
                 link.close()
                 if self.link === link { self.link = nil }
             }
@@ -417,6 +461,9 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
 
     private func told(_ state: HelperState, asked: (moment: Int, time: TimeInterval)) {
         defer { lastAnswerIsLatched = state.thermalFailsafeActive }
+        // A fan that is no longer held is a loss, after which the app tries everything again.
+        if !lastHeld.isSubset(of: state.forcedTargets.keys) { expectAnotherTry() }
+        lastHeld = Set(state.forcedTargets.keys)
         mac.trace("told: held \(state.forcedTargets.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }), latched \(state.thermalFailsafeActive), last revert \(state.lastAutomaticRevert.map { "\($0.cause) \($0.id.prefix(4))" } ?? "none")")
         if state.thermalFailsafeActive { wasToldOfHandBack = true }
         if lastAnswerIsLatched == nil, !hasHeldASpeed, latestTelling == nil {
@@ -475,14 +522,14 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
     func install() async throws {}
     func uninstall() async throws {}
 
-    func state() async throws -> HelperState { try await request { controller, _ in .success(controller.state()) } }
+    func state() async throws -> HelperState { try await request { controller, _, _ in .success(controller.state()) } }
 
     func setAuto(fanIndex: Int) async throws {
-        try await request { controller, _ in self.reply { try controller.setAuto(fanIndex) } }
+        try await request { controller, _, _ in self.reply { try controller.setAuto(fanIndex) } }
     }
 
     func setAllAuto() async throws {
-        try await request(checksIn: false) { controller, _ in self.reply { try controller.setAllAuto() } }
+        try await request(checksIn: false) { controller, _, _ in self.reply { try controller.setAllAuto() } }
     }
 
     func setTarget(fanIndex: Int, rpm: Int, lastSeenRevertID: String?) async throws -> Int {
@@ -490,7 +537,20 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
         let choice = choices[fanIndex] ?? (0, -.infinity)
         let sent = mac.time.newID()
         let isSettled = appTime - choice.time > SimulatedMac.longestThreadDelay
-        return try await request(timeout: 12, attempting: (fanIndex, rpm)) { [mac] controller, link in
+        recentSpeeds = recentSpeeds.filter { mac.time.awake - $0 < 10 } + [mac.time.awake]
+        if recentSpeeds.count > 100 { mac.violation("\(recentSpeeds.count) speeds sent within 10 s") }
+        if isSettled { checkRefusal(fanIndex, rpm, chosen: choice.moment) }
+        do {
+            return try await send(fanIndex, rpm, lastSeenRevertID: lastSeenRevertID, choice: choice, sent: sent, isSettled: isSettled)
+        } catch FanControlError.rejected(let reason) {
+            if isSettled, choices[fanIndex]?.moment ?? 0 == choice.moment { settledRefusals[fanIndex] = (choice.moment, mac.time.awake) }
+            throw FanControlError.rejected(reason)
+        }
+    }
+
+    private func send(_ fanIndex: Int, _ rpm: Int, lastSeenRevertID: String?, choice: (moment: Int, time: TimeInterval),
+                      sent: Int, isSettled: Bool) async throws -> Int {
+        try await request(timeout: 12, attempting: (fanIndex, rpm)) { [mac] controller, link, helper in
             let earlier = self.received[fanIndex]
             self.received[fanIndex] = isSettled ? Received(rpm: rpm, chosen: choice.moment, arrived: mac.time.newID()) : nil
             let hottest = mac.hardware.hottest?.celsius
@@ -498,14 +558,20 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
             do {
                 let applied = try controller.setTarget(fanIndex, rpm: rpm, lastSeenRevertID: lastSeenRevertID) { link.isClosed }
                 mac.count("accepted speed")
-                mac.checkAccepted(fanIndex, applied, at: hottest, from: self, by: link.helper)
+                mac.checkAccepted(fanIndex, applied, at: hottest, from: self, by: helper)
                 self.checkChosenSince(fanIndex, applied, chosen: choice, sent: sent)
-                self.checkNotOver(fanIndex, rpm, chosen: choice.moment, earlier: earlier, by: link.helper)
+                self.checkNotOver(fanIndex, rpm, chosen: choice.moment, earlier: earlier, by: helper)
                 self.hasHeldASpeed = true
                 if applied < mac.hardware.top(fanIndex) { (self.wasToldOfHandBack, self.wasToldOfNonThermalRevert) = (false, false) }
                 return .success(applied)
             } catch {
                 if case FanControlError.revertNotSeen = error { mac.count("revert not seen") }
+                if controller.cleanupPending {
+                    mac.count("recovery pending")
+                } else if case .failure(.rejected) = TargetReply(error).result {
+                    mac.count("refusal")
+                    self.lastRefusal[fanIndex] = mac.time.newID()
+                }
                 return TargetReply(error).result
             }
         }
@@ -548,6 +614,8 @@ final class SimulatedMac: @unchecked Sendable {
     /// launchd lets this much time pass between two starts of a program.
     static let startInterval: TimeInterval = 10
     private var lastStart = -Double.infinity
+    /// Connections to a helper that launchd is still holding back.
+    private var heldLinks: [SimulatedLink] = []
 
     init(seed: UInt64) {
         hardware = SimulatedHardware(time: time, random: SeededGenerator(seed: seed))
@@ -585,26 +653,43 @@ final class SimulatedMac: @unchecked Sendable {
         return true
     }
 
-    func connect() -> SimulatedLink? {
+    /// Like a Mach service, this doesn't fail while launchd holds the helper back: what is sent
+    /// waits for the start, or until the app gives up on it.
+    func connect() -> SimulatedLink {
+        let link = SimulatedLink()
         startHelper()
-        guard let helper, helper.isRunning else { return nil }
-        let link = SimulatedLink(helper: helper)
-        helper.connect(link)
+        if let helper, helper.isRunning {
+            link.reach(helper)
+        } else {
+            heldLinks.append(link)
+            startHelperOnceAllowed()
+        }
         return link
     }
 
     private func startHelper() {
         guard helper?.isRunning != true, time.now - lastStart >= Self.startInterval else { return }
         lastStart = time.now
-        helper = SimulatedHelper(hardware: hardware, time: time) { [unowned self] in violation($0) }
+        let helper = SimulatedHelper(hardware: hardware, time: time) { [unowned self] in violation($0) }
+        self.helper = helper
+        let links = heldLinks
+        heldLinks = []
+        for link in links where !link.isClosed {
+            count("wait for launchd")
+            link.reach(helper)
+        }
+    }
+
+    private func startHelperOnceAllowed() {
+        // A little over, so that rounding can't make it come too early.
+        time.after(lastStart + Self.startInterval - time.now + 0.01, duringSleep: true) { [unowned self] in startHelper() }
     }
 
     /// launchd starts it again by itself, which it doesn't do for a helper that has exited.
     func crashHelper() {
         guard let helper, helper.isRunning else { return }
         helper.stop()
-        // A little over, so that rounding can't make it come too early.
-        time.after(lastStart + Self.startInterval - time.now + 0.01, duringSleep: true) { [unowned self] in startHelper() }
+        startHelperOnceAllowed()
     }
 
     // MARK: Safety
