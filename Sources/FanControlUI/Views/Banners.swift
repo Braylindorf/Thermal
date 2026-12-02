@@ -128,7 +128,7 @@ struct SetupCard: View {
     let step: SetupStep
     static let installingTitle = "Setting up fan control…"
 
-    private var copy: (title: String, body: String, button: String)? {
+    var copy: (title: String, body: String, button: String)? {
         switch step {
         case .checking:
             return nil
@@ -142,9 +142,9 @@ struct SetupCard: View {
                     "The installed helper (version \(installed)) doesn't match this version of Thermal. macOS asks for your administrator password once to replace it:",
                     "Update Helper…")
         case .unreachable(let reason):
-            let why = reason.isEmpty ? "" : " \(reason)"
-            return ("Fan control isn't responding",
-                    "The helper is installed but didn't answer.\(why) Reinstalling it usually fixes this; macOS asks for your administrator password once:",
+            let why = reason.isEmpty ? "Thermal can't use the helper." : reason
+            return ("Fan control is unavailable",
+                    "\(why) Reinstall the helper to try again. macOS asks for your administrator password.",
                     "Reinstall Helper…")
         }
     }

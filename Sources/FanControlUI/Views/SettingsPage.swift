@@ -244,16 +244,18 @@ struct SettingsPage: View {
         }
     }
 
+    var helperStatusInfo: (text: String, color: Color?) {
+        switch model.helperStatus {
+        case nil: return ("Checking…", nil)
+        case .notInstalled: return ("Not installed", .secondary)
+        case .needsUpdate: return ("Installed, needs an update", .orange)
+        case .unreachable: return ("Unavailable", .orange)
+        case .ready: return ("Installed", .green)
+        }
+    }
+
     @ViewBuilder private var helperSection: some View {
-        let statusInfo: (text: String, color: Color?) = {
-            switch model.helperStatus {
-            case nil: return ("Checking…", nil)
-            case .notInstalled: return ("Not installed", .secondary)
-            case .needsUpdate: return ("Installed, needs an update", .orange)
-            case .unreachable: return ("Installed, not responding", .orange)
-            case .ready: return ("Installed", .green)
-            }
-        }()
+        let statusInfo = helperStatusInfo
         let installed = helperIsInstalled
 
         HStack(spacing: 8) {

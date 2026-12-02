@@ -155,9 +155,9 @@ final class HelperSessionTests: XCTestCase {
     func testHalfAnInstallationCanBeRepairedOrRemoved() async {
         for files in [(true, false), (false, true)] {
             let mac = FakeMac(files: files)
-            guard case .unreachable = await mac.session.status() else {
-                return XCTFail("Settings offers removal only for a helper it knows about")
-            }
+            let status = await mac.session.status()
+            XCTAssertEqual(status, .unreachable(reason: "One of its two files is missing."))
+            XCTAssertEqual(mac.helper.opened, 0, "a missing file is enough to explain the problem")
         }
         let mac = FakeMac(files: (false, false))
         let status = await mac.session.status()
