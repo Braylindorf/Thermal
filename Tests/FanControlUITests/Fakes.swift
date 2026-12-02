@@ -160,6 +160,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var _writeGate: Gate?
     private var _outstandingReads = 0
     private var _cutOffReads = 0
+    var hottestCelsius: Double? = 70
     var ranges: [Int: (Double, Double)] = [0: (1200, 5779), 1: (1200, 6241)]
     var writeDelayNanoseconds: UInt64 = 1_000_000
     var stateDelayNanoseconds: UInt64 = 0
@@ -205,7 +206,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var currentState: HelperState {
         locked {
             HelperState(helperVersion: "1.0.0", protocolVersion: 1, forcedTargets: _forced,
-                        thermalFailsafeActive: _failsafe, hottestCelsius: 70, lastAutomaticRevert: _revert,
+                        thermalFailsafeActive: _failsafe, hottestCelsius: hottestCelsius, lastAutomaticRevert: _revert,
                         automaticRecoveryPending: _recovering)
         }
     }

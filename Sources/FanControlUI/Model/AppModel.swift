@@ -436,7 +436,7 @@ public final class AppModel {
     }
 
     /// True while the helper is still returning every fan to Auto. It takes no speed until then.
-    private var isRecovering: Bool { helperState?.automaticRecoveryPending == true }
+    var isRecovering: Bool { helperState?.automaticRecoveryPending == true }
 
     private func isRecoveringFan(_ fan: FanReading) -> Bool {
         // A fan read may predate a successful hand-back. Use it with a live helper only
@@ -581,6 +581,19 @@ public final class AppModel {
         if fans.allSatisfy({ forcedTargets[$0.index] == $0.ratedLowerRPM }) { return .silent }
         if fans.allSatisfy({ forcedTargets[$0.index] == $0.ratedUpperRPM }) { return .fullBlast }
         return nil
+    }
+
+    /// The preset that is on its way. That takes longer than `pendingPreset` lasts while the helper
+    /// is still returning every fan to Auto: it turns the speeds down, and gets them again after that.
+    var applyingPreset: FanPreset? {
+        if let pendingPreset { return pendingPreset }
+        guard controlAvailable, !fans.isEmpty else { return nil }
+        return [FanPreset.silent, .fullBlast].first { preset in
+            fans.allSatisfy { fan in
+                guard let rpm = Self.speed(of: preset, for: fan), mode(for: fan.index) == .custom(rpm: rpm) else { return false }
+                return forcedTargets[fan.index] == rpm || isApplying(fan.index) || (isRecovering && wantsSpeed(for: fan.index))
+            }
+        }
     }
 
     /// The reason a preset can't be used right now, or nil if it can.

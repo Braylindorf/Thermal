@@ -9,7 +9,7 @@ struct PresetPicker: View {
 
     var body: some View {
         let active = model.activePreset
-        let pending = model.pendingPreset
+        let pending = model.applyingPreset
         VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
             HStack(spacing: 8) {
                 ForEach(FanPreset.allCases) { preset in
@@ -147,7 +147,7 @@ private struct SavedPresetChipStyle: ButtonStyle {
 
 enum PresetTileState: Equatable {
     case idle
-    /// Picked, and the helper hasn't answered for every fan yet.
+    /// Picked, and the helper hasn't set every fan yet.
     case applying
     /// What the helper reports the fans are doing.
     case active

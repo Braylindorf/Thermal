@@ -8,26 +8,34 @@ struct NoticeBanner: View {
 
     var content: (symbol: String, title: String, body: String, tint: Color) {
         let resume = model.resumeTemperatureText
+        let returning = model.isRecovering ? "Returning the fans to Auto" : nil
         switch notice {
         case .thermalReverted:
             return ("thermometer.sun.fill", "Thermal safety took over",
                     "The helper handed fan control back to macOS to protect your Mac.", .orange)
         case .failsafe(let hottest):
-            let reading = hottest.map { "Your Mac is at \(Format.temperature($0, unit: model.settings.unit))." }
+            // The hottest sensor may have stopped answering since, so this can't speak of now.
+            let reading = hottest.map { "The hottest sensor last read \(Format.temperature($0, unit: model.settings.unit))." }
                 ?? "Temperatures can't be read right now."
-            let cooling = model.forcedTargets.isEmpty
-                ? "macOS is managing the fans."
-                : "Fans still held at full speed can stay there."
-            return ("thermometer.sun.fill", "Safety limit is on",
-                    "\(reading) \(cooling) Full Blast still works. Lower speeds return below \(resume).",
-                    .orange)
+            let control: String
+            if !model.controlAvailable {
+                control = "The helper isn't answering, so fan speeds can't be changed right now."
+            } else if model.isRecovering {
+                control = "The helper is still returning the fans to Auto. Full Blast will work once that is done. Lower speeds return below \(resume)."
+            } else {
+                let cooling = model.forcedTargets.isEmpty
+                    ? "macOS is managing the fans."
+                    : "Fans still held at full speed can stay there."
+                control = "\(cooling) Full Blast still works. Lower speeds return below \(resume)."
+            }
+            return ("thermometer.sun.fill", "Safety limit is on", "\(reading) \(control)", .orange)
         case .cooled:
             return ("checkmark.circle.fill", "Your Mac has cooled down",
                     "You can bring back the speeds you had set.", .green)
         case .reverted(let reason):
-            return ("hand.raised.fill", "Fans were handed back to macOS", reason, .blue)
+            return ("hand.raised.fill", returning ?? "Fans were handed back to macOS", reason, .blue)
         case .stoppedReapplying:
-            return ("hand.raised.fill", "Fans are on Auto",
+            return ("hand.raised.fill", returning ?? "Fans are on Auto",
                     "macOS kept taking fan control back, so the app stopped re-applying your speeds.", .blue)
         }
     }
