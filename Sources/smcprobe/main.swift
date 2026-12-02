@@ -34,10 +34,14 @@ func printHardwareReport(_ connection: SMCConnection) {
     print("")
 
     print("## Fans")
-    if let fnum = connection.readValue("FNum") {
-        print("- \(describe(fnum))")
-    } else {
-        print("- FNum absent")
+    do {
+        if let fnum = try connection.readRegister("FNum") {
+            print("- \(describe(fnum))")
+        } else {
+            print("- FNum absent")
+        }
+    } catch {
+        print("- FNum unreadable: \(error.localizedDescription)")
     }
     if let ftst = connection.readValue("Ftst") {
         print("- \(describe(ftst))")

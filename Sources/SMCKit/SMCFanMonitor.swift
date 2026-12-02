@@ -12,7 +12,7 @@ public struct SMCFanMonitor: FanMonitoring {
     }
 
     public func readFans() throws -> [FanReading] {
-        let count = try fanCount(read: reader.readValue)
+        let count = try fanCount(read: reader.readRegister)
         // Only read the legacy Intel FS! bitmask if a fan lacks a per-fan mode register.
         var legacyMaskLoaded = false
         var legacyMask: Int?

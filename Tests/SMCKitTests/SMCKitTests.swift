@@ -344,6 +344,26 @@ final class SMCKitTests: XCTestCase {
         XCTAssertEqual(try hardware.count(), 1)
     }
 
+    func testAppFanCountRequiresConfirmedMissingKey() throws {
+        let smc = FakeSMC()
+        smc.values["#KEY"] = byte("#KEY", 5)
+        let monitor = SMCFanMonitor(reader: smc.connection())
+        XCTAssertEqual(try monitor.readFans(), [])
+        smc.addFan(0, modeKey: "F0Md", mode: 1)
+        smc.missNextKeyInfo = "FNum"
+        XCTAssertEqual(try monitor.readFans().count, 1)
+
+        smc.unreadableValues = ["FNum"]
+        XCTAssertThrowsError(try monitor.readFans())
+        smc.unreadableValues = []
+        for result: UInt8 in [0x82, 0x84] {
+            smc.unreadableFanCountFirmwareResult = result
+            XCTAssertThrowsError(try monitor.readFans())
+        }
+        smc.unreadableFanCountFirmwareResult = 0
+        XCTAssertEqual(try monitor.readFans().count, 1)
+    }
+
     func testRegressionAutoRecoveryUsesOnlySingleDigitIndicesWithoutFanCount() {
         let smc = FakeSMC()
         smc.addFan(0, modeKey: "F0Md", mode: 1)

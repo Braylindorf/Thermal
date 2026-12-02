@@ -6,6 +6,8 @@ import Foundation
 public protocol SMCReading: AnyObject, Sendable {
     /// The value for a four-character key, or nil if the key is absent or unreadable.
     func readValue(_ key: String) -> SMCValue?
+    /// A read that distinguishes a confirmed absent key (nil) from a failed read (throws).
+    func readRegister(_ key: String) throws -> SMCValue?
     /// Every key the SMC exposes. May be slow (hundreds of calls); callers cache it.
     func allKeys() -> [String]
     /// Keys returned by an index scan. Returns nil if no scan was possible, or an empty
@@ -14,6 +16,11 @@ public protocol SMCReading: AnyObject, Sendable {
 }
 
 public extension SMCReading {
+    /// Readers without transport error reporting use their usual optional read.
+    func readRegister(_ key: String) throws -> SMCValue? {
+        readValue(key)
+    }
+
     /// Readers with only `allKeys()` treat an empty list as no scan.
     func scanKeys() -> [String]? {
         let keys = allKeys()

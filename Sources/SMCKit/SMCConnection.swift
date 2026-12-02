@@ -73,6 +73,10 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
         return try? readRegister(key, policy: policy)
     }
 
+    public func readRegister(_ key: String) throws -> SMCValue? {
+        try readRegister(key, policy: .confirm)
+    }
+
     private func readRegister(_ key: String, policy: MissingKeyPolicy) throws -> SMCValue? {
         try lock.withLock {
             guard let code = Self.fourCC(key),
@@ -119,7 +123,7 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
 
     package func fanHardware(pause: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) -> SMCFanHardware {
         SMCFanHardware(enumerateKeys: { self.enumerateKeys($0, policy: .confirm) },
-                       keyDataType: keyDataType, readRegister: { try self.readRegister($0, policy: .confirm) },
+                       keyDataType: keyDataType, readRegister: readRegister,
                        writeRegister: writeFanRegister, pause: pause)
     }
 
