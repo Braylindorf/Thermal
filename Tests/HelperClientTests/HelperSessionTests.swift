@@ -156,7 +156,7 @@ final class HelperSessionTests: XCTestCase {
         for files in [(true, false), (false, true)] {
             let mac = FakeMac(files: files)
             let status = await mac.session.status()
-            XCTAssertEqual(status, .unreachable(reason: "One of its two files is missing."))
+            XCTAssertEqual(status, .unreachable(reason: "One of the helper's two files is missing."))
             XCTAssertEqual(mac.helper.opened, 0, "a missing file is enough to explain the problem")
         }
         let mac = FakeMac(files: (false, false))

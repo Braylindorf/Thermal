@@ -37,7 +37,7 @@ final class SMCKitTests: XCTestCase {
         let trio = try monitor.readFans()
         XCTAssertEqual(trio.map(\.name), ["Fan 1", "Fan 2", "Fan 3"])
         XCTAssertNil(trio[2].targetRPM)
-        smc.values.removeValue(forKey: "F1Mx")
+        smc.values.removeValue(forKey: "F1Ac")
         XCTAssertThrowsError(try monitor.readFans())
     }
 
@@ -104,8 +104,28 @@ final class SMCKitTests: XCTestCase {
             let key = "F0" + suffix
             smc.missNextKeyInfo = key
 
-            XCTAssertThrowsError(try monitor.readFans(), key)
-            XCTAssertEqual(try monitor.readFans().map(\.currentRPM), [1800], key)
+            if suffix == "Ac" {
+                XCTAssertThrowsError(try monitor.readFans(), key)
+            } else {
+                XCTAssertEqual(try monitor.readFans().map(\.hasValidRange), [false], key)
+            }
+            let fan = try XCTUnwrap(try monitor.readFans().first)
+            XCTAssertEqual(fan.currentRPM, 1800, key)
+            XCTAssertTrue(fan.hasValidRange, key)
+        }
+    }
+
+    func testAFanWithoutItsRatedRangeDoesNotHideTheOthers() throws {
+        for suffix in ["Mn", "Mx"] {
+            let smc = FakeSMC()
+            smc.addFan(0, modeKey: "F0Md", mode: 0)
+            smc.addFan(1, modeKey: "F1Md", mode: 0)
+            smc.values["FNum"] = byte("FNum", 2)
+            smc.values["F1" + suffix] = nil
+            let fans = try SMCFanMonitor(reader: smc.connection()).readFans()
+            XCTAssertEqual(fans.map(\.currentRPM), [1800, 1800], suffix)
+            XCTAssertEqual(fans.map(\.hasValidRange), [true, false], suffix)
+            XCTAssertEqual([fans[1].minRPM, fans[1].maxRPM], [0, 0], suffix)
         }
     }
 

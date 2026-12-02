@@ -141,7 +141,7 @@ final class BannerCopyTests: XCTestCase {
     }
 
     func testUnavailableHelperCopyKeepsTheReasonWithoutAssumingWhatHappened() async throws {
-        for reason in ["One of its two files is missing.", "The request timed out.", ""] {
+        for reason in ["One of the helper's two files is missing.", "The request timed out.", ""] {
             let h = Harness()
             h.control.statusOverride = .unreachable(reason: reason)
             await h.start()
@@ -150,7 +150,7 @@ final class BannerCopyTests: XCTestCase {
             let copy = try XCTUnwrap(SetupCard(model: h.model, step: step).copy)
             XCTAssertEqual(copy.title, "Fan control is unavailable")
             let why = reason.isEmpty ? "Thermal can't use the helper." : reason
-            XCTAssertEqual(copy.body, "\(why) Reinstall the helper to try again. macOS asks for your administrator password.")
+            XCTAssertEqual(copy.body, "\(why) Reinstalling the helper usually fixes this; macOS asks for your administrator password once:")
             XCTAssertEqual(SettingsPage(model: h.model, back: {}).helperStatusInfo.text, "Unavailable")
         }
     }

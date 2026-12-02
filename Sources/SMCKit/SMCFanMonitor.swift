@@ -19,8 +19,10 @@ public struct SMCFanMonitor: FanMonitoring {
         return try (0..<count).map { index in
             let prefix = "F\(index)"
             let current = try requiredNumber(prefix + "Ac", read: reader.readValue)
-            let minimum = try requiredNumber(prefix + "Mn", read: reader.readValue)
-            let maximum = try requiredNumber(prefix + "Mx", read: reader.readValue)
+            // Without its whole range this fan can't be set, but it and the others can still be shown.
+            let minimum = reader.readValue(prefix + "Mn")?.doubleValue
+            let maximum = reader.readValue(prefix + "Mx")?.doubleValue
+            let range = minimum.flatMap { minimum in maximum.map { (min: minimum, max: $0) } } ?? (min: 0, max: 0)
             let mode = modeRegister(reader, index)?.doubleValue
             let isForced: Bool
             if let mode {
@@ -34,7 +36,7 @@ public struct SMCFanMonitor: FanMonitoring {
             }
             let name = cache.fanName(for: index) { Self.hardwareFanName(reader, index: index) }
                 ?? Self.defaultFanName(index: index, count: count)
-            return FanReading(index: index, name: name, currentRPM: current, minRPM: minimum, maxRPM: maximum,
+            return FanReading(index: index, name: name, currentRPM: current, minRPM: range.min, maxRPM: range.max,
                               targetRPM: readsTarget ? reader.readValue(prefix + "Tg")?.doubleValue : nil,
                               isForced: isForced)
         }

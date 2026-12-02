@@ -144,7 +144,7 @@ struct SetupCard: View {
         case .unreachable(let reason):
             let why = reason.isEmpty ? "Thermal can't use the helper." : reason
             return ("Fan control is unavailable",
-                    "\(why) Reinstall the helper to try again. macOS asks for your administrator password.",
+                    "\(why) Reinstalling the helper usually fixes this; macOS asks for your administrator password once:",
                     "Reinstall Helper…")
         }
     }

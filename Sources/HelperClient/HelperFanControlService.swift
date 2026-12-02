@@ -90,7 +90,7 @@ actor HelperSession {
         guard files.helper || files.plist else { return .notInstalled }
         // Reported as a broken helper, so that the app offers both reinstalling and removing it.
         guard files.helper && files.plist else {
-            return .unreachable(reason: "One of its two files is missing.")
+            return .unreachable(reason: "One of the helper's two files is missing.")
         }
         do {
             return HelperStatusMapping.classify(try await fetchState())
