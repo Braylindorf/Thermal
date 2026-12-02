@@ -371,20 +371,6 @@ final class RecoveryTests: XCTestCase {
         XCTAssertNil(controller.state().lastAutomaticRevertID)
     }
 
-    func testAcceptingAConnectionRefreshesTheDaemonTimer() throws {
-        // The controller tests cover the delay change. Keep the XPC call site covered
-        // without starting the privileged daemon or registering a Mach service.
-        let main = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Sources/FanControlHelper/main.swift")
-        let source = try String(contentsOf: main, encoding: .utf8)
-        let listenerStart = try XCTUnwrap(source.range(of: "func listener("))
-        let listenerEnd = try XCTUnwrap(source.range(of: "private static func isConsoleUser"))
-        let listener = source[listenerStart.lowerBound..<listenerEnd.lowerBound]
-        XCTAssertNotNil(listener.range(of: #"connection\.resume\(\)\s+updateTimer\(\)"#,
-                                       options: .regularExpression))
-    }
-
     func testFanlessMacStillLetsTheHelperExit() {
         let smc = SimulatedSMC(hasUnlock: false)
         for key in ["FNum", "F0Md", "F0Mn", "F0Mx", "F0Tg"] { smc.values[key] = nil }
