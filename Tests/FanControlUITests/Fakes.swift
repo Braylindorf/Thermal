@@ -78,6 +78,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
 
     private let lock = NSLock()
     private var _calls: [Call] = []
+    private var _disconnectCount = 0
     private var _installed: Bool
     private var _forced: [Int: Int] = [:]
     private var _failsafe = false
@@ -94,6 +95,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
     var calls: [Call] { locked { _calls } }
+    var disconnectCount: Int { locked { _disconnectCount } }
     var installed: Bool { get { locked { _installed } } set { locked { _installed = newValue } } }
     var forced: [Int: Int] { get { locked { _forced } } set { locked { _forced = newValue } } }
     var failsafe: Bool { get { locked { _failsafe } } set { locked { _failsafe = newValue } } }
@@ -102,7 +104,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     var installError: FanControlError? { get { locked { _installError } } set { locked { _installError = newValue } } }
     var targetError: FanControlError? { get { locked { _targetError } } set { locked { _targetError = newValue } } }
 
-    func clearCalls() { locked { _calls = [] } }
+    func clearCalls() { locked { _calls = []; _disconnectCount = 0 } }
     func count(_ call: Call) -> Int { calls.filter { $0 == call }.count }
     var stateCallCount: Int { calls.filter { $0 == .state }.count }
     var targetCalls: [(fan: Int, rpm: Int)] {
@@ -166,6 +168,10 @@ final class FakeControl: FanControlService, @unchecked Sendable {
         record(.setAllAuto)
         try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
         locked { _forced = [:] }
+    }
+
+    func disconnectIfIdle() async {
+        locked { _disconnectCount += 1 }
     }
 
     /// The helper restarts (or reverts) behind the app's back.

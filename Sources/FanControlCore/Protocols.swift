@@ -58,6 +58,12 @@ public protocol FanControlService: Sendable {
     func setTarget(fanIndex: Int, rpm: Int) async throws -> Int
     /// Hands every fan back to macOS.
     func setAllAuto() async throws
+    /// Releases any open helper connection when nothing needs it, so the root daemon can exit.
+    func disconnectIfIdle() async
+}
+
+public extension FanControlService {
+    func disconnectIfIdle() async {}
 }
 
 /// Everything the UI needs from the outside world.

@@ -242,6 +242,7 @@ final class GlassPanel: NSPanel {
     var onCancel: (() -> Void)?
     /// The screen y of the window's top edge while open (`glassTop + shadowRoom.top`).
     private var pinnedTop: CGFloat?
+    private let layout = GlassPanelLayout()
     private var passthroughHost: GlassHostView!
 
     init<Content: View>(rootView: Content) {
@@ -265,7 +266,7 @@ final class GlassPanel: NSPanel {
         collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary, .moveToActiveSpace]
 
         let box = WeakHostBox()
-        let canvas = GlassPanelCanvas(content: rootView) { height in
+        let canvas = GlassPanelCanvas(content: rootView, layout: layout) { height in
             box.host?.updateGlassHeight(height)
         }
         let host = PassthroughHostingView(rootView: canvas)
@@ -307,6 +308,7 @@ final class GlassPanel: NSPanel {
         }
         let top = glassTop + room.top
         pinnedTop = top
+        layout.maxGlassHeight = maxGlassHeight
 
         let windowHeight = ceil(maxGlassHeight + room.top + room.bottom)
         setFrame(NSRect(x: x - room.left, y: top - windowHeight, width: windowWidth, height: windowHeight), display: false)
@@ -361,25 +363,51 @@ private final class PassthroughHostingView<Content: View>: NSHostingView<Content
     }
 }
 
+@MainActor
+@Observable
+private final class GlassPanelLayout {
+    var maxGlassHeight: CGFloat = 1000
+}
+
 /// Top-pins the floating Liquid Glass modules inside the fixed-height transparent panel window
 /// so growing or shrinking sections only move the bottom edge in one synchronized SwiftUI pass.
+/// When content exceeds the available vertical room (e.g. 3+ fan Macs or compact displays),
+/// smoothly clamps to `maxGlassHeight` and enables scrolling without clipping normal shadows.
 private struct GlassPanelCanvas<Content: View>: View {
     let content: Content
+    let layout: GlassPanelLayout
     let onHeightChange: (CGFloat) -> Void
+    @State private var naturalHeight: CGFloat = 0
+
+    private var clampedHeight: CGFloat {
+        naturalHeight > 0 ? min(naturalHeight, layout.maxGlassHeight) : 0
+    }
+
+    private var overflows: Bool {
+        naturalHeight > layout.maxGlassHeight + 0.5
+    }
 
     var body: some View {
         let room = GlassPanel.shadowRoom
         VStack(spacing: 0) {
-            content
-                .frame(width: Theme.panelWidth)
-                .fixedSize(horizontal: false, vertical: true)
-                .background {
-                    GeometryReader { proxy in
-                        Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
-                            if height > 0 { onHeightChange(height) }
+            ScrollView(.vertical, showsIndicators: overflows) {
+                content
+                    .frame(width: Theme.panelWidth)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
+                                if height > 0 { naturalHeight = height }
+                            }
                         }
                     }
-                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollClipDisabled(!overflows)
+            .frame(width: Theme.panelWidth, height: clampedHeight > 0 ? clampedHeight : nil)
+            .onChange(of: clampedHeight, initial: true) { _, height in
+                if height > 0 { onHeightChange(height) }
+            }
             Spacer(minLength: 0)
         }
         .padding(.top, room.top)

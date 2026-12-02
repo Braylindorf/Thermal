@@ -1,8 +1,10 @@
+import Foundation
 import FanControlCore
 
 public struct SMCFanMonitor: FanMonitoring {
     private let reader: any SMCReading
     private let readsTarget: Bool
+    private let cache = MetadataCache()
 
     public init(reader: any SMCReading, readsTarget: Bool = true) {
         self.reader = reader
@@ -11,18 +13,42 @@ public struct SMCFanMonitor: FanMonitoring {
 
     public func readFans() throws -> [FanReading] {
         let count = try fanCount(reader)
-        let legacyMask = reader.readValue("FS! ")?.doubleValue.flatMap(Int.init(exactly:))
+        // Only read the legacy Intel FS! bitmask if a fan lacks a per-fan mode register.
+        var legacyMaskLoaded = false
+        var legacyMask: Int?
         return try (0..<count).map { index in
             let prefix = "F\(index)"
             let current = try requiredNumber(reader, prefix + "Ac")
             let minimum = try requiredNumber(reader, prefix + "Mn")
             let maximum = try requiredNumber(reader, prefix + "Mx")
             let mode = modeRegister(reader, index)?.doubleValue
-            let name = Self.hardwareFanName(reader, index: index) ?? Self.defaultFanName(index: index, count: count)
+            let isForced: Bool
+            if let mode {
+                isForced = mode == 1 || mode == 2
+            } else {
+                if !legacyMaskLoaded {
+                    legacyMaskLoaded = true
+                    legacyMask = reader.readValue("FS! ")?.doubleValue.flatMap(Int.init(exactly:))
+                }
+                isForced = legacyMask.map { ($0 & (1 << index)) != 0 } ?? false
+            }
+            let name = cache.fanName(for: index) { Self.hardwareFanName(reader, index: index) }
+                ?? Self.defaultFanName(index: index, count: count)
             return FanReading(index: index, name: name, currentRPM: current, minRPM: minimum, maxRPM: maximum,
                               targetRPM: readsTarget ? reader.readValue(prefix + "Tg")?.doubleValue : nil,
-                              isForced: mode.map { $0 == 1 || $0 == 2 }
-                                  ?? legacyMask.map { ($0 & (1 << index)) != 0 } ?? false)
+                              isForced: isForced)
+        }
+    }
+
+    private final class MetadataCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fanNames: [Int: String?] = [:]
+
+        func fanName(for index: Int, resolve: () -> String?) -> String? {
+            if let cached = lock.withLock({ fanNames[index] }) { return cached }
+            let resolved = resolve()
+            lock.withLock { fanNames[index] = resolved }
+            return resolved
         }
     }
 

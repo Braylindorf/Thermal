@@ -910,6 +910,27 @@ final class MenuBarItemTests: XCTestCase {
 
         panel.orderOut(nil)
     }
+
+    func testGlassPanelClampsTallContentToAvailableHeight() async {
+        let state = TestPanelResizeState()
+        state.height = 1400
+        let panel = GlassPanel(rootView: TestPanelResizingContent(state: state))
+        // Available height below anchor: 600 - gap(5) - screenMargin(8) = 587
+        let anchor = NSRect(x: 200, y: 600, width: 65, height: 37)
+        panel.show(below: anchor, on: nil)
+        try? await Task.sleep(for: .milliseconds(80))
+
+        let expectedMax = anchor.minY - GlassPanel.gap - GlassPanel.screenMargin
+        XCTAssertLessThanOrEqual(panel.currentSurfaceHeight, expectedMax + 1.0)
+        XCTAssertGreaterThan(panel.currentSurfaceHeight, expectedMax - 2.0)
+
+        // Shrinking back under max height restores exact natural height.
+        state.height = 280
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(panel.currentSurfaceHeight, 280, accuracy: 1.0)
+
+        panel.orderOut(nil)
+    }
 }
 
 @MainActor

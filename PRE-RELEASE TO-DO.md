@@ -63,30 +63,29 @@ These items can actively break fan control or the UI on other M-series Macs on d
 Close the remaining gaps so the claim *"most efficient, lightweight, and nicest-looking Mac fan controller"* holds up under Instruments profiling and across all screen sizes.
 
 ### 2.1 Make the root helper actually exit when idle on Auto
-- [ ] **Problem:** `README.md` states *"The helper exits when nothing needs it,"* and `FanControlHelper/main.swift:109` exits when `controller.canExit && session == nil`. However, `AppModel.refreshHelper()` calls `services.control.state()` every 10s even when every fan is on Auto and the panel is closed, keeping the `NSXPCConnection` alive forever — so the root helper stays resident in memory and ticks every 30s indefinitely.
-- [ ] **Where:** `Sources/HelperClient/HelperFanControlService.swift`, `Sources/FanControlUI/Model/AppModel.swift`, `Sources/FanControlCore/Protocols.swift`.
-- [ ] **Implementation:**
-  - Add an optional `disconnectIfIdle()` (or automatic idle disconnect in `HelperSession`) when `forcedTargets.isEmpty && !hasCustomIntent && !failsafeActive && !isPanelOpen`.
-  - When on Auto + panel closed, skip `refreshHelper()` during idle polls (the app only needs to reconnect when the user opens the panel, changes a fan mode, or on wake/error).
-  - Verify via `ps` / Activity Monitor that `dev.braylin.MacFanControl.helper` terminates ~2 seconds after returning all fans to Auto and stays unloaded (`0 MB RAM`, `0% CPU`) until needed again.
-- [ ] **Tests:** Add a test in `EfficiencyTests.swift` verifying zero helper `state()` calls during steady-state idle on Auto with the panel closed.
+- [x] **Problem:** `README.md` states *"The helper exits when nothing needs it,"* and `FanControlHelper/main.swift:109` exits when `controller.canExit && session == nil`. However, `AppModel.refreshHelper()` calls `services.control.state()` every 10s even when every fan is on Auto and the panel is closed, keeping the `NSXPCConnection` alive forever — so the root helper stays resident in memory and ticks every 30s indefinitely.
+- [x] **Where:** `Sources/HelperClient/HelperFanControlService.swift`, `Sources/FanControlUI/Model/AppModel.swift`, `Sources/FanControlCore/Protocols.swift`.
+- [x] **Implementation:**
+  - Added `disconnectIfIdle()` to `FanControlService` and `HelperFanControlService` (invalidating the `NSXPCConnection` when no control writes or install operations are active).
+  - In `AppModel`, skip background helper polls when `helperCanSleep` is true (Auto, no pending intent/failsafe, panel closed) and call `disconnectIfIdle()` on idle transitions & sleep so `FanControlHelper` exits ~2s later (`0 MB RAM`, `0% CPU`) and respawns on demand via `launchd`.
+  - [ ] Verify via `ps` / Activity Monitor on live installed build that `dev.braylin.MacFanControl.helper` terminates ~2 seconds after returning all fans to Auto.
+- [x] **Tests:** Added `testIdleBackgroundLoopSkipsHelperAndDisconnectsOnAuto` in `Tests/FanControlUITests/EfficiencyTests.swift`.
 
 ### 2.2 Reduce SMC IOKit syscall volume in helper & monitor
-- [ ] **Helper temperature scan (`Sources/SMCKit/SMCFanHardware.swift`):** While any fan is forced, `FanController` calls `hottestCelsius()` every 2 seconds, scanning every `T*` float key (150–300+ IOKit calls every 2s).
-  - Drop permanently-dead / implausible-sentinel keys (`0 °C`, `< 1 °C`, `>= 125 °C`) from the hot polling list after initial classification (or re-check them infrequently) to avoid wasted syscalls on dead probes every 2 seconds.
-- [ ] **App fan polling (`Sources/SMCKit/SMCFanMonitor.swift`):**
-  - Skip reading legacy `"FS! "` once `F<n>Md` is confirmed present (saves 1 IOKit call per poll on all Apple Silicon Macs).
-  - Optionally cache static fan metadata (`FNum`, `F<n>ID`) and refresh `F<n>Mn`/`F<n>Mx` less frequently in the read-only monitor (the helper still always re-reads `F<n>Mn`/`F<n>Mx` fresh before every write).
+- [x] **Helper temperature scan (`Sources/SMCKit/SMCFanHardware.swift`):** After 3 consecutive implausible reads (`< 1 °C` or `> 125 °C`), permanently-dead / sentinel keys move off the 2-second hot scan list into a periodic recheck bucket (re-sampled every 15 scans ≈ 30s, and auto-promoted if a sensor wakes up).
+- [x] **App fan polling (`Sources/SMCKit/SMCFanMonitor.swift`):**
+  - Skip reading legacy `"FS! "` whenever `F<n>Md`/`F<n>md`/`f<n>md` is present.
+  - Cache resolved `F<n>ID` hardware fan names per index after the first read.
 - [ ] **Benchmark & document:** Record real Activity Monitor / `powermetrics` numbers (RAM RSS, idle CPU %, wakeups/sec on Auto vs. Manual vs. Panel Open) on Apple Silicon and include them in `README.md`.
 
 ### 2.3 Fix tall-panel overflow & verify macOS 14/15 fallback
-- [ ] **Overflow on 3+ fan Macs / compact screens (`Sources/FanControlUI/System/StatusItemController.swift`):**
-  - `GlassPanel` computes `maxGlassHeight` from `screen.visibleFrame`, but `GlassPanelCanvas` currently pins content with `.fixedSize(horizontal: false, vertical: true)` and no scroll container when content exceeds `maxGlassHeight`.
-  - Pass `maxGlassHeight` into `GlassPanelCanvas` and wrap overflow cleanly (or cap `SensorList.maxScrollHeight` dynamically based on remaining vertical space) so multi-fan Macs (e.g., Mac Pro) and 13" screens at larger display scaling never clip the bottom of the panel.
+- [x] **Overflow on 3+ fan Macs / compact screens (`Sources/FanControlUI/System/StatusItemController.swift`):**
+  - Passed `maxGlassHeight` into `GlassPanelCanvas` via `GlassPanelLayout` and wrapped content in `ScrollView(.vertical)` with `.scrollBounceBehavior(.basedOnSize)` and `.scrollClipDisabled(!overflows)` so Liquid Glass shadows never clip at normal heights while tall multi-fan panels clamp cleanly and scroll on screen.
+  - Added `testGlassPanelClampsTallContentToAvailableHeight` in `Tests/FanControlUITests/AppModelTests.swift`.
 - [ ] **Pre-Liquid Glass visual check (macOS 14 Sonoma / 15 Sequoia):**
   - Either verify `LegacyGlassSurface` + `.bordered` / `.borderedProminent` buttons on macOS 14/15, **or** raise `LSMinimumSystemVersion` if you only intend to support macOS 15+ / 26+.
-- [ ] **Demo build parity:**
-  - Keep `scripts/build-demo.sh` updated alongside `scripts/build-app.sh` and mention it in `README.md` so contributors testing UI changes see real SDK-linked Liquid Glass instead of macOS 14 compatibility mode.
+- [x] **Demo build parity:**
+  - Updated `README.md` to document `scripts/build-demo.sh --run` and `swift run smcprobe --report`.
 
 ---
 

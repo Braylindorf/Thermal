@@ -19,7 +19,7 @@ scripts/install-app.sh    # optional: copies it to /Applications
 
 Turn on **Launch at login** in the app's Settings after putting the app where it will live; macOS registers the app at its current location.
 
-`swift test` runs the test suites. `swift run FanControlDemo` runs the interface against simulated hardware (no fan access, no helper). `swift run smcprobe` is a read-only dump of what the hardware reports.
+`swift test` runs the test suites. `scripts/build-demo.sh --run` builds and runs the SDK-stamped interface against simulated hardware (native Liquid Glass on macOS 26+, no fan access, no helper). `swift run smcprobe --report` prints an anonymized hardware report of what the SMC exposes.
 
 ## What it touches on your Mac
 

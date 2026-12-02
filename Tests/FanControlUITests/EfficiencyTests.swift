@@ -174,6 +174,38 @@ final class PollCadenceTests: XCTestCase {
         await h.settle()
     }
 
+    func testIdleBackgroundLoopSkipsHelperAndDisconnectsOnAuto() async {
+        let h = Harness { config in
+            config.foregroundInterval = 0.005
+            config.backgroundInterval = 0.005
+            config.idleInterval = 0.005
+            config.sleeper = { seconds in try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+        }
+        await h.model.start()
+        // Wait for startup idle disconnect and several background poll ticks.
+        await waitUntil { h.control.disconnectCount > 0 }
+        h.control.clearCalls()
+        h.temperatures.clearReads()
+        h.model.settings.readout = .temperature // lets us count background ticks via temperature reads
+        await waitUntil { h.temperatures.reads.count >= 4 }
+        h.model.stopPolling()
+        await h.settle()
+
+        XCTAssertEqual(h.control.stateCallCount, 0, "idle Auto background ticks must not wake the helper")
+        XCTAssertEqual(h.control.count(.status), 0)
+
+        // Opening the panel wakes the helper immediately; closing it on Auto disconnects again.
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertGreaterThan(h.control.stateCallCount, 0)
+
+        let beforeClose = h.control.disconnectCount
+        h.model.setPanelOpen(false)
+        await waitUntil { h.control.disconnectCount > beforeClose }
+        XCTAssertGreaterThan(h.control.disconnectCount, beforeClose)
+    }
+
     func testDefaultSleeperToleranceKeepsTheHeartbeatInsideTheLimit() {
         let heartbeat = FanSafetyLimits.heartbeatInterval / 2
         XCTAssertEqual(ModelConfiguration.sleepTolerance(for: heartbeat), heartbeat * 0.1, accuracy: 1e-9)

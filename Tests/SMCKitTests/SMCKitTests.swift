@@ -263,6 +263,50 @@ final class SMCKitTests: XCTestCase {
         XCTAssertEqual(try hardware.manualTarget(0), 3250)
     }
 
+    func testMonitorSkipsLegacyMaskWhenModePresentAndCachesFanID() throws {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 0)
+        smc.values["F0ID"] = SMCValue(key: "F0ID", dataType: "ch8*", bytes: Array("Blower\0".utf8))
+        let monitor = SMCFanMonitor(reader: smc, readsTarget: false)
+
+        _ = try monitor.readFans()
+        _ = try monitor.readFans()
+        _ = try monitor.readFans()
+
+        XCTAssertFalse(smc.reads.contains("FS! "), "FS! should not be read when F0Md exists")
+        XCTAssertEqual(smc.reads.filter { $0 == "F0ID" }.count, 1, "F0ID should be cached after first read")
+    }
+
+    func testDormantSentinelTemperatureKeysMoveOffHotScanAndRecheck() {
+        let smc = FakeSMC()
+        smc.values = [
+            "TC0P": float("TC0P", 65),
+            "Tzer": float("Tzer", 0),
+            "Tsen": float("Tsen", 128),
+        ]
+        let hardware = smc.hardware()
+
+        // First 3 scans classify Tzer and Tsen as dormant.
+        for _ in 0..<3 {
+            XCTAssertEqual(hardware.hottestCelsius(), 65)
+        }
+        smc.reads.removeAll()
+
+        // Scan 4 only polls live sensor TC0P, skipping dormant Tzer and Tsen.
+        XCTAssertEqual(hardware.hottestCelsius(), 65)
+        XCTAssertEqual(smc.reads, ["TC0P"])
+
+        // If Tzer wakes up later, the periodic recheck (scan 15) picks it up and promotes it back.
+        smc.values["Tzer"] = float("Tzer", 92)
+        for _ in 5..<15 {
+            XCTAssertEqual(hardware.hottestCelsius(), 65)
+        }
+        XCTAssertEqual(hardware.hottestCelsius(), 92)
+        smc.reads.removeAll()
+        XCTAssertEqual(hardware.hottestCelsius(), 92)
+        XCTAssertTrue(smc.reads.contains("Tzer"), "woken sensor returns to hot scan")
+    }
+
     func testTemperatureScanRetriesUnreadableMetadataAndValues() {
         let smc = FakeSMC()
         smc.values = ["TC0P": float("TC0P", 65), "TG0P": float("TG0P", 95)]

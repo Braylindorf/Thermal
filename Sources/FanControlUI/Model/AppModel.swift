@@ -238,6 +238,8 @@ public final class AppModel {
     @ObservationIgnored private var helperRefreshTask: Task<Void, Never>?
     /// A reading is owed as soon as the write or refresh now running is out of the way.
     @ObservationIgnored private var refreshOwed = false
+    /// Set when a write failed so the owed follow-up also re-checks the helper even if idle.
+    @ObservationIgnored private var helperRefreshOwed = false
     @ObservationIgnored private var followUpRefresh: Task<Void, Never>?
     @ObservationIgnored private var isQuitting = false
     @ObservationIgnored private(set) var isAsleep = false
@@ -543,6 +545,31 @@ public final class AppModel {
         loopInterval = nil
     }
 
+    /// True when the helper has no work to do and nothing in the UI is watching it, so
+    /// the app can drop its XPC session and let the root daemon exit to zero overhead.
+    var helperCanSleep: Bool {
+        let steadyStatus: Bool
+        switch helperStatus {
+        case .ready, .notInstalled: steadyStatus = true
+        default: steadyStatus = false
+        }
+        return !isPanelOpen
+            && !pendingLaunchRestore
+            && steadyStatus
+            && !anyFanForced
+            && forcedTargets.isEmpty
+            && !hasCustomIntent
+            && !isSending
+            && !failsafeActive
+            && !failsafeTookControl
+    }
+
+    private func disconnectHelperIfIdle() {
+        guard helperCanSleep else { return }
+        let control = services.control
+        Task { await control.disconnectIfIdle() }
+    }
+
     public func setPanelOpen(_ open: Bool) {
         guard open != isPanelOpen else { return }
         isPanelOpen = open
@@ -555,6 +582,8 @@ public final class AppModel {
             // from while the panel was closed) is followed by a full read instead of skipped.
             requestRefresh()
             startPolling() // pick up the faster interval now
+        } else {
+            disconnectHelperIfIdle()
         }
     }
 
@@ -609,7 +638,14 @@ public final class AppModel {
 
         // The helper call (also the heartbeat) goes out once the fans are known (the launch
         // restore and re-applying work from them) and runs alongside the temperature read.
-        let helperTask = helperRefreshTask ?? startHelperRefresh()
+        // During background polls when every fan is on Auto and the panel is closed, skip
+        // waking the helper so the root daemon stays exited at zero RAM/CPU.
+        let helperTask: Task<Void, Never>?
+        if !waitingForHelper && helperCanSleep && helperRefreshTask == nil {
+            helperTask = nil
+        } else {
+            helperTask = helperRefreshTask ?? startHelperRefresh()
+        }
 
         if let temperatureTask {
             latestTemperatures = await temperatureTask.value
@@ -622,7 +658,8 @@ public final class AppModel {
         // wait for the helper either.
         startOwedRefresh()
 
-        if waitingForHelper { await helperTask.value }
+        if waitingForHelper, let helperTask { await helperTask.value }
+        disconnectHelperIfIdle()
         startOwedRefresh()
     }
 
@@ -645,8 +682,10 @@ public final class AppModel {
     private func startOwedRefresh() {
         guard refreshOwed, followUpRefresh == nil, !isRefreshing, inFlight == nil,
               !isAsleep, !isQuitting, !isRemovingHelper else { return }
+        let checkHelper = helperRefreshOwed
+        helperRefreshOwed = false
         followUpRefresh = Task { [weak self] in
-            await self?.refresh()
+            await self?.refresh(waitingForHelper: checkHelper)
             self?.followUpRefresh = nil
             self?.startOwedRefresh()
         }
@@ -1004,6 +1043,7 @@ public final class AppModel {
         if controlAvailable && (!forcedTargets.isEmpty || hasCustomIntent) {
             try? await services.control.setAllAuto()
         }
+        await services.control.disconnectIfIdle()
         forcedTargets = [:]
         appliedTracking = []
     }
@@ -1132,6 +1172,7 @@ public final class AppModel {
                 switch error {
                 case .rejected, .helperUnreachable, .helperNotInstalled:
                     refreshOwed = true // find out where things stand once the queue is through
+                    helperRefreshOwed = true
                 default: break
                 }
             }

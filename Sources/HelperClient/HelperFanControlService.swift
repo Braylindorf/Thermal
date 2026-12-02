@@ -15,6 +15,7 @@ public final class HelperFanControlService: FanControlService {
         try await client.setTarget(fanIndex, rpm: rpm)
     }
     public func setAllAuto() async throws { try await client.setAllAuto() }
+    public func disconnectIfIdle() async { await client.disconnectIfIdle() }
 }
 
 private actor HelperSession {
@@ -73,6 +74,11 @@ private actor HelperSession {
         try beginControl()
         defer { outstandingControls -= 1 }
         try await sendAllAuto()
+    }
+
+    func disconnectIfIdle() {
+        guard !changingInstallation, outstandingControls == 0 else { return }
+        resetConnection()
     }
 
     func install() async throws {

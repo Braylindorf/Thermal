@@ -11,6 +11,15 @@ package final class SMCFanHardware {
     private let pause: (TimeInterval) -> Void
     private var temperatureKeys: [String] = []
     private var unclassifiedTemperatureKeys: [String]?
+    private var implausibleStreak: [String: Int] = [:]
+    private var dormantTemperatureKeys: Set<String> = []
+    private var thermalScanCount = 0
+
+    /// Number of consecutive implausible reads before a sensor key is moved off the 2-second
+    /// hot scan list into the periodic recheck bucket.
+    private static let dormantThreshold = 3
+    /// How often (in scans) dormant keys are re-sampled in case a probe wakes up later.
+    private static let dormantRecheckInterval = 15
 
     init(reader: any SMCReading, keyDataType: @escaping (String) throws -> String?,
          readRegister: @escaping (String) throws -> SMCValue?,
@@ -104,12 +113,35 @@ package final class SMCFanHardware {
 
     package func hottestCelsius() -> Double? {
         discoverTemperatureKeys()
+        thermalScanCount += 1
+        let includeDormant = dormantTemperatureKeys.isEmpty
+            || thermalScanCount % Self.dormantRecheckInterval == 0
+
+        var hottest = scanTemperatureKeys(includeDormant: includeDormant)
+        if hottest == nil && !includeDormant {
+            hottest = scanTemperatureKeys(includeDormant: true)
+        }
+        return hottest
+    }
+
+    private func scanTemperatureKeys(includeDormant: Bool) -> Double? {
         var hottest: Double?
         for key in temperatureKeys {
+            let isDormant = dormantTemperatureKeys.contains(key)
+            if isDormant && !includeDormant { continue }
             if let temperature = reader.readValue(key)?.doubleValue,
-               FanSafetyLimits.isPlausibleCelsius(temperature),
-               temperature > (hottest ?? -Double.infinity) {
-                hottest = temperature
+               FanSafetyLimits.isPlausibleCelsius(temperature) {
+                implausibleStreak[key] = 0
+                if isDormant { dormantTemperatureKeys.remove(key) }
+                if temperature > (hottest ?? -Double.infinity) {
+                    hottest = temperature
+                }
+            } else {
+                let streak = (implausibleStreak[key] ?? 0) + 1
+                implausibleStreak[key] = streak
+                if streak >= Self.dormantThreshold {
+                    dormantTemperatureKeys.insert(key)
+                }
             }
         }
         return hottest
