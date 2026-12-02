@@ -504,6 +504,17 @@ final class FanControllerTests: XCTestCase {
         controller.start()
         return (controller, smc, clock)
     }
+
+    func testEveryTickChecksTemperaturesEvenWhenTheTimerRunsALittleEarly() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 3000)
+        smc.scans = []
+        for _ in 0..<5 {
+            clock.now += 1.9
+            controller.tick()
+        }
+        XCTAssertEqual(smc.scans, [true, true, true, true, true])
+    }
 }
 
 private enum FakeError: Error { case failure }
@@ -523,6 +534,8 @@ private final class FakeHardware: FanHardware {
     var events: [String] = []
     var autoAttempts: [Int] = []
     var manualTargetReads: [Int] = []
+    /// One entry per temperature scan: whether it could count a miss.
+    var scans: [Bool] = []
     var afterHold: ((Int, () throws -> Void) throws -> Void)?
 
     func count() throws -> Int {
@@ -567,8 +580,9 @@ private final class FakeHardware: FanHardware {
         return true
     }
 
-    func temperatureScan(including needed: Set<String>)
+    func temperatureScan(including needed: Set<String>, countingMisses: Bool)
         -> (hottest: (key: String, celsius: Double)?, readings: [String: Double]) {
+        scans.append(countingMisses)
         guard let celsius = nextHottest.isEmpty ? hottest : nextHottest.removeFirst() else { return (nil, [:]) }
         return (("Tp01", celsius), ["Tp01": celsius])
     }

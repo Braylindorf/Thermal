@@ -21,7 +21,7 @@ package final class SMCFanHardware {
     /// Fans whose manual mode was requested and not yet answered with a confirmed Auto write.
     private var manualRequested: Set<Int> = []
 
-    /// Number of consecutive unusable scans before a sensor key is moved off the 2-second
+    /// Number of consecutive counted misses before a sensor key is moved off the 2-second
     /// hot scan list into the periodic recheck bucket.
     private static let dormantThreshold = 3
     /// How often (in scans) dormant keys are re-sampled in case a probe wakes up later.
@@ -141,7 +141,8 @@ package final class SMCFanHardware {
     }
 
     /// Reads every sensor except the dormant ones, plus any the caller still needs an answer from.
-    package func temperatureScan(including needed: Set<String> = [])
+    /// Only scans a routine check apart may count misses: several in a moment are all one miss.
+    package func temperatureScan(including needed: Set<String> = [], countingMisses: Bool = true)
         -> (hottest: (key: String, celsius: Double)?, readings: [String: Double]) {
         thermalScanCount += 1
         discoverTemperatureKeys()
@@ -168,7 +169,7 @@ package final class SMCFanHardware {
         if !skipped.isEmpty && (hottest == nil || thermalScanCount % Self.dormantRecheckInterval == 0) {
             for key in temperatureKeys where skipped.contains(key) { sample(key) }
         }
-        for key in unusable where !dormantTemperatureKeys.contains(key) {
+        for key in unusable where !dormantTemperatureKeys.contains(key) && (countingMisses || hottest == nil) {
             // When nothing answers, the SMC is out, which says nothing about any one sensor. Give
             // each extra scans to come back, so one that heated up is read as soon as it answers.
             let streak = hottest == nil ? -Self.dormantRecheckInterval : (unusableTemperatureStreak[key] ?? 0) + 1

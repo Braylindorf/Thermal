@@ -42,6 +42,6 @@ private final class StubbornHardware: FanHardware {
         return target != nil
     }
     func clearUnlock() throws -> Bool { false }
-    func temperatureScan(including needed: Set<String>)
+    func temperatureScan(including needed: Set<String>, countingMisses: Bool)
         -> (hottest: (key: String, celsius: Double)?, readings: [String: Double]) { (("Tp01", 60), ["Tp01": 60]) }
 }

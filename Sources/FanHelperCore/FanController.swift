@@ -10,7 +10,7 @@ package protocol FanHardware: AnyObject {
     func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws
     func setAuto(_ index: Int) throws -> Bool
     func clearUnlock() throws -> Bool
-    func temperatureScan(including needed: Set<String>)
+    func temperatureScan(including needed: Set<String>, countingMisses: Bool)
         -> (hottest: (key: String, celsius: Double)?, readings: [String: Double])
 }
 
@@ -28,6 +28,9 @@ package final class FanController {
     private var secondPassOwed = false
     private var lastCall: TimeInterval = 0
     private var lastThermalCheck = -Double.infinity
+    private var lastCountedScan = -Double.infinity
+    /// Short of the two seconds between ticks, so that a tick a little early still checks.
+    private static let thermalCheckInterval: TimeInterval = 1.5
     private var hottest: (key: String, celsius: Double)?
     // Latched while the machine is too hot (or temperatures are unreadable) to hold
     // any fan below its rated maximum. Full speed is always allowed: it is the most
@@ -208,13 +211,18 @@ package final class FanController {
 
     @discardableResult
     private func checkTemperature(fresh: Bool, revertOnTrip: Bool = true) -> String? {
-        if fresh || clock() - lastThermalCheck >= 2 {
+        let now = clock()
+        if fresh || now - lastThermalCheck >= Self.thermalCheckInterval {
+            // A drag brings many scans a second. A sensor that is busy for a moment must not be
+            // given up on for what is still one miss.
+            let countsMisses = now - lastCountedScan >= Self.thermalCheckInterval
+            if countsMisses { lastCountedScan = now }
             // A cooldown waits for its hot sensors, so it reads them even when they are dormant.
-            let scan = hardware.temperatureScan(including: thermalFailsafe ? Set(hotSensors.keys) : [])
+            let scan = hardware.temperatureScan(including: thermalFailsafe ? Set(hotSensors.keys) : [],
+                                                countingMisses: countsMisses)
             hottest = scan.hottest.flatMap { $0.celsius.isFinite ? $0 : nil }
-            let checkedAt = clock()
-            updateHotSensors(scan.readings, elapsed: checkedAt - lastThermalCheck)
-            lastThermalCheck = checkedAt
+            updateHotSensors(scan.readings, elapsed: now - lastThermalCheck)
+            lastThermalCheck = now
             if let hottest, hottest.celsius < FanSafetyLimits.thermalFailsafeCelsius {
                 if hotSensors.isEmpty { thermalFailsafe = false }
             } else {

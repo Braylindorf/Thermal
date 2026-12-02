@@ -172,6 +172,24 @@ final class RecoveryTests: XCTestCase {
         XCTAssertNil(controller.state().lastAutomaticRevertID)
     }
 
+    /// Its miss count moves it off the regular scans, so three requests of one drag must not do that.
+    func testRapidRequestsDoNotGiveUpOnASensorThatIsBusyForAMoment() throws {
+        let smc = SimulatedSMC(hasUnlock: false)
+        let controller = smc.controller()
+        controller.start()
+        _ = try controller.setTarget(0, rpm: 1200)
+        smc.failNext(.read, "Tp02", (kIOReturnBusy, 0), times: 3)
+        for step in 1...3 {
+            smc.now += 0.1
+            _ = try controller.setTarget(0, rpm: 1200 + 25 * step)
+        }
+        smc.values["Tp02"]?.bytes = SimulatedSMC.float(104)
+        smc.now += 2
+        controller.tick()
+        XCTAssertTrue(controller.state().thermalFailsafeActive, "the next check reads it again")
+        XCTAssertEqual(smc.values["F0Md"]?.bytes, [0])
+    }
+
     func testTransientMissingHotSensorCannotAllowBelowMaximumSpeed() {
         for answer in SimulatedSMC.notFoundAnswers {
             for command in [SimulatedSMC.Command.keyInfo, .read, .index] {
