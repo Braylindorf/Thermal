@@ -6,6 +6,46 @@ import XCTest
 /// Drives the app's session over real XPC connections to a stand-in helper in this process.
 /// Nothing here reaches the installed helper, its files or the administrator prompt.
 final class HelperSessionTests: XCTestCase {
+    // MARK: Removing the helper
+
+    func testUninstallConfirmsAutoFirst() async throws {
+        let mac = FakeMac()
+        try await mac.session.uninstall()
+        XCTAssertEqual(mac.helper.calls, ["setAllFansAuto"])
+        XCTAssertEqual(mac.removals, 1)
+    }
+
+    func testUninstallRemovesAHelperThatCannotBeReached() async throws {
+        let mac = FakeMac()
+        mac.helper.listener.invalidate()
+        try await mac.session.uninstall()
+        XCTAssertEqual(mac.removals, 1)
+    }
+
+    func testUninstallIsBlockedWhenALiveHelperCannotConfirmAuto() async {
+        for files in [(true, true), (true, false), (false, true)] {
+            let mac = FakeMac(files: files)
+            mac.helper.autoAnswers = [.refuse("Fan 1 is stuck.")]
+            await assertThrows(.rejected("Fan 1 is stuck.")) { try await mac.session.uninstall() }
+            XCTAssertEqual(mac.removals, 0)
+        }
+    }
+
+    func testUninstallRemovesAHelperThatNeverAnswers() async throws {
+        let mac = FakeMac(timeout: 0.2)
+        mac.helper.autoAnswers = [.silence, .silence]
+        try await mac.session.uninstall()
+        XCTAssertEqual(mac.helper.calls, ["setAllFansAuto", "setAllFansAuto"])
+        XCTAssertEqual(mac.removals, 1)
+    }
+
+    func testUninstallHearsTheRefusalOfAHelperThatWasOnlyBusy() async {
+        let mac = FakeMac(timeout: 0.5)
+        mac.helper.autoAnswers = [.silence, .refuse("Fan 1 is stuck.")]
+        await assertThrows(.rejected("Fan 1 is stuck.")) { try await mac.session.uninstall() }
+        XCTAssertEqual(mac.removals, 0)
+    }
+
     // MARK: Disconnecting when idle
 
     func testIdleDisconnectWithNothingRunningIsImmediate() async throws {

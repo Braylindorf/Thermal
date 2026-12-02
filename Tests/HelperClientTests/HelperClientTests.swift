@@ -35,19 +35,24 @@ final class HelperClientTests: XCTestCase {
             XCTAssertTrue(command.contains("/bin/launchctl bootout \"$service\""))
         }
         let verified = try XCTUnwrap(install.range(of: "/usr/bin/plutil -lint")).lowerBound
-        let bootout = try XCTUnwrap(install.range(of: "/bin/launchctl bootout")).lowerBound
+        let backUpHelper = try XCTUnwrap(install.range(of: "/bin/cp -p \"$helper\" \"$helper_backup\"")).lowerBound
+        let backUpPlist = try XCTUnwrap(install.range(of: "/bin/cp -p \"$plist\" \"$plist_backup\"")).lowerBound
+        let stop = try XCTUnwrap(install.range(of: "\nstop_service\n")).lowerBound
         let moveHelper = try XCTUnwrap(install.range(of: "/bin/mv -fh \"$helper_stage\" \"$helper\"")).lowerBound
         let movePlist = try XCTUnwrap(install.range(of: "/bin/mv -fh \"$plist_stage\" \"$plist\"")).lowerBound
-        let bootstrap = try XCTUnwrap(install.range(of: "/bin/launchctl bootstrap system \"$plist\"")).lowerBound
-        XCTAssertLessThan(verified, bootout)
-        XCTAssertLessThan(bootout, moveHelper)
+        let bootstrap = try XCTUnwrap(install.range(of: "\n/bin/launchctl bootstrap system \"$plist\"\n")).lowerBound
+        XCTAssertLessThan(verified, backUpHelper)
+        XCTAssertLessThan(backUpHelper, backUpPlist)
+        XCTAssertLessThan(backUpPlist, stop)
+        XCTAssertLessThan(stop, moveHelper)
         XCTAssertLessThan(moveHelper, movePlist)
         XCTAssertLessThan(movePlist, bootstrap)
         XCTAssertTrue(install.contains("/usr/bin/install -o root -g wheel -m 0755"))
         XCTAssertTrue(install.contains("/usr/sbin/chown root:wheel \"$plist_stage\""))
         XCTAssertTrue(install.contains("/bin/chmod 0644 \"$plist_stage\""))
         XCTAssertTrue(install.contains("trap cleanup EXIT"))
-        XCTAssertTrue(remove.hasSuffix("/bin/rm -f \"$helper\" \"$plist\""))
+        XCTAssertEqual(remove.components(separatedBy: "/bin/rm").count, 2)
+        XCTAssertTrue(remove.contains("\n/bin/rm -f \"$helper\" \"$plist\"\n"))
         XCTAssertFalse(remove.contains("mktemp"))
         XCTAssertFalse(remove.contains("bootstrap"))
 

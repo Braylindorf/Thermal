@@ -39,9 +39,41 @@ enum HelperInstallation {
         expected=\(shellQuote(sha256))
         helper_stage=''
         plist_stage=''
+        helper_backup=''
+        plist_backup=''
+        replacing=''
+        put_back() {
+          if [ -z "$1" ]; then
+            /bin/rm -f "$2"
+          elif ! /bin/mv -fh "$1" "$2"; then
+            echo "Could not restore $2. The previous version was kept at $1." >&2
+            return 1
+          fi
+        }
         cleanup() {
-          [ -z "$helper_stage" ] || /bin/rm -f "$helper_stage"
-          [ -z "$plist_stage" ] || /bin/rm -f "$plist_stage"
+          code=$?
+          # From here on nothing may stop a restore halfway.
+          trap '' HUP INT TERM PIPE
+          set +e
+          if [ -n "$replacing" ]; then
+            code=1
+            stopped=1
+            # launchd can keep a service it reported a failure for.
+            stop_service || stopped=''
+            # Forget a backup that could not be put back, so that it isn't deleted below.
+            put_back "$helper_backup" "$helper" || helper_backup=''
+            put_back "$plist_backup" "$plist" || plist_backup=''
+            if [ -z "$stopped" ]; then
+              echo "The running helper did not stop. Restart your Mac, then try again." >&2
+            elif [ -n "$helper_backup" ] && [ -n "$plist_backup" ]; then
+              /bin/launchctl bootstrap system "$plist" ||
+                echo "The previous helper was put back, but could not be started." >&2
+            fi
+          fi
+          for leftover in "$helper_stage" "$plist_stage" "$helper_backup" "$plist_backup"; do
+            [ -z "$leftover" ] || /bin/rm -f "$leftover"
+          done
+          exit "$code"
         }
         trap cleanup EXIT
         trap 'exit 1' HUP INT TERM
@@ -64,17 +96,35 @@ enum HelperInstallation {
         /usr/sbin/chown root:wheel "$plist_stage"
         /bin/chmod 0644 "$plist_stage"
         /usr/bin/plutil -lint "$plist_stage" >/dev/null
-        \(bootout)
+        # Back up beside the originals, where only root can write. Links are not followed:
+        # this installer never made one, and what it points at may not be root's alone.
+        if [ -f "$helper" ] && [ ! -L "$helper" ]; then
+          helper_backup=$(/usr/bin/mktemp "${helper}.XXXXXXXX")
+          /bin/cp -p "$helper" "$helper_backup"
+        fi
+        if [ -f "$plist" ] && [ ! -L "$plist" ]; then
+          plist_backup=$(/usr/bin/mktemp "${plist}.XXXXXXXX")
+          /bin/cp -p "$plist" "$plist_backup"
+        fi
+        replacing=1
+        stop_service
         /bin/mv -fh "$helper_stage" "$helper"
         /bin/mv -fh "$plist_stage" "$plist"
         /bin/launchctl bootstrap system "$plist"
+        replacing=''
         """
     }
 
     static var uninstallCommand: String {
-        header + "\n" + bootout + "\n" +
+        header + "\n" +
         """
+        stopped=1
+        stop_service || stopped=''
         /bin/rm -f "$helper" "$plist"
+        if [ -z "$stopped" ]; then
+          echo "The helper's files were removed, but it is still running. Restart your Mac to stop it." >&2
+          exit 1
+        fi
         """
     }
 
@@ -101,14 +151,20 @@ enum HelperInstallation {
         helper_dir=\(shellQuote((FanControlIdentifiers.helperInstallPath as NSString).deletingLastPathComponent))
         plist=\(shellQuote(FanControlIdentifiers.helperPlistPath))
         service=\(shellQuote("system/" + FanControlIdentifiers.helperLabel))
+        # Bootout can report a failure while the helper is still handing its fans back, so
+        # wait for the service to go. launchd kills a helper that takes over 20 seconds.
+        stop_service() {
+          /bin/launchctl print "$service" >/dev/null 2>&1 || return 0
+          /bin/launchctl bootout "$service" || :
+          tries=0
+          while /bin/launchctl print "$service" >/dev/null 2>&1; do
+            [ "$tries" -lt 25 ] || return 1
+            tries=$((tries + 1))
+            /bin/sleep 1
+          done
+        }
         """
     }
-
-    private static let bootout = """
-    if /bin/launchctl print "$service" >/dev/null 2>&1; then
-      /bin/launchctl bootout "$service"
-    fi
-    """
 
     static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"

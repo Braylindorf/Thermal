@@ -1,0 +1,375 @@
+import CryptoKit
+import FanControlCore
+import Foundation
+@testable import HelperClient
+import XCTest
+
+/// Runs the generated root scripts, unprivileged, inside a temporary directory. The text is
+/// the production text with its `/Library` paths moved there and the tools that need root
+/// (or a launchd) replaced by stand-ins, so production needs no switch for changing either.
+final class InstallScriptTests: XCTestCase {
+    private let old = (helper: "old helper", plist: "old plist")
+
+    // MARK: Installing
+
+    func testFirstInstall() throws {
+        let mac = try ScriptSandbox()
+        let result = try mac.install()
+        XCTAssertEqual(result.status, 0, result.errors)
+        try assertNewHelperInstalled(mac)
+    }
+
+    func testUpdateReplacesBothFilesAndLeavesNoBackups() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        let result = try mac.install()
+        XCTAssertEqual(result.status, 0, result.errors)
+        try assertNewHelperInstalled(mac)
+    }
+
+    func testAChangedSourceTouchesNothing() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        let before = try mac.files()
+        let result = try mac.install(sha256: String(repeating: "0", count: 64))
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertEqual(try mac.files(), before)
+        XCTAssertEqual(mac.launchctlCalls, [])
+        XCTAssertEqual(mac.runningHelper, old.helper)
+    }
+
+    func testUpdateWaitsForAHelperThatIsSlowToStop() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        try mac.set("checks-until-stopped", "5")
+        let result = try mac.install()
+        XCTAssertEqual(result.status, 0, result.errors)
+        try assertNewHelperInstalled(mac)
+    }
+
+    // MARK: Rolling back
+
+    func testFailedUpdateRestoresAndRestartsThePreviousHelper() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        let before = try mac.files()
+        // Also when launchd holds on to the new helper despite reporting a failure.
+        for registersAnyway in [false, true] {
+            try mac.set("failing-bootstraps", "1")
+            if registersAnyway { try mac.set("registers-anyway", "") }
+            let result = try mac.install()
+            XCTAssertNotEqual(result.status, 0)
+            XCTAssertTrue(result.errors.contains("Bootstrap failed"), result.errors)
+            XCTAssertEqual(try mac.files(), before)
+            XCTAssertEqual(mac.runningHelper, old.helper)
+        }
+    }
+
+    func testPreviousHelperIsRestoredEvenIfItWontRestart() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        let before = try mac.files()
+        try mac.set("failing-bootstraps", "2")
+        let result = try mac.install()
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertTrue(result.errors.contains("could not be started"), result.errors)
+        XCTAssertEqual(try mac.files(), before)
+        XCTAssertNil(mac.runningHelper)
+    }
+
+    func testFailedFirstInstallLeavesNothing() throws {
+        for registersAnyway in [false, true] {
+            let mac = try ScriptSandbox()
+            try mac.set("failing-bootstraps", "1")
+            if registersAnyway { try mac.set("registers-anyway", "") }
+            let result = try mac.install()
+            XCTAssertNotEqual(result.status, 0)
+            XCTAssertEqual(try mac.files(), [:])
+            XCTAssertNil(mac.runningHelper)
+            XCTAssertEqual(mac.bootstraps, 1)
+        }
+    }
+
+    func testFailureWithOnlyOneOldFilePutsJustThatOneBack() throws {
+        for (helper, plist) in [(old.helper, nil), (nil, old.plist)] {
+            let mac = try ScriptSandbox(helper: helper, plist: plist)
+            let before = try mac.files()
+            try mac.set("failing-bootstraps", "1")
+            XCTAssertNotEqual(try mac.install().status, 0)
+            XCTAssertEqual(try mac.files(), before)
+            XCTAssertEqual(mac.bootstraps, 1, "half an installation can't be started")
+        }
+    }
+
+    func testFailureBetweenTheTwoMoves() throws {
+        let update = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        let before = try update.files()
+        try update.set("failing-move", "2")
+        XCTAssertNotEqual(try update.install().status, 0)
+        XCTAssertEqual(try update.files(), before)
+        XCTAssertEqual(update.runningHelper, old.helper)
+
+        let first = try ScriptSandbox()
+        try first.set("failing-move", "2")
+        XCTAssertNotEqual(try first.install().status, 0)
+        XCTAssertEqual(try first.files(), [:])
+        XCTAssertEqual(first.bootstraps, 0)
+    }
+
+    func testInterruptionsRollBackAndCannotStopTheRollback() throws {
+        // The stand-in signals the script every time it runs, so during the restore as well.
+        for (signal, tool) in [("HUP", "mv"), ("INT", "mv"), ("TERM", "mv"), ("TERM", "bootstrap")] {
+            let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+            let before = try mac.files()
+            try mac.set("signal-during-\(tool)", signal)
+            XCTAssertNotEqual(try mac.install().status, 0)
+            XCTAssertEqual(try mac.files(), before)
+            XCTAssertEqual(mac.runningHelper, old.helper)
+        }
+    }
+
+    func testUpdateLeavesAHelperThatWontStopAsItWas() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        let before = try mac.files()
+        try mac.set("checks-until-stopped", "1000")
+        let result = try mac.install()
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertTrue(result.errors.contains("Restart your Mac"), result.errors)
+        XCTAssertEqual(try mac.files(), before)
+        XCTAssertEqual(mac.bootstraps, 0)
+    }
+
+    func testABackupThatCannotBeRestoredIsKept() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        try mac.set("failing-bootstraps", "1")
+        try mac.set("failing-move", "3") // the helper's restore
+        let result = try mac.install()
+        XCTAssertNotEqual(result.status, 0)
+
+        let files = try mac.files()
+        let kept = try XCTUnwrap(files.first { $0.value.contents == old.helper })
+        XCTAssertTrue(result.errors.contains(kept.key), result.errors)
+        XCTAssertEqual(files[mac.plistName]?.contents, old.plist)
+        XCTAssertEqual(files.count, 3)
+        XCTAssertEqual(mac.bootstraps, 1, "the old plist must not start the new helper")
+    }
+
+    func testLinksAreReplacedButNeverFollowedOrRestored() throws {
+        for failingBootstraps in ["0", "1"] {
+            let mac = try ScriptSandbox()
+            let target = mac.root.appendingPathComponent("elsewhere")
+            try "someone else's file".write(to: target, atomically: true, encoding: .utf8)
+            try mac.link(mac.helperName, to: target)
+            try mac.link(mac.plistName, to: target)
+            try mac.set("failing-bootstraps", failingBootstraps)
+
+            let result = try mac.install()
+            XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "someone else's file")
+            if failingBootstraps == "0" {
+                XCTAssertEqual(result.status, 0, result.errors)
+                try assertNewHelperInstalled(mac)
+            } else {
+                XCTAssertNotEqual(result.status, 0)
+                XCTAssertEqual(try mac.files(), [:])
+            }
+        }
+    }
+
+    // MARK: Removing
+
+    func testRemovalStopsTheHelperAndDeletesBothFiles() throws {
+        for registered in [true, false] {
+            let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: registered)
+            let result = try mac.uninstall()
+            XCTAssertEqual(result.status, 0, result.errors)
+            XCTAssertEqual(try mac.files(), [:])
+            XCTAssertNil(mac.runningHelper)
+        }
+    }
+
+    func testRemovalWaitsForAHelperThatIsSlowToStop() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        try mac.set("checks-until-stopped", "5")
+        let result = try mac.uninstall()
+        XCTAssertEqual(result.status, 0, result.errors)
+        XCTAssertEqual(try mac.files(), [:])
+        XCTAssertNil(mac.runningHelper)
+    }
+
+    func testRemovalDeletesTheFilesOfAHelperThatWontStopAndSaysSo() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        try mac.set("checks-until-stopped", "1000")
+        let result = try mac.uninstall()
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertTrue(result.errors.contains("Restart your Mac"), result.errors)
+        XCTAssertEqual(try mac.files(), [:])
+    }
+
+    private func assertNewHelperInstalled(_ mac: ScriptSandbox, line: UInt = #line) throws {
+        XCTAssertEqual(try mac.files(), [
+            mac.helperName: .init(contents: ScriptSandbox.newHelper, mode: 0o755),
+            mac.plistName: .init(contents: mac.relocate(HelperInstallation.launchdPlist) + "\n", mode: 0o644),
+        ], line: line)
+        XCTAssertEqual(mac.runningHelper, ScriptSandbox.newHelper, line: line)
+    }
+}
+
+private final class ScriptSandbox {
+    struct File: Equatable {
+        var contents: String
+        var mode: Int
+    }
+
+    static let newHelper = "new helper"
+    let root: URL
+    let helperName = (FanControlIdentifiers.helperInstallPath as NSString).lastPathComponent
+    let plistName = (FanControlIdentifiers.helperPlistPath as NSString).lastPathComponent
+    private let source: URL
+    private let manager = FileManager.default
+
+    init(helper: String? = nil, plist: String? = nil, registered: Bool = false) throws {
+        root = manager.temporaryDirectory.appendingPathComponent("thermal-script-\(UUID().uuidString)")
+        source = root.appendingPathComponent("Bundled 'helper'")
+        for directory in ["stubs", "PrivilegedHelperTools", "LaunchDaemons"] {
+            try manager.createDirectory(at: root.appendingPathComponent(directory), withIntermediateDirectories: true)
+        }
+        try Self.newHelper.write(to: source, atomically: true, encoding: .utf8)
+        if let helper { try write(helper, to: installed(helperName), mode: 0o755) }
+        if let plist { try write(plist, to: installed(plistName), mode: 0o644) }
+        if registered { try set("running", helper ?? "") }
+        for (name, body) in Self.stubs {
+            try write("#!/bin/sh\ncd '\(root.path)' || exit 99\n" + body, to: root.appendingPathComponent("stubs/\(name)"), mode: 0o755)
+        }
+    }
+
+    deinit { try? manager.removeItem(at: root) }
+
+    // `running` holds the contents of the helper launchd has registered, if any.
+    private static let stubs = [
+        "launchctl": """
+        echo "$*" >> calls
+        service='system/\(FanControlIdentifiers.helperLabel)'
+        case "$1" in
+        print)
+          [ "$2" = "$service" ] && [ -e running ] || exit 113
+          if [ -e stopping ]; then
+            left=$(($(cat checks-until-stopped) - 1))
+            echo "$left" > checks-until-stopped
+            [ "$left" -gt 0 ] || rm -f running stopping checks-until-stopped
+          fi ;;
+        bootout)
+          [ "$2" = "$service" ] && [ -e running ] || exit 113
+          if [ -e checks-until-stopped ]; then
+            touch stopping
+            echo 'Boot-out failed: 36: Operation now in progress' >&2
+            exit 36
+          fi
+          rm -f running ;;
+        bootstrap)
+          [ "$2" = system ] && [ -f "$3" ] && [ ! -e running ] || exit 37
+          [ ! -e signal-during-bootstrap ] || kill -s "$(cat signal-during-bootstrap)" "$PPID"
+          left=$(cat failing-bootstraps 2>/dev/null || echo 0)
+          if [ "$left" -gt 0 ]; then
+            echo $((left - 1)) > failing-bootstraps
+            [ ! -e registers-anyway ] || cp PrivilegedHelperTools/* running
+            echo 'Bootstrap failed: 5: Input/output error' >&2
+            exit 5
+          fi
+          cp 'PrivilegedHelperTools/\(FanControlIdentifiers.helperLabel)' running ;;
+        *) exit 64 ;;
+        esac
+        """,
+        "mv": """
+        count=$(($(cat moves 2>/dev/null || echo 0) + 1))
+        echo "$count" > moves
+        [ "$count" != "$(cat failing-move 2>/dev/null)" ] || exit 1
+        /bin/mv "$@" || exit 1
+        [ ! -e signal-during-mv ] || kill -s "$(cat signal-during-mv)" "$PPID"
+        """,
+        "install": """
+        [ "$1 $2 $3 $4" = '-o root -g wheel' ] || exit 64
+        shift 4
+        exec /usr/bin/install "$@"
+        """,
+        "chown": "[ \"$1\" = root:wheel ] && [ -e \"$2\" ]",
+        "sleep": ":",
+    ]
+
+    /// Moves the production script into the sandbox, and refuses to run it if anything that
+    /// matters would still be the real one.
+    func relocate(_ script: String) -> String {
+        var moved = script.replacingOccurrences(of: "/Library/", with: root.path + "/")
+        for (tool, path) in [("launchctl", "/bin/launchctl"), ("mv", "/bin/mv"), ("sleep", "/bin/sleep"),
+                             ("install", "/usr/bin/install"), ("chown", "/usr/sbin/chown")] {
+            moved = moved.replacingOccurrences(of: path, with: "\(root.path)/stubs/\(tool)")
+        }
+        return moved
+    }
+
+    private func run(_ script: String) throws -> (status: Int32, errors: String) {
+        let script = relocate(script)
+        let withoutSandbox = script.replacingOccurrences(of: root.path, with: "")
+        for real in ["/Library", "/bin/launchctl", "/usr/sbin/chown", "/usr/bin/install"] {
+            guard !withoutSandbox.contains(real) else {
+                throw FanControlError.installFailed("The script would use the real \(real).")
+            }
+        }
+        for count in ["calls", "moves"] { try? manager.removeItem(at: root.appendingPathComponent(count)) }
+        let process = Process()
+        let errors = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script]
+        process.environment = ["PATH": "/usr/bin:/bin"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errors
+        try process.run()
+        let data = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    func install(sha256: String? = nil) throws -> (status: Int32, errors: String) {
+        let hash = SHA256.hash(data: Data(Self.newHelper.utf8)).map { String(format: "%02x", Int($0)) }.joined()
+        return try run(HelperInstallation.installCommand(sourcePath: source.path, sha256: sha256 ?? hash))
+    }
+
+    func uninstall() throws -> (status: Int32, errors: String) { try run(HelperInstallation.uninstallCommand) }
+
+    /// Everything in the two system directories, so a leftover of any name shows up.
+    func files() throws -> [String: File] {
+        var found: [String: File] = [:]
+        for directory in ["PrivilegedHelperTools", "LaunchDaemons"] {
+            let url = root.appendingPathComponent(directory)
+            for name in try manager.contentsOfDirectory(atPath: url.path) {
+                let path = url.appendingPathComponent(name).path
+                let attributes = try manager.attributesOfItem(atPath: path)
+                let isFile = attributes[.type] as? FileAttributeType == .typeRegular
+                found[name] = File(
+                    contents: isFile ? try String(contentsOfFile: path, encoding: .utf8) : "not a file",
+                    mode: (attributes[.posixPermissions] as? Int) ?? 0
+                )
+            }
+        }
+        return found
+    }
+
+    var runningHelper: String? { state("running") }
+    var launchctlCalls: [String] { (state("calls") ?? "").split(separator: "\n").map(String.init) }
+    var bootstraps: Int { launchctlCalls.filter { $0.hasPrefix("bootstrap") }.count }
+
+    func set(_ name: String, _ value: String) throws {
+        try value.write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)
+    }
+
+    func link(_ name: String, to target: URL) throws {
+        try manager.createSymbolicLink(at: installed(name), withDestinationURL: target)
+    }
+
+    private func state(_ name: String) -> String? {
+        try? String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
+    }
+
+    private func installed(_ name: String) -> URL {
+        root.appendingPathComponent(name == helperName ? "PrivilegedHelperTools" : "LaunchDaemons").appendingPathComponent(name)
+    }
+
+    private func write(_ contents: String, to url: URL, mode: Int) throws {
+        try contents.write(to: url, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+    }
+}

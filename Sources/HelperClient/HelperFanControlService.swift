@@ -159,17 +159,18 @@ actor HelperSession {
         try await waitForControls()
         let files = installedFiles
         guard files.helper || files.plist else { return }
-        if files.helper && files.plist {
+        // A helper that answers must confirm every fan is back on Auto before it goes, even if
+        // one of its files is missing. Silence gets a second request, because the first may
+        // have met a stale connection or a helper still busy with an earlier write. A helper
+        // silent both times has to be removable all the same: launchd's SIGTERM then gives it
+        // one more chance to hand the fans back.
+        do {
             try await sendAllAuto()
-        } else {
-            // A partial installation can still have a Mach service registered.
-            // If it answers, require an Auto acknowledgement before removal.
+        } catch FanControlError.helperUnreachable {
+            try await Task.sleep(for: .milliseconds(250))
             do {
-                _ = try await fetchState()
                 try await sendAllAuto()
-            } catch let error as FanControlError {
-                guard case .helperUnreachable = error else { throw error }
-            }
+            } catch FanControlError.helperUnreachable {}
         }
         let removeFiles = environment.uninstall
         try await Task.detached(priority: .userInitiated) { try removeFiles() }.value
