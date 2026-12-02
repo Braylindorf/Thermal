@@ -168,10 +168,54 @@ final class IdleControlTests: XCTestCase {
         XCTAssertEqual(h.control.forced, [0: 3450])
     }
 
-    private func makeModel(_ mac: SimulatedMac, _ control: SimulatedControl) -> AppModel {
+    func testAFixedSpeedWithoutARangeLetsTheHelperGoAndIsSetOnceTheRangeIsBack() async {
+        let mac = SimulatedMac(seed: 9068)
+        let ran = await MainThreadJobs.run(delaying: { _ in false }) {
+            let control = SimulatedControl(mac: mac), time = mac.time, activity = ActivityRecorder()
+            let store = InMemoryPreferenceStore()
+            seed(store, intent: [0: .custom(rpm: 3450)])
+            mac.hardware.faults.appRangesMissing = [0]
+            let model = self.makeModel(mac, control, store: store) {
+                $0.beginActivity = { activity.begin() }
+                $0.sleeper = { await time.wait($0) }
+            }
+            Task { await model.start() }
+            await mac.time.advance(20) {}
+            XCTAssertTrue(model.controlAvailable)
+            XCTAssertFalse(mac.helper?.isRunning ?? true, "there is nothing to send it")
+            XCTAssertEqual(activity.held, 0)
+            XCTAssertEqual(model.mode(for: 0), .custom(rpm: 3450))
+            XCTAssertEqual(model.status(for: model.fans[0]), .notApplied)
+            let start = mac.helper?.startedAt
+            // Not a multiple of the idle interval, which must not be what brings the speed back.
+            await mac.time.advance(64) {}
+            XCTAssertEqual(mac.helper?.startedAt, start, "and nothing to ask it")
+
+            mac.hardware.faults.appRangesMissing = []
+            await mac.time.advance(FanSafetyLimits.heartbeatInterval / 2 + 0.3) {}
+            XCTAssertEqual(mac.hardware.manual, [0: 3450], "no later than the next look at the fans")
+            XCTAssertEqual(activity.held, 1)
+
+            // Once it is held, the helper needs to hear from the app whatever can be read.
+            mac.hardware.faults.appRangesMissing = [0]
+            await mac.time.advance(FanSafetyLimits.watchdogTimeout * 2) {}
+            XCTAssertEqual(mac.hardware.manual, [0: 3450])
+            XCTAssertEqual(activity.held, 1)
+            XCTAssertNil(model.notice)
+            XCTAssertEqual(mac.violations, [])
+            model.stopPolling()
+            control.die()
+            await mac.time.advance(3) {}
+        }
+        XCTAssertTrue(ran)
+    }
+
+    private func makeModel(_ mac: SimulatedMac, _ control: SimulatedControl, store: PreferenceStore = InMemoryPreferenceStore(),
+                           configure: (inout ModelConfiguration) -> Void = { _ in }) -> AppModel {
         var config = ModelConfiguration()
         config.beginActivity = { {} }
+        configure(&config)
         return AppModel(services: AppServices(fans: mac.hardware, temperatures: mac.hardware, control: control),
-                        store: InMemoryPreferenceStore(), loginItem: FakeLoginItem(), configuration: config)
+                        store: store, loginItem: FakeLoginItem(), configuration: config)
     }
 }

@@ -526,10 +526,11 @@ public final class AppModel {
         fan.currentRPM < 100 ? .resting : .automatic
     }
 
-    /// True for a curve without the readings it needs: there is no speed to send, and nothing for
-    /// the helper to do, until they are in.
-    private func isWaitingForReading(_ fanIndex: Int) -> Bool {
-        !failedFans.contains(fanIndex) && lacksReadings(fanIndex)
+    /// True while the user wants a speed that can be worked out and that the helper hasn't turned
+    /// down. Without a fan's rated range, or a temperature for its curve, there is nothing for the
+    /// helper to do until they are in.
+    private var hasSpeedForHelper: Bool {
+        latestFans.contains { $0.hasValidRange && wantsSpeed(for: $0.index) && !lacksReadings($0.index) }
     }
 
     /// True when the last completed reads leave this fan's curve nothing to work out a speed from:
@@ -590,6 +591,7 @@ public final class AppModel {
     }
 
     public var pollInterval: TimeInterval {
+        // Also for a speed that can't be worked out yet, so that it is sent soon after it can be.
         let needsHeartbeat = anyFanForced || latestFans.contains { wantsSpeed(for: $0.index) } || isSending
         let showsReadout = isFanless ? settings.readout.showsTemperature : (settings.readout != .iconOnly)
         var interval: TimeInterval
@@ -620,10 +622,7 @@ public final class AppModel {
     /// that it hasn't turned down and that can be worked out.
     private var keepsSpeeds: Bool {
         guard !isAsleep, !isQuitting else { return false }
-        return !forcedTargets.isEmpty
-            || (controlAvailable && latestFans.contains {
-                wantsSpeed(for: $0.index) && !isWaitingForReading($0.index)
-            })
+        return !forcedTargets.isEmpty || (controlAvailable && hasSpeedForHelper)
     }
 
     private func updateActivity() {
@@ -843,7 +842,7 @@ public final class AppModel {
             // Also one that a helper which crashed has left behind: the next one returns it.
             && !latestFans.contains { $0.isForced }
             && !isRecovering
-            && !latestFans.contains { wantsSpeed(for: $0.index) && !isWaitingForReading($0.index) }
+            && !hasSpeedForHelper
             && !isSending
             && helperRefreshTask == nil
             && !failsafeActive
