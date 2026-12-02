@@ -129,7 +129,8 @@ func run(_ arguments: [String]) throws -> Int32 {
         for key in connection.allKeys() {
             print(connection.readValue(key).map(describe) ?? "\(key) unreadable")
         }
-    case let args where args.count == 2 && args[0] == "--key" && args[1].utf8.count == 4:
+    case let args where args.count == 2 && args[0] == "--key" && args[1].utf8.count == 4
+        && args[1].utf8.allSatisfy { (0x20...0x7E).contains($0) }:
         let connection = try SMCConnection()
         guard let value = try connection.readRegister(args[1]) else {
             print("\(args[1]) absent")

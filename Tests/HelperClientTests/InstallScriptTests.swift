@@ -613,10 +613,10 @@ private final class ScriptSandbox {
     /// matters would still be the real one.
     func relocate(_ script: String) -> String {
         var moved = script.replacingOccurrences(of: "/Library/", with: root.path + "/")
-            .replacingOccurrences(of: "/var/root", with: root.path + "/var-root")
+            .replacingOccurrences(of: "/var/root", with: HelperInstallation.shellQuote(root.path + "/var-root"))
         for (tool, path) in [("launchctl", "/bin/launchctl"), ("mv", "/bin/mv"), ("sleep", "/bin/sleep"),
                              ("chown", "/usr/sbin/chown")] {
-            moved = moved.replacingOccurrences(of: path, with: "\(Self.tools.path)/\(tool)")
+            moved = moved.replacingOccurrences(of: path, with: HelperInstallation.shellQuote("\(Self.tools.path)/\(tool)"))
         }
         // The time limits are for a slow Mac and stay, except for the copy that is going to hang.
         for (mode, limit) in [("check", "ask 15 "), ("probe", "ask 25 ")] where state("\(mode)-outcome") == "hang" {

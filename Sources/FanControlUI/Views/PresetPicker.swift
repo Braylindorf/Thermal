@@ -6,6 +6,8 @@ import FanControlCore
 /// picked shows as applying until the helper has answered.
 struct PresetPicker: View {
     let model: AppModel
+    /// Kept here because the row it belongs to can have nothing else to show.
+    @State private var isNaming = false
 
     var body: some View {
         let active = model.activePreset
@@ -23,8 +25,8 @@ struct PresetPicker: View {
                 }
             }
 
-            if !model.settings.savedPresets.isEmpty || model.canSaveCurrentAsPreset {
-                SavedPresetsRow(model: model)
+            if !model.settings.savedPresets.isEmpty || model.canSaveCurrentAsPreset || isNaming {
+                SavedPresetsRow(model: model, isNaming: $isNaming)
             }
         }
     }
@@ -33,7 +35,7 @@ struct PresetPicker: View {
 /// Compact floating Liquid Glass capsules for user-saved presets and inline saving.
 private struct SavedPresetsRow: View {
     let model: AppModel
-    @State private var isNaming = false
+    @Binding var isNaming: Bool
     @State private var draftName = ""
     @FocusState private var nameFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -50,7 +52,7 @@ private struct SavedPresetsRow: View {
                 Button("Save", action: commitSave)
                     .nativeGlassButton(prominent: true)
                     .controlSize(.small)
-                    .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(nameToSave == nil)
                 Button(action: cancelSave) {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
@@ -110,10 +112,15 @@ private struct SavedPresetsRow: View {
         }
     }
 
-    private func commitSave() {
+    /// Nil while there is nothing to save, as when the fans can't be read for a moment: the draft stays.
+    private var nameToSave: String? {
         let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        model.saveCurrentAsPreset(named: trimmed)
+        return trimmed.isEmpty || !model.canSaveCurrentAsPreset ? nil : trimmed
+    }
+
+    private func commitSave() {
+        guard let nameToSave else { return }
+        model.saveCurrentAsPreset(named: nameToSave)
         draftName = ""
         withAnimation(reduceMotion ? nil : Motion.control) {
             isNaming = false

@@ -72,9 +72,11 @@ private struct LinkFansPill: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(linked ? Color.white : Color.primary)
                 Spacer(minLength: 4)
-                Text(linked ? "Synced" : "Independent")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(linked ? Color.white.opacity(0.85) : Color.secondary)
+                if !linked {
+                    Text("Independent")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Color.secondary)
+                }
             }
             .padding(.horizontal, 14)
             .frame(maxWidth: .infinity, minHeight: 32)
