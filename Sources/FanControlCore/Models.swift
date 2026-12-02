@@ -137,10 +137,13 @@ public struct HelperState: Sendable, Equatable, Codable {
     /// The last time this helper took the fans back on its own, if it has. Its own housekeeping
     /// (starting, stopping, the app's connection closing) is no such decision and never shows here.
     public var lastAutomaticRevert: AutomaticRevert?
+    /// True while the helper is still trying to confirm automatic control. Older helpers omit it.
+    public var automaticRecoveryPending: Bool?
 
     public init(
         helperVersion: String, protocolVersion: Int, forcedTargets: [Int: Int],
-        thermalFailsafeActive: Bool, hottestCelsius: Double?, lastAutomaticRevert: AutomaticRevert? = nil
+        thermalFailsafeActive: Bool, hottestCelsius: Double?, lastAutomaticRevert: AutomaticRevert? = nil,
+        automaticRecoveryPending: Bool? = nil
     ) {
         self.helperVersion = helperVersion
         self.protocolVersion = protocolVersion
@@ -148,6 +151,7 @@ public struct HelperState: Sendable, Equatable, Codable {
         self.thermalFailsafeActive = thermalFailsafeActive
         self.hottestCelsius = hottestCelsius
         self.lastAutomaticRevert = lastAutomaticRevert
+        self.automaticRecoveryPending = automaticRecoveryPending
     }
 }
 

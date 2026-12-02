@@ -87,6 +87,7 @@ final class CoreContractTests: XCTestCase {
         XCTAssertEqual(decoded.helperVersion, "1.0.3")
         XCTAssertEqual(decoded.protocolVersion, 1)
         XCTAssertNil(decoded.lastAutomaticRevert)
+        XCTAssertNil(decoded.automaticRecoveryPending)
 
         /// What version 1.0.3 of the app decodes.
         struct ReleasedState: Decodable {
@@ -100,6 +101,7 @@ final class CoreContractTests: XCTestCase {
         var current = decoded
         current.protocolVersion = FanControlIdentifiers.helperProtocolVersion
         current.lastAutomaticRevert = AutomaticRevert(cause: .hardware, reason: "x")
+        current.automaticRecoveryPending = true
         let data = try JSONEncoder().encode(current)
         XCTAssertEqual(try JSONDecoder().decode(HelperState.self, from: data), current)
         XCTAssertNotEqual(try JSONDecoder().decode(ReleasedState.self, from: data).protocolVersion, 1)

@@ -1,0 +1,148 @@
+import XCTest
+import FanControlCore
+@testable import FanControlUI
+
+@MainActor
+final class IdleControlTests: XCTestCase {
+    func testAppDoesNotClaimAutoWhileStartupHandBackIsPending() async {
+        let mac = SimulatedMac(seed: 9064)
+        let ran = await MainThreadJobs.run(delaying: { _ in false }) {
+            let previous = SimulatedControl(mac: mac)
+            Task { _ = try? await previous.setTarget(fanIndex: 0, rpm: 3200, lastSeenRevertID: nil) }
+            await mac.time.advance(2) {}
+            XCTAssertEqual(mac.hardware.manual, [0: 3200])
+            mac.crashHelper()
+            mac.hardware.faults.refusesAuto = true
+
+            let control = SimulatedControl(mac: mac)
+            let model = makeModel(mac, control)
+            Task { await model.start(); model.stopPolling() }
+            await mac.time.advance(1) {}
+            XCTAssertTrue(model.controlAvailable)
+            XCTAssertEqual(mac.hardware.manual, [0: 3200])
+            XCTAssertEqual(model.fans.map { model.status(for: $0) }, [.manual, .automatic])
+            XCTAssertNil(model.activePreset)
+            XCTAssertTrue(model.anyFanForced)
+            XCTAssertTrue(model.menuBarStatus.manual)
+
+            mac.hardware.faults.refusesAuto = false
+            // The helper retries without a user action. The next poll reflects the hand-back.
+            await mac.time.advance(5) {}
+            Task { await model.refresh() }
+            await mac.time.advance(1) {}
+            XCTAssertTrue(mac.hardware.manual.isEmpty)
+            XCTAssertEqual(model.fans.map { model.status(for: $0) }, [.automatic, .automatic])
+            XCTAssertEqual(model.activePreset, .auto)
+            XCTAssertFalse(model.anyFanForced)
+            XCTAssertFalse(model.menuBarStatus.manual)
+        }
+        XCTAssertTrue(ran)
+    }
+
+    func testConfirmedWritesTakePrecedenceOverAnOlderFanRead() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3200, for: 0, isFinal: true)
+        await h.settle()
+        // The helper has taken the fan, but the read still shows its old Auto mode.
+        XCTAssertFalse(h.model.fans[0].isForced)
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .holding(rpm: 3200))
+        XCTAssertTrue(h.model.menuBarStatus.manual)
+
+        h.fans.fans = [FanReading(index: 0, name: "Left Fan", currentRPM: 3200, minRPM: 1200,
+                                  maxRPM: 5779, targetRPM: 3200, isForced: true), FakeFans.standard[1]]
+        await h.poll()
+        h.model.applyPreset(.auto)
+        await h.settle()
+        // The helper has given the fan back, but the read still shows its old manual mode.
+        XCTAssertTrue(h.model.fans[0].isForced)
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .automatic)
+        XCTAssertEqual(h.model.activePreset, .auto)
+        XCTAssertFalse(h.model.menuBarStatus.manual)
+    }
+
+    func testFinishedRefusalLeavesNoIdleHelperWork() async {
+        let mac = SimulatedMac(seed: 9067)
+        let ran = await MainThreadJobs.run(delaying: { _ in false }) {
+            let control = SimulatedControl(mac: mac)
+            let model = makeModel(mac, control)
+            model.setPanelOpen(true)
+            Task { await model.start(); model.stopPolling() }
+            await mac.time.advance(2) {}
+            mac.hardware.faults.rangesFail = true
+            model.setCustomSpeed(3450, for: 0, isFinal: true)
+            await mac.time.advance(1) {}
+            XCTAssertEqual(model.status(for: model.fans[0]), .notApplied)
+            XCTAssertTrue(mac.hardware.manual.isEmpty)
+
+            let previousHelper = mac.helper
+            model.setPanelOpen(false)
+            XCTAssertEqual(model.pollInterval, model.config.idleInterval)
+            await mac.time.advance(5) {}
+            XCTAssertFalse(previousHelper?.isRunning ?? true, "the idle helper should exit after the refusal")
+
+            // The new helper would accept the speed. Opening the panel only asks for readings.
+            mac.hardware.faults.rangesFail = false
+            model.setPanelOpen(true)
+            model.stopPolling()
+            await mac.time.advance(1) {}
+            XCTAssertTrue(model.controlAvailable)
+            XCTAssertTrue(mac.helper?.isRunning == true && mac.helper !== previousHelper)
+            XCTAssertEqual(model.status(for: model.fans[0]), .notApplied)
+            XCTAssertTrue(mac.hardware.manual.isEmpty)
+
+            model.setCustomSpeed(3450, for: 0, isFinal: true)
+            await mac.time.advance(1) {}
+            XCTAssertEqual(mac.hardware.manual, [0: 3450])
+            control.die()
+            await mac.time.advance(3) {}
+        }
+        XCTAssertTrue(ran)
+    }
+
+    func testRefusalSurvivesAnIdleReconnectThatInitiallyCannotReachTheHelper() async {
+        let h = Harness()
+        await h.start()
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+
+        h.control.nextTargetError = .rejected("The range is unreadable.")
+        h.model.setCustomSpeed(3450, for: 0, isFinal: true)
+        await h.settle()
+        h.control.clearCalls()
+        h.model.setPanelOpen(false)
+        await waitUntil { h.control.disconnectCount > 0 }
+        XCTAssertGreaterThan(h.control.disconnectCount, 0)
+
+        h.control.installed = false
+        h.control.statusOverride = .unreachable(reason: "The helper has not started yet.")
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertFalse(h.model.controlAvailable)
+
+        h.control.installed = true
+        h.control.statusOverride = nil
+        await h.poll()
+        XCTAssertTrue(h.model.controlAvailable)
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .notApplied)
+
+        // Losing the helper again while still connected is a reason to retry.
+        h.control.installed = false
+        h.control.statusOverride = .unreachable(reason: "The connection was lost.")
+        await h.poll()
+        h.control.installed = true
+        h.control.statusOverride = nil
+        await h.poll()
+        XCTAssertEqual(h.control.forced[0], 3450)
+    }
+
+    private func makeModel(_ mac: SimulatedMac, _ control: SimulatedControl) -> AppModel {
+        var config = ModelConfiguration()
+        config.beginActivity = { {} }
+        return AppModel(services: AppServices(fans: mac.hardware, temperatures: mac.hardware, control: control),
+                        store: InMemoryPreferenceStore(), loginItem: FakeLoginItem(), configuration: config)
+    }
+}

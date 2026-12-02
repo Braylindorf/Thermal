@@ -187,7 +187,15 @@ public final class AppModel {
             updateActivity()
         }
     }
-    public private(set) var helperState: HelperState?
+    public private(set) var helperState: HelperState? {
+        didSet {
+            if helperState != nil { awaitingIdleReconnect = false }
+            if helperState?.automaticRecoveryPending != oldValue?.automaticRecoveryPending {
+                updateMenuBarStatus()
+                pollCadenceMayHaveChanged()
+            }
+        }
+    }
     /// What the helper is holding (fan index → applied RPM). The source of truth for "applied".
     public private(set) var forcedTargets: [Int: Int] = [:] {
         didSet {
@@ -222,7 +230,11 @@ public final class AppModel {
     /// something for that fan, or there is reason to think the answer is different now: the
     /// helper has come back, or the Mac has slept.
     public private(set) var failedFans: Set<Int> = [] {
-        didSet { if failedFans != oldValue { updateActivity() } }
+        didSet {
+            guard failedFans != oldValue else { return }
+            updateActivity()
+            pollCadenceMayHaveChanged()
+        }
     }
     /// Intent set aside when the helper took control back; offered for restore.
     public private(set) var suspendedIntent: [Int: FanMode]?
@@ -262,6 +274,8 @@ public final class AppModel {
     @ObservationIgnored private var started = false
     /// False until the helper's first answer in this session.
     @ObservationIgnored private var hasHeardFromHelper = false
+    /// We let the helper exit on purpose. Its next start doesn't make a refused speed worth retrying.
+    @ObservationIgnored private var awaitingIdleReconnect = false
     /// A poll is reading fans and temperatures. The helper call has its own single flight.
     @ObservationIgnored private var isRefreshing = false
     /// The helper call (state or status) now running, shared by every poll that overlaps it,
@@ -388,12 +402,24 @@ public final class AppModel {
 
     /// True when any fan is under manual control right now.
     public var anyFanForced: Bool {
-        if controlAvailable { return !forcedTargets.isEmpty }
+        if controlAvailable {
+            return !forcedTargets.isEmpty || fans.contains(where: isRecoveringFan)
+        }
         return fans.contains { $0.isForced }
+    }
+
+    private func isRecoveringFan(_ fan: FanReading) -> Bool {
+        // A fan read may predate a successful hand-back. Use it with a live helper only
+        // when the helper itself says it hasn't confirmed Auto.
+        helperState?.automaticRecoveryPending == true && fan.isForced
     }
 
     var hasCustomIntent: Bool { intent.values.contains { $0.isCustom } }
     public var hasSensorBasedIntent: Bool { intent.values.contains { $0.isSensorBased } }
+
+    private func wantsSpeed(for index: Int) -> Bool {
+        mode(for: index).isCustom && !failedFans.contains(index)
+    }
 
     public static let maxSavedPresets = 4
 
@@ -419,7 +445,7 @@ public final class AppModel {
     private func isInEffect(_ fan: FanReading) -> Bool {
         let held = forcedTargets[fan.index]
         switch mode(for: fan.index) {
-        case .auto: return held == nil
+        case .auto: return held == nil && !isRecoveringFan(fan)
         case .custom(let rpm): return held != nil && held == fan.clampedRPM(Double(rpm))
         case .sensorBased: return !failedFans.contains(fan.index) && (held != nil || isWaitingForReading(fan.index))
         }
@@ -453,6 +479,7 @@ public final class AppModel {
             return mode.isCustom ? .notApplied : idleStatus(for: fan)
         }
         let applied = appliedRPM(for: fan.index)
+        if applied == nil && isRecoveringFan(fan) { return .manual }
         switch mode {
         case .auto:
             // A hand-back that failed: the fan stays held until one succeeds.
@@ -494,12 +521,8 @@ public final class AppModel {
     public var activePreset: FanPreset? {
         guard !fans.isEmpty else { return nil }
         if hasSensorBasedIntent { return nil }
-        if controlAvailable {
-            if forcedTargets.isEmpty { return .auto }
-        } else {
-            return fans.contains(where: \.isForced) ? nil : .auto
-        }
-        guard fans.allSatisfy(\.hasValidRange) else { return nil }
+        if !anyFanForced { return .auto }
+        guard controlAvailable, fans.allSatisfy(\.hasValidRange) else { return nil }
         if fans.allSatisfy({ forcedTargets[$0.index] == $0.ratedLowerRPM }) { return .silent }
         if fans.allSatisfy({ forcedTargets[$0.index] == $0.ratedUpperRPM }) { return .fullBlast }
         return nil
@@ -519,7 +542,7 @@ public final class AppModel {
     }
 
     public var pollInterval: TimeInterval {
-        let needsHeartbeat = anyFanForced || latestFans.contains { mode(for: $0.index).isCustom } || isSending
+        let needsHeartbeat = anyFanForced || latestFans.contains { wantsSpeed(for: $0.index) } || isSending
         let showsReadout = isFanless ? settings.readout.showsTemperature : (settings.readout != .iconOnly)
         var interval: TimeInterval
         if isPanelOpen {
@@ -551,7 +574,7 @@ public final class AppModel {
         guard !isAsleep, !isQuitting else { return false }
         return !forcedTargets.isEmpty
             || (controlAvailable && latestFans.contains {
-                mode(for: $0.index).isCustom && !failedFans.contains($0.index) && !isWaitingForReading($0.index)
+                wantsSpeed(for: $0.index) && !isWaitingForReading($0.index)
             })
     }
 
@@ -686,7 +709,7 @@ public final class AppModel {
 
     private func updateMenuBarStatus() {
         updateShownTemperature()
-        let manual = isFanless ? false : (controlAvailable ? !forcedTargets.isEmpty : latestFans.contains { $0.isForced })
+        let manual = !isFanless && anyFanForced
         var parts: [String] = []
         var spoken = [isFanless ? "Passively cooled Mac" : (manual ? "Fans under manual control" : "Fans on automatic")]
         if settings.readout.showsTemperature {
@@ -774,7 +797,8 @@ public final class AppModel {
             && forcedTargets.isEmpty
             // Also one that a helper which crashed has left behind: the next one returns it.
             && !latestFans.contains { $0.isForced }
-            && !latestFans.contains { mode(for: $0.index).isCustom && !isWaitingForReading($0.index) }
+            && helperState?.automaticRecoveryPending != true
+            && !latestFans.contains { wantsSpeed(for: $0.index) && !isWaitingForReading($0.index) }
             && !isSending
             && helperRefreshTask == nil
             // It forgets a revert when it exits. Without the fans, this one couldn't be acted on yet.
@@ -788,6 +812,7 @@ public final class AppModel {
         Task {
             // Something may have needed the helper between asking and getting here.
             guard helperCanSleep else { return }
+            if controlAvailable { awaitingIdleReconnect = true }
             await services.control.disconnectIfIdle()
         }
     }
@@ -994,7 +1019,7 @@ public final class AppModel {
     private func apply(_ status: HelperStatus, generationAtStart: Int, choicesBefore revision: Int) {
         guard !isRemovingHelper else { return }
         if case .ready(let state) = status {
-            if !controlAvailable { failedFans = [] }
+            if !controlAvailable && !awaitingIdleReconnect { failedFans = [] }
             helperStatus = status
             handle(state, generationAtStart: generationAtStart, choicesBefore: revision)
             return
@@ -1008,6 +1033,7 @@ public final class AppModel {
         // What an unreachable helper last held is still remembered: if it comes back without it,
         // that is a loss like any other.
         if case .unreachable = status { return }
+        awaitingIdleReconnect = false
         forcedTargets = [:]
         if case .failsafe = notice { notice = nil }
     }

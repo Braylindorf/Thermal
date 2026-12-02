@@ -112,7 +112,7 @@ package final class FanController {
                            protocolVersion: FanControlIdentifiers.helperProtocolVersion,
                            forcedTargets: confirmed, thermalFailsafeActive: thermalFailsafe,
                            hottestCelsius: (unansweredHotSensor ?? hottest)?.celsius,
-                           lastAutomaticRevert: lastRevert)
+                           lastAutomaticRevert: lastRevert, automaticRecoveryPending: cleanupPending)
     }
 
     /// `lastSeenRevertID` is the last revert the client has acted on. It is checked again after
