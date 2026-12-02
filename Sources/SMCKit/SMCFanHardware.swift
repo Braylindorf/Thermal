@@ -4,7 +4,6 @@ import FanControlCore
 // Callers serialize transactions on this hardware interface. SMCConnection
 // separately serializes individual IOKit read and write requests.
 package final class SMCFanHardware {
-    private let reader: any SMCReading
     private let enumerateKeys: ([Int]?) -> (keys: [String], missing: [Int])?
     private let keyDataType: (String) throws -> String?
     private let readRegister: (String) throws -> SMCValue?
@@ -29,12 +28,11 @@ package final class SMCFanHardware {
     private static let dormantRecheckInterval = 15
     private static let enumerationRetryInterval = 15
 
-    init(reader: any SMCReading, enumerateKeys: @escaping ([Int]?) -> (keys: [String], missing: [Int])?,
+    init(enumerateKeys: @escaping ([Int]?) -> (keys: [String], missing: [Int])?,
          keyDataType: @escaping (String) throws -> String?,
          readRegister: @escaping (String) throws -> SMCValue?,
          writeRegister: @escaping (SMCValue, [UInt8]) throws -> Void,
          pause: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) {
-        self.reader = reader
         self.enumerateKeys = enumerateKeys
         self.keyDataType = keyDataType
         self.readRegister = readRegister
@@ -43,27 +41,17 @@ package final class SMCFanHardware {
     }
 
     package func count() throws -> Int {
-        let count = try fanCount(read: readRegister)
-        // A fan under manual control disproves "no fans": one false miss on FNum must not let
-        // the helper leave it behind.
-        if count == 0 {
-            for key in Self.modeKeys(0) {
-                if let mode = try readRegister(key), Self.isByte(mode), !Self.automatic(mode) {
-                    throw FanControlError.hardwareUnavailable("The SMC reports no fans but one is under manual control.")
-                }
-            }
-        }
-        return count
+        try fanCount(read: readRegister)
     }
 
     package func ratedRange(_ index: Int) throws -> (min: Double, max: Double) {
-        try (requiredNumber(reader, "F\(index)Mn"), requiredNumber(reader, "F\(index)Mx"))
+        try (requiredNumber("F\(index)Mn", read: readRegister), requiredNumber("F\(index)Mx", read: readRegister))
     }
 
     package func manualTarget(_ index: Int) throws -> Int? {
         let mode = try mode(index)
         if Self.automatic(mode) { return nil }
-        let target = try requiredNumber(reader, "F\(index)Tg")
+        let target = try requiredNumber("F\(index)Tg", read: readRegister)
         guard target >= 0, target <= FanSafetyLimits.implausibleMaxRPM,
               let rpm = Int(exactly: target.rounded()) else {
             throw FanControlError.hardwareUnavailable("Fan \(index + 1) has an unreadable manual target.")
@@ -162,7 +150,7 @@ package final class SMCFanHardware {
         for key in temperatureKeys {
             let isDormant = dormantTemperatureKeys.contains(key)
             if isDormant && !includeDormant { continue }
-            if let temperature = reader.readValue(key)?.doubleValue,
+            if let temperature = (try? readRegister(key))?.doubleValue,
                FanSafetyLimits.isPlausibleCelsius(temperature) {
                 implausibleStreak[key] = 0
                 if isDormant { dormantTemperatureKeys.remove(key) }
@@ -222,16 +210,12 @@ package final class SMCFanHardware {
     }
 
     private func mode(_ index: Int) throws -> SMCValue {
-        let keys = Self.modeKeys(index)
-        guard let register = try readRegister(keys[0]) ?? readRegister(keys[1]) ?? readRegister(keys[2]),
+        let primary = "F\(index)Md"
+        guard let register = try readRegister(primary) ?? readRegister("F\(index)md") ?? readRegister("f\(index)md"),
               Self.isByte(register), [0, 1, 2, 3].contains(register.bytes[0]) else {
-            throw FanControlError.hardwareUnavailable("Missing or unsupported SMC mode register \(keys[0])/\(keys[1]).")
+            throw FanControlError.hardwareUnavailable("Missing or unsupported SMC mode register \(primary).")
         }
         return register
-    }
-
-    private static func modeKeys(_ index: Int) -> [String] {
-        ["F\(index)Md", "F\(index)md", "f\(index)md"]
     }
 
     private func unlockRegister() throws -> SMCValue? {

@@ -36,7 +36,7 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(smc.values["Ftst"]?.bytes, [0])
     }
 
-    func testOneFalseNotFoundNeverPassesForACompletedRecovery() throws {
+    func testUnreadableRecoveryRegistersKeepCleanupPending() throws {
         // Reading Ftst while clearing it.
         let unlocked = SimulatedSMC(hasUnlock: true)
         unlocked.values["F0Md"]?.bytes = [3]
@@ -47,25 +47,83 @@ final class RecoveryTests: XCTestCase {
         controller.start()
         _ = try controller.setTarget(0, rpm: 1200)
         XCTAssertEqual(unlocked.values["Ftst"]?.bytes, [1])
-        unlocked.failOnce(.read, "Ftst", (KERN_SUCCESS, 0x84))
+        unlocked.failNext(.read, "Ftst", (KERN_SUCCESS, 0x84), times: 2)
         controller.disconnected()
         XCTAssertFalse(controller.canExit)
         controller.tick()
         XCTAssertTrue(controller.canExit)
         XCTAssertEqual(unlocked.values["Ftst"]?.bytes, [0])
 
-        // Looking up, or reading, FNum at startup with a fan left manual by a crash.
-        for command in [SimulatedSMC.Command.keyInfo, .read] {
-            for answer in [(KERN_SUCCESS, UInt8(0x84)), (kIOReturnNotFound, 0)] {
-                let leftover = SimulatedSMC(hasUnlock: false)
-                leftover.values["F0Md"]?.bytes = [1]
-                leftover.failOnce(command, "FNum", answer)
-                controller = leftover.controller()
+        // Metadata confirmed FNum exists, so a value read failure is inconclusive.
+        for answer in SimulatedSMC.notFoundAnswers {
+            let leftover = SimulatedSMC(hasUnlock: false)
+            leftover.values["F0Md"]?.bytes = [1]
+            leftover.failNext(.read, "FNum", answer, times: 2)
+            controller = leftover.controller()
+            controller.start()
+            XCTAssertFalse(controller.canExit)
+            controller.tick()
+            XCTAssertTrue(controller.canExit)
+            XCTAssertEqual(leftover.values["F0Md"]?.bytes, [0])
+        }
+    }
+
+    func testStartupFindsSecondManualFanAfterTransientMissingFanCount() {
+        for answer in SimulatedSMC.notFoundAnswers {
+            let smc = SimulatedSMC(hasUnlock: false, fans: 2)
+            smc.values["F1Md"]?.bytes = [1]
+            smc.failNext(.keyInfo, "FNum", answer)
+            let controller = smc.controller()
+            controller.start()
+            controller.tick()
+            XCTAssertTrue(controller.canExit)
+            XCTAssertEqual(smc.values["F1Md"]?.bytes, [0])
+        }
+    }
+
+    func testStartupRecoversManualFanAfterModeMetadataMiss() {
+        for answer in SimulatedSMC.notFoundAnswers {
+            for key in ["F9Md", "F9md", "f9md"] {
+                for misses in 1...2 {
+                    let smc = SimulatedSMC(hasUnlock: false, fans: 10)
+                    smc.values["F9Md"] = nil
+                    smc.values[key] = ("ui8 ", [1])
+                    smc.failNext(.keyInfo, key, answer, times: misses)
+                    let controller = smc.controller()
+                    controller.start()
+                    XCTAssertEqual(controller.canExit, misses == 1, key)
+                    controller.tick()
+                    XCTAssertTrue(controller.canExit, key)
+                    XCTAssertEqual(smc.values[key]?.bytes, [0], key)
+                }
+            }
+        }
+    }
+
+    func testStartupClearsUnlockAfterTransientMissingMetadata() {
+        for answer in SimulatedSMC.notFoundAnswers {
+            let smc = SimulatedSMC(hasUnlock: true)
+            smc.values["Ftst"]?.bytes = [1]
+            smc.failNext(.keyInfo, "Ftst", answer)
+            let controller = smc.controller()
+            controller.start()
+            controller.tick()
+            XCTAssertTrue(controller.canExit)
+            XCTAssertEqual(smc.values["Ftst"]?.bytes, [0])
+        }
+    }
+
+    func testTransientMissingHotSensorCannotAllowBelowMaximumSpeed() {
+        for answer in SimulatedSMC.notFoundAnswers {
+            for command in [SimulatedSMC.Command.keyInfo, .read, .index] {
+                let smc = SimulatedSMC(hasUnlock: false)
+                smc.values["Tp02"]?.bytes = SimulatedSMC.float(104)
+                smc.failNext(command, "Tp02", answer)
+                let controller = smc.controller()
                 controller.start()
-                XCTAssertFalse(controller.canExit)
-                controller.tick()
-                XCTAssertTrue(controller.canExit)
-                XCTAssertEqual(leftover.values["F0Md"]?.bytes, [0])
+                XCTAssertThrowsError(try controller.setTarget(0, rpm: 1200), "\(command)")
+                XCTAssertTrue(controller.state().thermalFailsafeActive, "\(command)")
+                XCTAssertTrue(smc.writes.isEmpty, "\(command)")
             }
         }
     }
@@ -79,10 +137,10 @@ final class RecoveryTests: XCTestCase {
         XCTAssertTrue(smc.writes.isEmpty)
     }
 
-    func testListedSensorWhoseLookupMissesOnceIsStillWatched() {
+    func testListedSensorWhoseLookupKeepsMissingIsCheckedOnTheNextScan() {
         let smc = SimulatedSMC(hasUnlock: false)
         smc.values["Tp02"]?.bytes = SimulatedSMC.float(110)
-        smc.failOnce(.keyInfo, "Tp02", (KERN_SUCCESS, 0x84))
+        smc.failNext(.keyInfo, "Tp02", (KERN_SUCCESS, 0x84), times: 2)
         let hardware = smc.connection().fanHardware()
         XCTAssertEqual(hardware.hottestTemperature()?.celsius, 60)
         XCTAssertEqual(hardware.hottestTemperature()?.celsius, 110)
@@ -154,6 +212,7 @@ final class RecoveryTests: XCTestCase {
 private final class SimulatedSMC: @unchecked Sendable {
     enum Command: UInt8 { case read = 5, write = 6, index = 8, keyInfo = 9 }
     typealias Answer = (status: kern_return_t, firmware: UInt8)
+    static let notFoundAnswers: [Answer] = [(KERN_SUCCESS, 0x84), (kIOReturnNotFound, 0)]
 
     var values: [String: (type: String, bytes: [UInt8])] = [:]
     var writes: [String] = []
@@ -185,11 +244,11 @@ private final class SimulatedSMC: @unchecked Sendable {
         (0..<4).map { UInt8(truncatingIfNeeded: value.bitPattern >> (8 * $0)) }
     }
 
-    func failOnce(_ command: Command, _ key: String, _ answer: Answer) {
-        var pending = true
+    func failNext(_ command: Command, _ key: String, _ answer: Answer, times: Int = 1) {
+        var remaining = times
         failure = { requested, name in
-            guard pending, requested == command, name == key else { return nil }
-            pending = false
+            guard remaining > 0, requested == command, name == key else { return nil }
+            remaining -= 1
             return answer
         }
     }
@@ -201,14 +260,21 @@ private final class SimulatedSMC: @unchecked Sendable {
     func connection() -> SMCConnection {
         SMCConnection { input, output, _ in
             guard let command = Command(rawValue: input[42]) else { return kIOReturnUnsupported }
+            let key: String
             if command == .index {
-                for (offset, byte) in self.table[Int(input[44])].utf8.reversed().enumerated() { output[offset] = byte }
-                return KERN_SUCCESS
+                let index = (0..<4).reduce(0) { $0 | (Int(input[44 + $1]) << (8 * $1)) }
+                guard self.table.indices.contains(index) else { return kIOReturnBadArgument }
+                key = self.table[index]
+            } else {
+                key = String(decoding: input.prefix(4).reversed(), as: UTF8.self)
             }
-            let key = String(decoding: input.prefix(4).reversed(), as: UTF8.self)
             if let answer = self.failure(command, key) {
                 output[40] = answer.firmware
                 return answer.status
+            }
+            if command == .index {
+                for (offset, byte) in key.utf8.reversed().enumerated() { output[offset] = byte }
+                return KERN_SUCCESS
             }
             guard let (type, bytes) = self.values[key] else {
                 output[40] = 0x84

@@ -537,7 +537,7 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
     }
 
     func hardware() -> SMCFanHardware {
-        SMCFanHardware(reader: self, enumerateKeys: { _ in (self.allKeys(), []) },
+        SMCFanHardware(enumerateKeys: { _ in (self.allKeys(), []) },
                        keyDataType: keyDataType, readRegister: readValue, writeRegister: { original, bytes in
             let value = SMCValue(key: original.key, dataType: original.dataType, bytes: bytes)
             self.events.append("\(original.key)=\(Int(value.doubleValue!))")

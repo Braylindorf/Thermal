@@ -18,9 +18,9 @@ public struct SMCFanMonitor: FanMonitoring {
         var legacyMask: Int?
         return try (0..<count).map { index in
             let prefix = "F\(index)"
-            let current = try requiredNumber(reader, prefix + "Ac")
-            let minimum = try requiredNumber(reader, prefix + "Mn")
-            let maximum = try requiredNumber(reader, prefix + "Mx")
+            let current = try requiredNumber(prefix + "Ac", read: reader.readValue)
+            let minimum = try requiredNumber(prefix + "Mn", read: reader.readValue)
+            let maximum = try requiredNumber(prefix + "Mx", read: reader.readValue)
             let mode = modeRegister(reader, index)?.doubleValue
             let isForced: Bool
             if let mode {
@@ -109,8 +109,8 @@ func fanCount(read: (String) throws -> SMCValue?) throws -> Int {
     return count
 }
 
-func requiredNumber(_ reader: any SMCReading, _ key: String) throws -> Double {
-    guard let number = reader.readValue(key)?.doubleValue else {
+func requiredNumber(_ key: String, read: (String) throws -> SMCValue?) throws -> Double {
+    guard let number = try read(key)?.doubleValue else {
         throw FanControlError.hardwareUnavailable("Missing or unreadable SMC key \(key).")
     }
     return number

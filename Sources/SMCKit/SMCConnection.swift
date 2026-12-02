@@ -10,9 +10,12 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
         case missing
     }
 
-    /// Keys whose absence means "no fans", "nothing to recover" or "no sensors". One false
-    /// "not found" must not settle that, so their absence is never remembered.
-    private static let pivotalKeys: Set<String> = ["FNum", "Ftst", "#KEY"]
+    private enum MissingKeyPolicy {
+        case cached, recheck, confirm
+    }
+
+    /// Read-only discovery rechecks these keys if a previous poll hasn't found them.
+    private static let discoveryKeys: Set<String> = ["FNum", "Ftst", "#KEY"]
 
     private let connection: io_connect_t
     private let exchange: Exchange
@@ -48,24 +51,17 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
     }
 
     public func readValue(_ key: String) -> SMCValue? {
-        try? readRegister(key)
+        try? readRegister(key, policy: Self.discoveryKeys.contains(key) ? .recheck : .cached)
     }
 
-    private func readRegister(_ key: String) throws -> SMCValue? {
+    private func readRegister(_ key: String, policy: MissingKeyPolicy) throws -> SMCValue? {
         try lock.withLock {
             guard let code = Self.fourCC(key),
-                  case let .available(size, dataType) =
-                    try keyInfo(code, key, recheckingMissing: Self.pivotalKeys.contains(key)) else { return nil }
-            do {
-                let value = try request(.read, key: code, size: size)
-                return SMCValue(key: key, dataType: dataType,
-                                bytes: Array(value[Offset.bytes..<(Offset.bytes + Int(size))]))
-            // Only missing metadata can establish that a pivotal key is absent. If a known
-            // one fails to read, the helper must treat its value as unknown.
-            } catch SMCIOError.firmware(0x84) where !Self.pivotalKeys.contains(key),
-                    SMCIOError.transport(kIOReturnNotFound) where !Self.pivotalKeys.contains(key) {
-                return nil
-            }
+                  case let .available(size, dataType) = try keyInfo(code, key, policy: policy) else { return nil }
+            // Once metadata confirms a key exists, a failed value read leaves its state unknown.
+            let value = try lookup(.read, key: code, size: size, policy: policy)
+            return SMCValue(key: key, dataType: dataType,
+                            bytes: Array(value[Offset.bytes..<(Offset.bytes + Int(size))]))
         }
     }
 
@@ -73,23 +69,23 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
     private func keyDataType(_ key: String) throws -> String? {
         try lock.withLock {
             guard let code = Self.fourCC(key),
-                  case let .available(_, dataType) = try keyInfo(code, key, recheckingMissing: true) else { return nil }
+                  case let .available(_, dataType) = try keyInfo(code, key, policy: .confirm) else { return nil }
             return dataType
         }
     }
 
-    /// The key table and its metadata are stable for this connection. Call with the lock held.
-    private func keyInfo(_ code: UInt32, _ key: String, recheckingMissing: Bool) throws -> KeyInfo {
+    /// Cache available metadata for the connection. Call with the lock held.
+    private func keyInfo(_ code: UInt32, _ key: String, policy: MissingKeyPolicy) throws -> KeyInfo {
         switch keyInfoCache[code] {
         case .available(let size, let dataType)?: return .available(size: size, dataType: dataType)
-        case .missing? where !recheckingMissing: return .missing
+        case .missing? where policy == .cached: return .missing
         default: break
         }
         let info: [UInt8]
         do {
-            info = try request(.keyInfo, key: code)
+            info = try lookup(.keyInfo, key: code, policy: policy)
         } catch SMCIOError.firmware(0x84), SMCIOError.transport(kIOReturnNotFound) {
-            keyInfoCache[code] = .missing
+            if policy == .cached { keyInfoCache[code] = .missing }
             return .missing
         }
         let size = info.word(at: Offset.dataSize)
@@ -100,26 +96,28 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
     }
 
     package func fanHardware(pause: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) -> SMCFanHardware {
-        SMCFanHardware(reader: self, enumerateKeys: enumerateKeys, keyDataType: keyDataType, readRegister: readRegister,
+        SMCFanHardware(enumerateKeys: { self.enumerateKeys($0, policy: .confirm) },
+                       keyDataType: keyDataType, readRegister: { try self.readRegister($0, policy: .confirm) },
                        writeRegister: writeFanRegister, pause: pause)
     }
 
     public func allKeys() -> [String] {
-        enumerateKeys(nil)?.keys ?? []
+        enumerateKeys(nil, policy: .recheck)?.keys ?? []
     }
 
-    private func enumerateKeys(_ retryIndices: [Int]?) -> (keys: [String], missing: [Int])? {
-        if let retryIndices { return keys(at: retryIndices) }
-        guard let count = readValue("#KEY")?.doubleValue, (1...65_536).contains(count) else { return nil }
-        return keys(at: 0..<Int(count))
+    private func enumerateKeys(_ retryIndices: [Int]?, policy: MissingKeyPolicy) -> (keys: [String], missing: [Int])? {
+        if let retryIndices { return keys(at: retryIndices, policy: policy) }
+        guard let count = (try? readRegister("#KEY", policy: policy))?.doubleValue,
+              (1...65_536).contains(count) else { return nil }
+        return keys(at: 0..<Int(count), policy: policy)
     }
 
-    private func keys(at indices: some Sequence<Int>) -> (keys: [String], missing: [Int]) {
+    private func keys(at indices: some Sequence<Int>, policy: MissingKeyPolicy) -> (keys: [String], missing: [Int]) {
         lock.withLock {
             var keys: [String] = []
             var missing: [Int] = []
             for index in indices {
-                if let result = try? request(.index, data: UInt32(index)) {
+                if let result = try? lookup(.index, data: UInt32(index), policy: policy) {
                     keys.append(Self.string(result.word(at: Offset.key)))
                 } else {
                     missing.append(index)
@@ -156,6 +154,18 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
 
     private enum Command: UInt8 {
         case read = 5, write = 6, index = 8, keyInfo = 9
+    }
+
+    private func lookup(_ command: Command, key: UInt32 = 0, size: UInt32 = 0, data: UInt32 = 0,
+                        policy: MissingKeyPolicy) throws -> [UInt8] {
+        do {
+            return try request(command, key: key, size: size, data: data)
+        } catch SMCIOError.firmware(0x84) where policy == .confirm,
+                SMCIOError.transport(kIOReturnNotFound) where policy == .confirm {
+            // A single false miss could hide a manual fan, an unlocked SMC, or a hot sensor.
+            // Verify it with one immediate retry so absent keys don't introduce a wait.
+            return try request(command, key: key, size: size, data: data)
+        }
     }
 
     private func request(_ command: Command, key: UInt32 = 0, size: UInt32 = 0, data: UInt32 = 0,
