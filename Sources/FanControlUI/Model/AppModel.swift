@@ -177,8 +177,11 @@ public final class AppModel {
     @ObservationIgnored public private(set) var latestTemperatures: [TemperatureReading] = []
     /// False when `latestTemperatures` came from a well-known-only read.
     @ObservationIgnored private var latestTemperaturesAreComplete = false
-    /// False until a temperature read has finished, when having no readings means nothing yet.
+    /// False until a temperature read has finished since launch or wake, when having no readings
+    /// means nothing yet.
     @ObservationIgnored private var hasReadTemperatures = false
+    /// The same since launch only: across a sleep, the menu bar keeps what it shows.
+    @ObservationIgnored private var hasEverReadTemperatures = false
     /// nil until the first check completes.
     public private(set) var helperStatus: HelperStatus? {
         didSet {
@@ -675,7 +678,7 @@ public final class AppModel {
     var menuBarPreviewText: String? {
         var parts: [String] = []
         // Use examples until the first reads, then show exactly what the item shows.
-        if settings.readout.showsTemperature, !hasReadTemperatures, shownTemperature == nil {
+        if settings.readout.showsTemperature, !hasEverReadTemperatures {
             parts.append(Format.temperatureShort(58, unit: settings.unit))
         }
         if let text = menuBarText { parts.append(text) }
@@ -722,7 +725,7 @@ public final class AppModel {
                 let name = source == .hottest ? "hottest" : "\(source.title) temperature"
                 let unit = shown.unit == .celsius ? "Celsius" : "Fahrenheit"
                 spoken.append("\(name) \(shown.degrees) degrees \(unit)")
-            } else if hasReadTemperatures {
+            } else if hasEverReadTemperatures {
                 parts.append("—")
                 spoken.append("\(source.title) temperature unavailable")
             }
@@ -918,6 +921,7 @@ public final class AppModel {
             latestTemperatures = readings
             latestTemperaturesAreComplete = !wellKnownOnly
             hasReadTemperatures = true
+            hasEverReadTemperatures = true
             updateActivity()
             publishReadings(force: false)
         }
