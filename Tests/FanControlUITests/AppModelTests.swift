@@ -428,7 +428,7 @@ final class SafetyHandlingTests: XCTestCase {
         await h.settle()
 
         // The helper takes control back. The poll that first sees it is still waiting on the
-        // helper when a write for the other fan starts, so its snapshot can't be trusted.
+        // helper when a write for the other fan starts, so what it says is held can't be trusted.
         h.control.dropControl(reason: "The app stopped checking in for 30 seconds.")
         let answer = Gate(), write = Gate()
         h.control.stateGate = answer
@@ -450,7 +450,7 @@ final class SafetyHandlingTests: XCTestCase {
         XCTAssertFalse(h.control.targetCalls.contains { $0.fan == 0 }, "the reverted fan is not re-applied")
         XCTAssertEqual(h.model.mode(for: 0), .auto)
         XCTAssertEqual(h.model.suspendedIntent?[0], .custom(rpm: 3000))
-        XCTAssertTrue(h.control.forced.isEmpty, "the other fan is handed back too")
+        XCTAssertEqual(h.control.forced, [1: 2500], "chosen after the app had asked")
     }
 
     func testASpeedWaitingItsTurnIsNotSentOnceTheFailsafeTakesOver() async {

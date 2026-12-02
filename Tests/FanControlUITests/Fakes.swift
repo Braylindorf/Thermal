@@ -152,6 +152,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var _targetError: FanControlError?
     private var _targetErrors: [Int: FanControlError] = [:]
     private var _nextTargetError: FanControlError?
+    private var _nextStateError: FanControlError?
     private var _autoError: FanControlError?
     private var _statusGate: Gate?
     private var _stateGate: Gate?
@@ -178,6 +179,8 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     var targetErrors: [Int: FanControlError] { get { locked { _targetErrors } } set { locked { _targetErrors = newValue } } }
     /// Fails the next speed only.
     var nextTargetError: FanControlError? { get { locked { _nextTargetError } } set { locked { _nextTargetError = newValue } } }
+    /// Loses the next answer to a state read.
+    var nextStateError: FanControlError? { get { locked { _nextStateError } } set { locked { _nextStateError = newValue } } }
     var autoError: FanControlError? { get { locked { _autoError } } set { locked { _autoError = newValue } } }
     var statusGate: Gate? { get { locked { _statusGate } } set { locked { _statusGate = newValue } } }
     /// Holds each state read's answer, already made up, on its way back to the app.
@@ -231,6 +234,11 @@ final class FakeControl: FanControlService, @unchecked Sendable {
         guard installed else { throw FanControlError.helperNotInstalled }
         let answer = currentState
         await stateGate?.wait()
+        let error = locked {
+            defer { _nextStateError = nil }
+            return _nextStateError
+        }
+        if let error { throw error }
         return answer
     }
 

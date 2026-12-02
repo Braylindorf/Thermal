@@ -108,7 +108,6 @@ final class OverlappingControlTests: XCTestCase {
         let answer = Gate(), write = Gate()
         h.control.stateGate = answer
         h.control.writeGate = write
-        h.control.nextTargetError = .rejected("The SMC reclaimed control.")
         h.model.applyPreset(.silent)
         await waitUntil { write.waiting == 1 }
         h.control.dropControl(reason: "The SMC reclaimed control.", id: "preflight")

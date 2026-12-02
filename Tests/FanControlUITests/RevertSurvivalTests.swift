@@ -218,6 +218,156 @@ final class RevertSurvivalTests: XCTestCase {
         XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [:])
     }
 
+    // MARK: Which answer told of a revert
+
+    /// The answer to a poll is too old to say what is held once a write has overlapped it, but it
+    /// was the first to tell of the revert.
+    func testAChoiceMadeSinceThePollThatToldOfARevertStaysThoughItsWriteIsTurnedDown() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3250, for: 0, isFinal: true)
+        h.model.setCustomSpeed(3000, for: 1, isFinal: true)
+        await h.settle()
+        h.control.dropControl(reason: watchdogReason, id: "watchdog", cause: .clientWentQuiet)
+        let answer = Gate(), write = Gate()
+        h.control.stateGate = answer
+        h.control.writeGate = write
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { answer.waiting == 1 }
+        h.model.setCustomSpeed(3700, for: 0, isFinal: true)
+        await waitUntil { write.waiting == 1 }
+        answer.open()
+        await poll.value
+        XCTAssertEqual(h.model.mode(for: 0), .custom(rpm: 3700))
+        write.open()
+        await h.settle()
+
+        XCTAssertEqual(h.control.forced, [0: 3700])
+        XCTAssertEqual(h.model.suspendedIntent, [1: .custom(rpm: 3000)])
+        XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [0: .custom(rpm: 3700)])
+    }
+
+    /// Full speed gets past a thermal revert, so the helper can still hold it after turning down the
+    /// speed chosen next.
+    func testASpeedTurnedDownForARevertItOutlivesReplacesTheFullSpeedStillHeld() async {
+        let h = await holdingSilent()
+        h.control.dropControl(reason: thermalReason, id: "thermal", cause: .thermal)
+        let answer = Gate(), write = Gate()
+        h.control.stateGate = answer
+        h.control.writeGate = write
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { answer.waiting == 1 }
+        h.model.setCustomSpeed(5779, for: 0, isFinal: true)
+        await waitUntil { write.waiting == 1 }
+        answer.open()
+        await poll.value
+        h.model.setCustomSpeed(3700, for: 0, isFinal: true)
+        write.open()
+        await h.settle()
+
+        XCTAssertEqual(h.control.forced, [0: 3700])
+        XCTAssertEqual(h.model.mode(for: 0), .custom(rpm: 3700))
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [5779, 3700, 3700])
+    }
+
+    /// The poll was sent before the choice and the refused write after it. Whichever answer comes
+    /// first, the choice was made after the app had asked.
+    func testTheOrderOfTheAnswersThatTellOfARevertMakesNoDifference() async {
+        let h = await holdingSilent()
+        h.control.dropControl(reason: watchdogReason, id: "watchdog", cause: .clientWentQuiet)
+        let answer = Gate()
+        h.control.stateGate = answer
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { answer.waiting == 1 }
+        h.model.applyPreset(.fullBlast)
+        await waitUntil { h.model.pendingPreset == nil }
+        XCTAssertEqual(h.control.targetCalls.count, 1, "turned down, and waiting for the poll")
+        XCTAssertEqual(answer.waiting, 1)
+        answer.open()
+        await poll.value
+        await h.settle()
+
+        XCTAssertEqual(h.control.forced, [0: 5779, 1: 6241])
+        XCTAssertNil(h.model.suspendedIntent)
+    }
+
+    /// The helper forgets its reverts when it crashes. The app had already been told of this one.
+    func testARevertTheAppWasToldOfIsRespectedThoughTheHelperCrashesBeforeItSaysSoAgain() async {
+        let h = await holdingSilent()
+        h.control.dropControl(reason: watchdogReason, id: "watchdog", cause: .clientWentQuiet)
+        let answer = Gate(), write = Gate()
+        h.control.stateGate = answer
+        h.control.writeGate = write
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { answer.waiting == 1 }
+        h.model.setCustomSpeed(3700, for: 0, isFinal: true)
+        await waitUntil { write.waiting == 1 }
+        answer.open()
+        await poll.value
+        h.control.dropControl(reason: nil)
+        write.open()
+        await h.settle()
+
+        XCTAssertEqual(h.control.forced, [0: 3700])
+        XCTAssertEqual(h.model.suspendedIntent, [1: .custom(rpm: 1200)])
+        XCTAssertEqual(h.model.notice, .reverted(reason: watchdogReason))
+    }
+
+    /// A write that failed for another reason told of no revert, so the request that follows it
+    /// decides, whether the choice was made while the write was under way or after it.
+    func testAWriteThatFailedForAnotherReasonDoesNotSpareTheChoicesMadeSince() async {
+        for duringTheWrite in [true, false] {
+            let h = Harness()
+            await h.start()
+            h.model.setCustomSpeed(3250, for: 1, isFinal: true)
+            await h.settle()
+            // The request after the write has to wait for this one's answer.
+            let earlier = Gate(), write = Gate()
+            h.control.stateGate = earlier
+            let poll = Task { await h.model.refresh() }
+            await waitUntil { earlier.waiting == 1 }
+            h.control.writeGate = write
+            h.control.nextTargetError = .rejected("The range is unreadable.")
+            h.model.setCustomSpeed(3450, for: 0, isFinal: true)
+            await waitUntil { write.waiting == 1 }
+
+            let preset = SavedPreset(name: "Mixed", modes: [1: .custom(rpm: 3700)])
+            if duringTheWrite { h.model.applySavedPreset(preset) }
+            write.open()
+            await waitUntil { h.model.message?.text == "The range is unreadable." }
+            if !duringTheWrite { h.model.applySavedPreset(preset) }
+            h.control.dropControl(reason: "macOS took fan 1.", id: "reclaim", cause: .hardware)
+            earlier.open()
+            await poll.value
+            await h.settle()
+
+            XCTAssertEqual(h.model.suspendedIntent, [1: .custom(rpm: 3700)], "during the write: \(duringTheWrite)")
+            XCTAssertTrue(h.control.forced.isEmpty)
+        }
+    }
+
+    /// The first request got no answer, so it told of nothing. The app then asked again.
+    func testAChoiceMadeBeforeTheRequestThatWasAnsweredIsOver() async {
+        let turn = Gate()
+        let h = Harness { $0.holdThrottledSpeeds(at: turn) }
+        await h.start()
+        h.model.applyPreset(.silent)
+        await h.settle()
+        let lost = Gate()
+        h.control.stateGate = lost
+        h.control.nextStateError = .helperUnreachable("The request timed out.")
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { lost.waiting == 1 }
+        h.model.setCustomSpeed(3600, for: 0, isFinal: false) // waits its turn, so nothing overlaps the answer
+        h.control.dropControl(reason: watchdogReason, id: "watchdog", cause: .clientWentQuiet)
+        lost.open()
+        await poll.value
+        XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 3600), 1: .custom(rpm: 1200)])
+        turn.open()
+        await h.settle()
+        XCTAssertTrue(h.control.forced.isEmpty)
+    }
+
     func testAnUnreachableHelperWhoseTargetsCannotBeReadLeavesTheSpeedOpen() async {
         let h = await holdingSilent()
         h.fans.fans = [FanReading(index: 0, name: "Left Fan", currentRPM: 1200, minRPM: 1200, maxRPM: 5779,

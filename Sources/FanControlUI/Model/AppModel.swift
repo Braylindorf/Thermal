@@ -299,6 +299,12 @@ public final class AppModel {
     @ObservationIgnored private var loopInterval: TimeInterval?
     /// The last revert acted on. The helper takes no speed from an app that has missed one.
     @ObservationIgnored private var lastSeenRevertID: String?
+    /// A later revert the app has been told of but not acted on yet, and the last choice made before
+    /// it sent the first request whose answer told of it. A refused speed tells of one without
+    /// saying which, so it is nil until a snapshot does.
+    @ObservationIgnored private var unseenRevert: (revert: AutomaticRevert?, choicesBefore: Int)?
+    /// Fans whose last speed was refused for a revert. Those the revert leaves in force are sent again.
+    @ObservationIgnored private var turnedDownFans: Set<Int> = []
     /// Fans whose last speed got no answer. They wait for the helper to say what it holds.
     @ObservationIgnored private var unansweredFans: Set<Int> = []
     /// Fans whose hand-back to macOS failed since the last poll. The readings that follow leave
@@ -933,8 +939,7 @@ public final class AppModel {
         startOwedRefresh()
     }
 
-    /// After a write that failed, `write` is the last choice made before it was sent.
-    private func startHelperRefresh(after write: Int? = nil) -> Task<Void, Never> {
+    private func startHelperRefresh() -> Task<Void, Never> {
         helperRefreshOwed = false
         // A failed write reserves the next snapshot before waiting for the old call to finish.
         // Polls share the reservation, and the old call cannot clear it when it returns.
@@ -946,7 +951,7 @@ public final class AppModel {
             await previous?.value
             guard let self else { return }
             if power == powerGeneration, !isRemovingHelper {
-                await refreshHelper(after: write)
+                await refreshHelper()
             }
             guard generation == helperRefreshGeneration else { return }
             helperRefreshTask = nil
@@ -1001,14 +1006,19 @@ public final class AppModel {
         }
     }
 
-    private func refreshHelper(after write: Int?) async {
+    private func refreshHelper() async {
         guard !isAsleep else { return }
         let power = powerGeneration
-        let generation = controlGeneration
-        let revision = write ?? choiceRevision
-        if controlAvailable, let state = try? await services.control.state() {
-            handle(state, generationAtStart: generation, choicesBefore: revision)
-            return
+        var generation = controlGeneration
+        var revision = choiceRevision
+        if controlAvailable {
+            if let state = try? await services.control.state() {
+                handle(state, generationAtStart: generation, choicesBefore: revision)
+                return
+            }
+            // Nothing was learned from that, so this is a new request.
+            generation = controlGeneration
+            revision = choiceRevision
         }
         guard power == powerGeneration else { return }
         let status = await services.control.status()
@@ -1041,12 +1051,16 @@ public final class AppModel {
     /// Acts on what the helper reports: first on its having taken the fans back, then on whatever
     /// is left between the speeds it holds and the ones the user wants.
     ///
-    /// A revert takes the speeds chosen before the app asked what the helper answered with it.
-    /// `revision` is the last of those choices; what was chosen since stays in force. So does a
-    /// fan's full speed after a thermal revert, whenever it was chosen: nothing cools harder.
+    /// A revert takes the speeds chosen before the app sent the request whose answer told it of that
+    /// revert; what was chosen since stays in force. So does a fan's full speed after a thermal
+    /// revert, whenever it was chosen: nothing cools harder. `revision` is the last choice made
+    /// before the request that `state` answers.
     private func handle(_ state: HelperState, generationAtStart: Int, choicesBefore revision: Int) {
         guard !isAsleep, !isQuitting, !isRemovingHelper else { return }
         helperState = state
+        if hasHeardFromHelper, let revert = state.lastAutomaticRevert, revert.id != lastSeenRevertID {
+            noteRevert(revert, choicesBefore: revision)
+        }
         // A snapshot that overlaps a write may predate it. Another one follows every write.
         guard inFlight == nil, generationAtStart == controlGeneration else { return }
         // What the helper did before this session, it did to an earlier one's speeds.
@@ -1060,7 +1074,9 @@ public final class AppModel {
             return
         }
 
-        let revert = state.lastAutomaticRevert.flatMap { $0.id == lastSeenRevertID ? nil : $0 }
+        let revert = unseenRevert?.revert
+        let choicesEnded = unseenRevert?.choicesBefore ?? 0
+        unseenRevert = nil
         let wasLost = revert == nil && intent.contains { index, mode in
             mode.isCustom && forcedTargets[index] != nil && state.forcedTargets[index] == nil
         }
@@ -1070,7 +1086,7 @@ public final class AppModel {
         let stopped = intent.filter { index, mode in
             let isFull = isFullSpeed(mode, for: index)
             if state.thermalFailsafeActive && !isFull { return true }
-            guard let revert, latestChoiceByFan[index, default: 0] <= revision else { return false }
+            guard let revert, latestChoiceByFan[index, default: 0] <= choicesEnded else { return false }
             return !(isFull && revert.cause == .thermal)
         }
         if !stopped.isEmpty {
@@ -1083,7 +1099,19 @@ public final class AppModel {
         if wasLost { failedFans = [] }
         if wasLost || unansweredFans.contains(where: { mode(for: $0).isCustom }) { countLoss() }
         unansweredFans = []
-        applyIntent()
+        let turnedDown = turnedDownFans.subtracting(queue.compactMap(\.fan))
+        turnedDownFans = []
+        applyIntent(chosen: turnedDown)
+    }
+
+    /// The earliest request whose answer tells of a revert settles which choices it ends, even when the
+    /// app can't act on that answer. With nil it is the one already known, or else the next to be named.
+    private func noteRevert(_ revert: AutomaticRevert?, choicesBefore revision: Int) {
+        if let known = unseenRevert, known.revert == nil || revert == nil || known.revert?.id == revert?.id {
+            unseenRevert = (known.revert ?? revert, min(known.choicesBefore, revision))
+        } else {
+            unseenRevert = (revert, revision)
+        }
     }
 
     private func updateFailsafeNotice(_ state: HelperState) {
@@ -1137,7 +1165,7 @@ public final class AppModel {
     }
 
     /// Sends the helper what it needs to hold the speeds the user wants: those it lacks, and with
-    /// `chosen` the speeds just chosen for these fans, whatever it holds.
+    /// `chosen` the speeds it hasn't taken yet for these fans, whatever it holds.
     private func applyIntent(chosen: Set<Int> = []) {
         guard controlAvailable else { return }
         handBackUnwantedSpeeds()
@@ -1642,7 +1670,7 @@ public final class AppModel {
                     }
                 } else if !isAsleep && !isQuitting && !isRemovingHelper {
                     // A fresh snapshot must explain the failure before another target goes out.
-                    await startHelperRefresh(after: revision).value
+                    await startHelperRefresh().value
                 }
             }
             currentOp = nil
@@ -1698,8 +1726,13 @@ public final class AppModel {
             switch op {
             case .target(let fan, _, _):
                 switch error {
-                // The helper took the fans back first. The snapshot that follows says so, and why.
-                case FanControlError.revertNotSeen: return false
+                // The helper took the fans back first. The snapshot that follows says why.
+                case FanControlError.revertNotSeen:
+                    if !isAsleep && !isQuitting && !isRemovingHelper {
+                        noteRevert(nil, choicesBefore: revision)
+                        turnedDownFans.insert(fan)
+                    }
+                    return false
                 // Lost on the way is not turned down. That snapshot says whether the fan is held,
                 // or that the helper is gone.
                 case FanControlError.helperUnreachable, FanControlError.requestEnded:
