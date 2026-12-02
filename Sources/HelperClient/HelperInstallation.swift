@@ -167,6 +167,8 @@ enum HelperInstallation {
       <array><string>\(FanControlIdentifiers.helperInstallPath)</string></array>
       <key>MachServices</key>
       <dict><key>\(FanControlIdentifiers.helperMachServiceName)</key><true/></dict>
+      <key>ExitTimeOut</key>
+      <integer>20</integer>
     </dict>
     </plist>
     """
@@ -190,7 +192,7 @@ enum HelperInstallation {
           return 1
         }
         # Bootout can report a failure while the helper is still handing its fans back, so
-        # wait for the service to go. launchd kills a helper that takes over 20 seconds.
+        # wait for the service to go. The plist has launchd kill one that takes over 20 seconds.
         stop_service() {
           service_absent && return 0
           /bin/launchctl bootout "$service" || :
