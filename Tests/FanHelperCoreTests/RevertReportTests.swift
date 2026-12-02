@@ -42,5 +42,5 @@ private final class StubbornHardware: FanHardware {
         return target != nil
     }
     func clearUnlock() throws -> Bool { false }
-    func hottestTemperature() -> (key: String, celsius: Double)? { ("Tp01", 60) }
+    func temperatureScan() -> (hottest: (key: String, celsius: Double)?, hadReadFailure: Bool) { (("Tp01", 60), false) }
 }
