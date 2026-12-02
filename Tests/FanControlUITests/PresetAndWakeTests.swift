@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 import FanControlCore
 @testable import FanControlUI
@@ -46,6 +47,15 @@ final class SavedPresetUnreadableRangeTests: XCTestCase {
 /// What is shown while a temperature read is still on its way.
 @MainActor
 final class AwaitedTemperatureTests: XCTestCase {
+    private final class Flag: @unchecked Sendable { var isSet = false }
+
+    /// Set as soon as something `body` read has changed, which is when SwiftUI draws it again.
+    private func changeFlag(_ body: () -> Void) -> Flag {
+        let flag = Flag()
+        withObservationTracking(body) { flag.isSet = true }
+        return flag
+    }
+
     func testTheMenuBarKeepsItsTemperatureUntilTheFirstReadAfterWake() async {
         // The chosen sensor has a reading, or none.
         for (sensor, text) in [(SensorGroup.cpu, "66°"), (.storage, "—")] {
@@ -77,5 +87,54 @@ final class AwaitedTemperatureTests: XCTestCase {
             await h.settle()
             XCTAssertEqual(h.model.menuBarText, sensor == .cpu ? "80°" : "—")
         }
+    }
+
+    /// The panel opens before the first temperatures are in, and nothing else changes after that.
+    func testACardAndItsPresetAreDrawnAgainWhenTheFirstReadLeavesACurveWithoutAReading() async {
+        let curve = FanMode.sensorBased(SensorCurve(sensor: .group(.storage)))
+        let preset = SavedPreset(name: "Storage", modes: [0: curve])
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(savedPresets: [preset]), intent: [0: curve])
+        let h = Harness(store: store)
+        let read = HardwareReadGate()
+        h.temperatures.readGate = read
+        h.model.setPanelOpen(true)
+        let start = Task { await h.start() }
+        await waitUntil { read.waiting && h.model.helperState != nil }
+        let fan = h.model.fans[0]
+        XCTAssertEqual(h.model.status(for: fan), .curveStarting(sensor: "Storage"))
+        XCTAssertNil(h.model.activeSavedPresetID)
+
+        let card = changeFlag { _ = h.model.status(for: fan) }
+        let chip = changeFlag { _ = h.model.activeSavedPresetID }
+        h.temperatures.readGate = nil
+        read.open()
+        await start.value
+        XCTAssertEqual(h.model.status(for: fan), .curveWithoutReading)
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        XCTAssertTrue(card.isSet)
+        XCTAssertTrue(chip.isSet)
+    }
+
+    func testPollsThatLeaveACurveAsItWasDrawNothingAgain() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(readout: .temperature, unit: .celsius),
+             intent: [0: .sensorBased(SensorCurve(sensor: .group(.storage))), 1: .sensorBased(SensorCurve())])
+        let h = Harness(store: store)
+        await h.start()
+        await h.poll()
+        XCTAssertEqual(h.model.curvesWithoutReading, [0])
+
+        let curves = changeFlag { _ = h.model.curvesWithoutReading }
+        let item = changeFlag { _ = h.model.menuBarStatus }
+        h.temperatures.set("TB1T", 33)
+        await h.poll(3)
+        XCTAssertFalse(curves.isSet)
+        XCTAssertFalse(item.isSet)
+
+        h.temperatures.readings.removeAll { $0.group == .cpu }
+        await h.poll()
+        XCTAssertEqual(h.model.curvesWithoutReading, [0, 1])
+        XCTAssertTrue(curves.isSet)
     }
 }

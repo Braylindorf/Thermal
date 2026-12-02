@@ -217,6 +217,7 @@ public final class AppModel {
     public private(set) var intent: [Int: FanMode] = [:] {
         didSet {
             guard intent != oldValue else { return }
+            updateCurvesWithoutReading()
             let stillFailed = failedFans.filter { intent[$0]?.isCustom == true }
             if stillFailed != failedFans { failedFans = stillFailed }
             pollCadenceMayHaveChanged()
@@ -239,6 +240,9 @@ public final class AppModel {
             pollCadenceMayHaveChanged()
         }
     }
+    /// Fans whose curve has no readings to work with (see `lacksReadings`). This is for the views,
+    /// which aren't told of the newest readings themselves.
+    private(set) var curvesWithoutReading: Set<Int> = []
     /// Intent set aside when the helper took control back; offered for restore.
     public private(set) var suspendedIntent: [Int: FanMode]?
     public private(set) var notice: ControlNotice?
@@ -453,7 +457,7 @@ public final class AppModel {
         switch mode(for: fan.index) {
         case .auto: return held == nil && !isRecoveringFan(fan)
         case .custom(let rpm): return held != nil && held == fan.clampedRPM(Double(rpm))
-        case .sensorBased: return !failedFans.contains(fan.index) && (held != nil || isWaitingForReading(fan.index))
+        case .sensorBased: return !failedFans.contains(fan.index) && (held != nil || curvesWithoutReading.contains(fan.index))
         }
     }
 
@@ -496,7 +500,7 @@ public final class AppModel {
             let sensor = curve.sensor.displayName
             if let applied { return .curve(sensor: sensor, rpm: applied) }
             if failedFans.contains(fan.index) { return .notApplied }
-            return isWaitingForReading(fan.index) ? .curveWithoutReading : .curveStarting(sensor: sensor)
+            return curvesWithoutReading.contains(fan.index) ? .curveWithoutReading : .curveStarting(sensor: sensor)
         }
     }
 
@@ -516,6 +520,11 @@ public final class AppModel {
         guard case .sensorBased(let curve) = mode(for: fanIndex) else { return false }
         guard latestFans.contains(where: { $0.index == fanIndex && $0.hasValidRange }) else { return true }
         return hasReadTemperatures && temperature(for: curve.sensor, in: latestTemperatures) == nil
+    }
+
+    private func updateCurvesWithoutReading() {
+        let fans = Set(intent.keys.filter(lacksReadings))
+        if fans != curvesWithoutReading { curvesWithoutReading = fans }
     }
 
     public var canRestoreSuspended: Bool {
@@ -988,6 +997,7 @@ public final class AppModel {
 
     /// Copies the newest readings into the observed properties the panel draws from.
     private func publishReadings(force: Bool) {
+        updateCurvesWithoutReading()
         let structural = latestFans.count != fans.count
             || latestFans.map(\.index) != fans.map(\.index)
             || latestFans.map(\.isForced) != fans.map(\.isForced)
