@@ -1420,14 +1420,17 @@ public final class AppModel {
             show("Saved presets return once your fans can be read again.", kind: .info)
             return
         }
+        // Nor can a speed be worked out for a fan without its rated range.
+        if fans.contains(where: { preset.modes[$0.index]?.isCustom == true && !$0.hasValidRange }) {
+            show("This preset returns once your fans' speed ranges can be read again.", kind: .info)
+            return
+        }
         dropSuspended(for: suspendedIntent?.keys.map { $0 } ?? [])
         failedFans = []
         pendingPreset = nil
         var newIntent: [Int: FanMode] = [:]
         for fan in fans {
-            let desired = preset.modes[fan.index] ?? .auto
-            if desired.isCustom && !fan.hasValidRange { continue }
-            if desired.isCustom { newIntent[fan.index] = desired }
+            if let desired = preset.modes[fan.index], desired.isCustom { newIntent[fan.index] = desired }
         }
         intent = newIntent
         recordChoice(for: newIntent.keys)
