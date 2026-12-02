@@ -129,9 +129,10 @@ struct SetupCard: View {
                     "Fan speeds and temperatures already show here. To change fan speeds, macOS asks for your administrator password once to install a small helper tool:",
                     "Enable Fan Control…")
         case .needsUpdate(let installed):
-            return ("Update Fan Control",
-                    "The installed helper (version \(installed)) is older than this app. macOS asks for your administrator password once to replace it:",
-                    "Update Helper…")
+            // Also a newer helper, when an older copy of the app is opened after it was installed.
+            return ("Replace the Helper",
+                    "The installed helper (version \(installed)) doesn't match this version of Thermal. macOS asks for your administrator password once to replace it:",
+                    "Replace Helper…")
         case .unreachable(let reason):
             let why = reason.isEmpty ? "" : " \(reason)"
             return ("Fan control isn't responding",
@@ -160,7 +161,7 @@ struct SetupCard: View {
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Installs two files: the helper tool in Library, Privileged Helper Tools, and its launch daemon settings in Library, Launch Daemons.")
-                Text("Nothing else on your Mac is changed. You can remove it any time in Settings.")
+                Text("Nothing else is installed. You can remove it any time in Settings.")
                     .font(.caption)
                     .foregroundStyle(.supporting)
                     .fixedSize(horizontal: false, vertical: true)

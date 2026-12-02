@@ -249,7 +249,7 @@ struct SettingsPage: View {
             switch model.helperStatus {
             case nil: return ("Checking…", nil)
             case .notInstalled: return ("Not installed", .secondary)
-            case .needsUpdate: return ("Update available", .orange)
+            case .needsUpdate: return ("Installed, needs replacing", .orange)
             case .unreachable: return ("Installed, not responding", .orange)
             case .ready: return ("Installed", .green)
             }
