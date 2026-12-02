@@ -55,7 +55,10 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
                 let value = try request(.read, key: code, size: size)
                 return SMCValue(key: key, dataType: dataType,
                                 bytes: Array(value[Offset.bytes..<(Offset.bytes + Int(size))]))
-            } catch SMCIOError.firmware(0x84), SMCIOError.transport(kIOReturnNotFound) {
+            // Only missing metadata can establish that FNum is absent. If a known
+            // FNum fails to read, the helper must treat the fan census as unknown.
+            } catch SMCIOError.firmware(0x84) where key != "FNum",
+                    SMCIOError.transport(kIOReturnNotFound) where key != "FNum" {
                 return nil
             }
         }

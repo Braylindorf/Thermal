@@ -120,6 +120,131 @@ final class FanControllerTests: XCTestCase {
         XCTAssertTrue(controller.needsFrequentTicks)
     }
 
+    func testRegressionTargetRequestCannotReenterManualAfterReclaimOrWatchdog() throws {
+        for leaseExpired in [false, true] {
+            let (controller, smc, clock) = fixture()
+            _ = try controller.setTarget(0, rpm: 3200)
+            if leaseExpired {
+                clock.now = FanSafetyLimits.watchdogTimeout
+            } else {
+                smc.targets.removeValue(forKey: 0)
+            }
+
+            XCTAssertThrowsError(try controller.setTarget(1, rpm: 3400)) {
+                guard case FanControlError.rejected = $0 else { return XCTFail("Unexpected error: \($0)") }
+            }
+            XCTAssertTrue(smc.targets.isEmpty)
+            XCTAssertFalse(smc.events.contains("hold 1 3400"))
+            XCTAssertTrue(controller.canExit)
+        }
+    }
+
+    func testRegressionTargetRequestCannotReenterManualAfterThermalRevert() throws {
+        for elapsed in [1.0, 2.0] {
+            let (controller, smc, clock) = fixture()
+            _ = try controller.setTarget(0, rpm: 3200)
+            smc.hottest = FanSafetyLimits.thermalFailsafeCelsius
+            clock.now = elapsed
+
+            // A request for full speed must still stop if that request reverted the old hold.
+            XCTAssertThrowsError(try controller.setTarget(1, rpm: Int.max))
+            XCTAssertTrue(smc.targets.isEmpty)
+            XCTAssertFalse(smc.events.contains("hold 1 6241"))
+            XCTAssertEqual(try controller.setTarget(1, rpm: Int.max), 6241)
+        }
+    }
+
+    func testRegressionRecoveryAttemptsOmittedFansUntilEachIsConfirmedAuto() throws {
+        for countUnreadable in [false, true] {
+            let (controller, smc, clock) = fixture()
+            _ = try controller.setTarget(0, rpm: 3200)
+            _ = try controller.setTarget(1, rpm: 3400)
+            smc.autoAttempts.removeAll()
+            smc.failCount = countUnreadable
+            smc.reportedCount = 0
+            smc.failAuto = [1]
+            smc.unlocked = true
+
+            if countUnreadable {
+                clock.now = FanSafetyLimits.watchdogTimeout
+                controller.tick()
+            } else {
+                controller.disconnected()
+            }
+            XCTAssertEqual(smc.autoAttempts, [0, 1])
+            XCTAssertFalse(controller.canExit)
+            XCTAssertFalse(smc.unlocked)
+            XCTAssertEqual(controller.state().forcedTargets, [1: 3400])
+
+            smc.autoAttempts.removeAll()
+            smc.failAuto = []
+            controller.tick()
+            XCTAssertEqual(smc.autoAttempts, [1])
+            XCTAssertTrue(smc.targets.isEmpty)
+            XCTAssertFalse(controller.canExit, "The incomplete fan census still needs a retry.")
+
+            smc.failCount = false
+            smc.reportedCount = nil
+            controller.tick()
+            XCTAssertTrue(controller.canExit)
+        }
+    }
+
+    func testFanlessStartupCanExit() {
+        let smc = FakeHardware()
+        smc.ranges = []
+        let controller = FanController(hardware: smc, clock: { 0 })
+        controller.start()
+        XCTAssertTrue(controller.canExit)
+        XCTAssertTrue(smc.autoAttempts.isEmpty)
+    }
+
+    func testCorruptRatedRangeRevertsInsteadOfTrapping() throws {
+        for range in [(1200.0, 1e30), (-1e30, 6000.0)] {
+            let (controller, smc, _) = fixture()
+            _ = try controller.setTarget(0, rpm: 3200)
+            smc.ranges[0] = range
+            XCTAssertTrue(controller.state().forcedTargets.isEmpty)
+            XCTAssertTrue(smc.targets.isEmpty)
+            XCTAssertNotNil(controller.state().lastAutomaticRevertReason)
+        }
+    }
+
+    func testRegressionConfirmationRejectsRatedRangeWithoutWholeRPM() throws {
+        let (controller, smc, _) = fixture()
+        _ = try controller.setTarget(0, rpm: 1201)
+        smc.ranges[0] = (1200.25, 1200.75)
+        XCTAssertTrue(controller.state().forcedTargets.isEmpty)
+        XCTAssertTrue(controller.canExit)
+    }
+
+    func testRegressionIdenticalReportedRevertsGetUniqueIDsAndHousekeepingKeepsThem() throws {
+        let (controller, smc, _) = fixture()
+        XCTAssertNil(controller.state().lastAutomaticRevertID)
+        var ids: [UUID] = []
+        var reasons: [String] = []
+        for _ in 0..<2 {
+            _ = try controller.setTarget(0, rpm: 3200)
+            smc.targets.removeValue(forKey: 0)
+            let state = controller.state()
+            XCTAssertTrue(state.forcedTargets.isEmpty)
+            let id = try XCTUnwrap(state.lastAutomaticRevertID)
+            ids.append(try XCTUnwrap(UUID(uuidString: id)))
+            reasons.append(try XCTUnwrap(state.lastAutomaticRevertReason))
+
+            _ = try controller.setTarget(1, rpm: 3400)
+            controller.disconnected()
+            _ = try controller.setTarget(1, rpm: 3400)
+            controller.shutdown()
+            smc.targets[1] = 3400
+            controller.start()
+            XCTAssertTrue(smc.targets.isEmpty)
+            XCTAssertEqual(controller.state().lastAutomaticRevertID, id)
+        }
+        XCTAssertEqual(reasons[0], reasons[1])
+        XCTAssertNotEqual(ids[0], ids[1])
+    }
+
     func testStartupDisconnectAndShutdownRestoreAllFansAndClearTestMode() throws {
         let smc = FakeHardware()
         smc.targets = [0: 3400, 1: 3900]
@@ -357,12 +482,18 @@ private final class FakeHardware: FanHardware {
     var hottest: Double? = 65
     var unlocked = false
     var failRange = false
+    var failCount = false
+    var reportedCount: Int?
     var failAuto: Set<Int> = []
     var events: [String] = []
+    var autoAttempts: [Int] = []
     var manualTargetReads: [Int] = []
     var afterHold: ((Int, () throws -> Void) throws -> Void)?
 
-    func count() throws -> Int { ranges.count }
+    func count() throws -> Int {
+        if failCount { throw FakeError.failure }
+        return reportedCount ?? ranges.count
+    }
 
     func ratedRange(_ index: Int) throws -> (min: Double, max: Double) {
         if failRange { throw FakeError.failure }
@@ -385,6 +516,7 @@ private final class FakeHardware: FanHardware {
     }
 
     func setAuto(_ index: Int) throws -> Bool {
+        autoAttempts.append(index)
         if failAuto.contains(index) { throw FakeError.failure }
         if targets.removeValue(forKey: index) != nil {
             events.append("auto \(index)")

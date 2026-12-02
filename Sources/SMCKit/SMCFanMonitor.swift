@@ -12,7 +12,7 @@ public struct SMCFanMonitor: FanMonitoring {
     }
 
     public func readFans() throws -> [FanReading] {
-        let count = try fanCount(reader)
+        let count = try fanCount(read: reader.readValue)
         // Only read the legacy Intel FS! bitmask if a fan lacks a per-fan mode register.
         var legacyMaskLoaded = false
         var legacyMask: Int?
@@ -92,16 +92,18 @@ public struct SMCFanMonitor: FanMonitoring {
     }
 }
 
-func fanCount(_ reader: any SMCReading) throws -> Int {
-    guard let raw = reader.readValue("FNum") else {
+let maximumFanCount = 10 // The fan index occupies one digit in each four-byte SMC key.
+
+func fanCount(read: (String) throws -> SMCValue?) throws -> Int {
+    guard let raw = try read("FNum") else {
         // Fanless Apple Silicon Macs (e.g. MacBook Air) can omit FNum entirely while still
         // exposing a live SMC with #KEY and temperature sensors.
-        if let keyCount = reader.readValue("#KEY")?.doubleValue, keyCount > 0 {
+        if let keyCount = try read("#KEY")?.doubleValue, keyCount > 0 {
             return 0
         }
         throw FanControlError.hardwareUnavailable("Missing or unreadable SMC key FNum.")
     }
-    guard let number = raw.doubleValue, let count = Int(exactly: number), (0...10).contains(count) else {
+    guard let number = raw.doubleValue, let count = Int(exactly: number), (0...maximumFanCount).contains(count) else {
         throw FanControlError.hardwareUnavailable("Invalid fan count in FNum.")
     }
     return count

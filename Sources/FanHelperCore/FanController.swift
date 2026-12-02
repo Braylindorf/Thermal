@@ -30,7 +30,9 @@ package final class FanController {
     // any fan below its rated maximum. Full speed is always allowed: it is the most
     // cooling the hardware can give, so overriding it could only make things worse.
     private var thermalFailsafe = false
+    private var revertCount: UInt64 = 0
     private var revertReason: String?
+    private var lastAutomaticRevertID: String?
 
     package init(hardware: any FanHardware, clock: (() -> TimeInterval)? = nil) {
         self.hardware = hardware
@@ -71,34 +73,32 @@ package final class FanController {
         return HelperState(helperVersion: FanControlIdentifiers.helperVersion,
                            protocolVersion: FanControlIdentifiers.helperProtocolVersion,
                            forcedTargets: confirmed, thermalFailsafeActive: thermalFailsafe,
-                           hottestCelsius: hottest, lastAutomaticRevertReason: revertReason)
+                           hottestCelsius: hottest, lastAutomaticRevertReason: revertReason,
+                           lastAutomaticRevertID: lastAutomaticRevertID)
     }
 
     package func setTarget(_ index: Int, rpm: Int, cancelled: () -> Bool = { false }) throws -> Int {
+        let revertsAtEntry = revertCount
         heartbeat()
         guard !cancelled() else { throw FanControlError.rejected("The control request ended.") }
-        try validateIndex(index)
+        try requireNoRevert(since: revertsAtEntry)
         guard !cleanupPending else {
             throw FanControlError.rejected("Automatic control has not been confirmed for every fan.")
         }
+        try validateIndex(index)
         // Confirm previous targets before any further write. Never reassert
         // manual mode automatically if macOS reclaimed it.
         _ = confirmedTargets(fresh: true)
-        guard !cleanupPending else {
-            throw FanControlError.rejected("The SMC fan state changed. Automatic recovery is pending.")
-        }
+        try requireNoRevert(since: revertsAtEntry)
         let range = try hardware.ratedRange(index)
-        guard Self.validRange(range) else {
+        guard let rated = FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max) else {
             throw FanControlError.rejected("Fan \(index + 1) has an unusable rated speed range.")
         }
-        let lower = Int(range.min.rounded(.up))
-        let upper = Int(range.max.rounded(.down))
-        guard lower <= upper else {
-            throw FanControlError.rejected("Fan \(index + 1)'s rated range contains no whole RPM.")
-        }
-        let applied = min(max(rpm, lower), upper)
-        let belowMaximum = applied < upper
-        if let reason = checkTemperature(fresh: true), belowMaximum {
+        let applied = min(max(rpm, rated.lowerBound), rated.upperBound)
+        let belowMaximum = applied < rated.upperBound
+        let thermalRefusal = checkTemperature(fresh: true)
+        try requireNoRevert(since: revertsAtEntry)
+        if let reason = thermalRefusal, belowMaximum {
             throw FanControlError.rejected(reason)
         }
 
@@ -148,6 +148,12 @@ package final class FanController {
         lastCall = clock()
     }
 
+    private func requireNoRevert(since previousCount: UInt64) throws {
+        guard revertCount == previousCount else {
+            throw FanControlError.rejected(revertReason ?? "Fan control was returned to macOS.")
+        }
+    }
+
     private func validateIndex(_ index: Int) throws {
         guard try (0..<hardware.count()).contains(index) else {
             throw FanControlError.rejected("Invalid fan index \(index).")
@@ -191,8 +197,9 @@ package final class FanController {
     /// Unreadable ranges count as below maximum, so the failsafe errs towards macOS.
     private var holdsFanBelowMaximum: Bool {
         targets.contains { index, rpm in
-            guard let range = try? hardware.ratedRange(index), Self.validRange(range) else { return true }
-            return rpm < Int(range.max.rounded(.down))
+            guard let range = try? hardware.ratedRange(index),
+                  let rated = FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max) else { return true }
+            return rpm < rated.upperBound
         }
     }
 
@@ -211,10 +218,14 @@ package final class FanController {
                 if let actual = try hardware.manualTarget(index) {
                     confirmed[index] = actual
                     let range = try hardware.ratedRange(index)
+                    guard FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max) != nil else {
+                        unexpected = true
+                        continue
+                    }
+                    // Readback is rounded and can differ from the written integer by 1 RPM.
                     let minBound = Int(range.min.rounded(.down))
                     let maxBound = Int(range.max.rounded(.up))
-                    unexpected = unexpected || abs(actual - expected) > 1 || !Self.validRange(range)
-                        || actual < minBound || actual > maxBound
+                    unexpected = unexpected || actual < minBound || actual > maxBound || abs(actual - expected) > 1
                 } else if !cleanupPending {
                     unexpected = true
                 }
@@ -231,6 +242,7 @@ package final class FanController {
     }
 
     private func automaticRevert(_ reason: String, reportToClient: Bool = true) {
+        revertCount += 1
         do {
             if try restoreAutomatic() { record(reason, reportToClient: reportToClient) }
         } catch {
@@ -253,17 +265,23 @@ package final class FanController {
         cleanupPending = true
         var changed = !targets.isEmpty
         var firstError: Error?
+        var indices = Set(targets.keys)
         do {
-            for index in 0..<(try hardware.count()) {
-                do {
-                    if try hardware.setAuto(index) { changed = true }
-                    targets.removeValue(forKey: index)
-                } catch {
-                    if firstError == nil { firstError = error }
-                }
+            let reported = 0..<(try hardware.count())
+            if indices.contains(where: { !reported.contains($0) }) {
+                firstError = FanControlError.hardwareUnavailable("The SMC fan count omitted a tracked fan.")
             }
+            indices.formUnion(reported)
         } catch {
             firstError = error
+        }
+        for index in indices.sorted() {
+            do {
+                if try hardware.setAuto(index) { changed = true }
+                targets.removeValue(forKey: index)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
         }
         do {
             if try hardware.clearUnlock() { changed = true }
@@ -271,18 +289,15 @@ package final class FanController {
             if firstError == nil { firstError = error }
         }
         if let firstError { throw firstError }
-        targets.removeAll()
         cleanupPending = false
         return changed
     }
 
-    private static func validRange(_ range: (min: Double, max: Double)) -> Bool {
-        range.min.isFinite && range.max.isFinite && range.min >= 0 && range.max > range.min
-            && range.max <= FanSafetyLimits.implausibleMaxRPM
-    }
-
     private func record(_ reason: String, reportToClient: Bool) {
-        if reportToClient { revertReason = reason }
+        if reportToClient {
+            revertReason = reason
+            lastAutomaticRevertID = UUID().uuidString
+        }
         logger.notice("\(reason, privacy: .public)")
     }
 }

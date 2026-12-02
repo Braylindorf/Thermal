@@ -32,7 +32,7 @@ package final class SMCFanHardware {
         self.pause = pause
     }
 
-    package func count() throws -> Int { try fanCount(reader) }
+    package func count() throws -> Int { try fanCount(read: readRegister) }
 
     package func ratedRange(_ index: Int) throws -> (min: Double, max: Double) {
         try (requiredNumber(reader, "F\(index)Mn"), requiredNumber(reader, "F\(index)Mx"))
@@ -42,18 +42,17 @@ package final class SMCFanHardware {
         let mode = try mode(index)
         if Self.automatic(mode) { return nil }
         let target = try requiredNumber(reader, "F\(index)Tg")
-        guard target.isFinite, target >= 0, target <= Double(Int.max) else {
+        guard target >= 0, target <= FanSafetyLimits.implausibleMaxRPM,
+              let rpm = Int(exactly: target.rounded()) else {
             throw FanControlError.hardwareUnavailable("Fan \(index + 1) has an unreadable manual target.")
         }
-        return Int(target.rounded())
+        return rpm
     }
 
     package func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws {
         try validateIndex(index)
         let range = try ratedRange(index)
-        guard range.min.isFinite, range.max.isFinite, range.min >= 0, range.max > range.min,
-              range.max <= FanSafetyLimits.implausibleMaxRPM,
-              Double(rpm) >= range.min, Double(rpm) <= range.max else {
+        guard FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max)?.contains(rpm) == true else {
             throw FanControlError.rejected("Fan \(index + 1)'s rated range changed or is unusable.")
         }
 
@@ -72,8 +71,7 @@ package final class SMCFanHardware {
         // Check again after an unlock delay. Encode once, and never send a
         // target outside the latest bounds even if firmware changed them.
         let latest = try ratedRange(index)
-        guard latest.min >= 0, latest.max > latest.min, latest.max <= FanSafetyLimits.implausibleMaxRPM,
-              Double(rpm) >= latest.min, Double(rpm) <= latest.max else {
+        guard FanSafetyLimits.wholeRPMRange(min: latest.min, max: latest.max)?.contains(rpm) == true else {
             throw FanControlError.rejected("Fan \(index + 1)'s rated range changed or is unusable.")
         }
         do {
@@ -91,7 +89,10 @@ package final class SMCFanHardware {
     }
 
     package func setAuto(_ index: Int) throws -> Bool {
-        try validateIndex(index)
+        // Recovery can use a reported or previously tracked fan even if FNum fails.
+        guard (0..<maximumFanCount).contains(index) else {
+            throw FanControlError.rejected("Invalid fan index \(index).")
+        }
         let original = try mode(index)
         if Self.automatic(original) { return false }
         try writeRegister(original, [0])

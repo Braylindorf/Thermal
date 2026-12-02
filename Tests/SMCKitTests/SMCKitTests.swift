@@ -210,6 +210,66 @@ final class SMCKitTests: XCTestCase {
         // Live fanless SMC (MacBook Air: #KEY present, FNum absent): returns [].
         smc.values["#KEY"] = SMCValue(key: "#KEY", dataType: "ui32", bytes: [0, 0, 1, 0])
         XCTAssertEqual(try monitor.readFans(), [])
+        XCTAssertEqual(try smc.connection().fanHardware().count(), 0)
+    }
+
+    func testRegressionPrivilegedFanCountRequiresConfirmedMissingKey() {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 1)
+        smc.values["#KEY"] = byte("#KEY", 5)
+        let hardware = smc.connection().fanHardware()
+
+        smc.unreadableValues = ["FNum"]
+        XCTAssertThrowsError(try hardware.count()) {
+            XCTAssertEqual($0 as? SMCIOError, .transport(kIOReturnNotReady))
+        }
+        smc.unreadableValues = []
+        smc.unreadableFanCountFirmwareResult = 0x82
+        XCTAssertThrowsError(try hardware.count()) {
+            XCTAssertEqual($0 as? SMCIOError, .firmware(0x82))
+        }
+        smc.unreadableFanCountFirmwareResult = 0x84
+        XCTAssertThrowsError(try hardware.count()) {
+            XCTAssertEqual($0 as? SMCIOError, .firmware(0x84), "FNum metadata already confirmed the key exists.")
+        }
+        smc.unreadableFanCountFirmwareResult = 0
+        XCTAssertEqual(try hardware.count(), 1)
+    }
+
+    func testRegressionAutoRecoveryUsesOnlySingleDigitIndicesWithoutFanCount() {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 1)
+        smc.addFan(9, modeKey: "F9Md", mode: 1)
+        let hardware = smc.hardware()
+        smc.unreadableValues = ["FNum"]
+        XCTAssertThrowsError(try hardware.hold(9, rpm: 3200, checkSafety: {}))
+        XCTAssertTrue(try hardware.setAuto(9))
+
+        smc.unreadableValues = []
+        smc.values["FNum"] = byte("FNum", 0)
+        XCTAssertThrowsError(try hardware.hold(0, rpm: 3200, checkSafety: {}))
+        XCTAssertTrue(try hardware.setAuto(0))
+
+        smc.reads.removeAll()
+        for index in [Int.min, -1, 10, Int.max] {
+            XCTAssertThrowsError(try hardware.setAuto(index))
+        }
+        XCTAssertTrue(smc.reads.isEmpty)
+        XCTAssertEqual(smc.events, ["F9Md=0", "F0Md=0"])
+    }
+
+    func testCorruptManualTargetThrowsInsteadOfTrapping() {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 1)
+        let hardware = smc.hardware()
+        for target: Float in [0x1p63, 1e30, -1e30] {
+            smc.values["F0Tg"] = float("F0Tg", target)
+            XCTAssertThrowsError(try hardware.manualTarget(0)) {
+                guard case FanControlError.hardwareUnavailable = $0 else {
+                    return XCTFail("Unexpected error: \($0)")
+                }
+            }
+        }
     }
 
     func testHardwareFanIDNamingAndFallback() throws {
@@ -358,6 +418,7 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
     var unreadableValues: Set<String> = []
     var unreadableMetadata: Set<String> = []
     var commands: [UInt8] = []
+    var unreadableFanCountFirmwareResult: UInt8 = 0
     var keyInfoResponse: (status: kern_return_t, firmware: UInt8) = (KERN_SUCCESS, 0)
     var readResponse: (status: kern_return_t, firmware: UInt8) = (KERN_SUCCESS, 0)
     var beforeWrite: ((String, [UInt8]) throws -> Void)?
@@ -376,10 +437,15 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
 
     func allKeys() -> [String] { Array(values.keys) }
 
-    func connection(for register: SMCValue) -> SMCConnection {
+    func connection(for fixedRegister: SMCValue? = nil) -> SMCConnection {
         SMCConnection { input, output, _ in
             let command = input[42]
             self.commands.append(command)
+            let key = String(decoding: input.prefix(4).reversed(), as: UTF8.self)
+            guard let register = fixedRegister ?? self.values[key] else {
+                output[40] = 0x84
+                return KERN_SUCCESS
+            }
             switch command {
             case 9: // keyInfo
                 output[28] = UInt8(register.bytes.count)
@@ -389,10 +455,11 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
                 output[40] = self.keyInfoResponse.firmware
                 return self.keyInfoResponse.status
             case 5: // read
+                if self.unreadableValues.contains(key) { return kIOReturnNotReady }
                 for (index, byte) in register.bytes.enumerated() {
                     output[48 + index] = byte
                 }
-                output[40] = self.readResponse.firmware
+                output[40] = key == "FNum" ? self.unreadableFanCountFirmwareResult : self.readResponse.firmware
                 return self.readResponse.status
             default:
                 XCTFail("Unexpected SMC command: \(command)")
