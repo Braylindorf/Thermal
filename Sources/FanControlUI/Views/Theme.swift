@@ -39,12 +39,6 @@ enum Motion {
     static let page: Animation = .spring(duration: 0.36, bounce: 0.08)
     /// Inline control state transitions (chevrons, mode swaps, presets).
     static let control: Animation = .spring(duration: 0.26, bounce: 0.1)
-    /// Tactile segmented lens glide, with the small overshoot of the system's own lens.
-    static let lens: Animation = .spring(duration: 0.34, bounce: 0.26)
-    /// Glass swelling under the pointer as a button goes down.
-    static let press: Animation = .spring(duration: 0.2, bounce: 0.18)
-    /// Glass settling back with a soft wobble when the button is let go.
-    static let release: Animation = .spring(duration: 0.5, bounce: 0.42)
     /// Live readouts rolling to a new value.
     static let readout: Animation = .smooth(duration: 0.4)
 }
@@ -132,64 +126,30 @@ extension View {
     }
 }
 
-/// Control Center-grade clear Liquid Glass surface.
+/// Native Apple Liquid Glass surface.
 ///
 /// - Interactive controls (presets, circular icon buttons, pills) use SwiftUI's native
-///   `.glassEffect(.clear.interactive(), in: shape)` directly for macOS 26+ press response.
-/// - Non-interactive floating cards (fan cards, temperatures, notices, settings groups) are
-///   backed by AppKit's `NSGlassEffectView(style: .clear)` directly (outside any
-///   `GlassEffectContainer`) with the smoked legibility backing placed inside `contentView`
-///   beneath the glass specular rim. That keeps the exact `.clear` refraction from frame 0
-///   onward with zero shader-switch snap and lets `alphaValue` animate smoothly at 120 Hz.
+///   `.glassEffect(.regular.interactive(), in: shape)`.
+/// - Non-interactive floating cards (fan cards, temperatures, notices, settings groups) use
+///   AppKit's native `NSGlassEffectView(style: .regular)` so `alphaValue` animates smoothly
+///   at 120 Hz during expand/collapse and page transitions without any custom scrims.
 struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     var fixedCornerRadius: CGFloat? = nil
     var tint: Color? = nil
-    var includeBaseScrim: Bool = true
     var interactive: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.glassRevealAlpha) private var glassRevealAlpha
 
-    private var baseScrim: Color {
-        if contrast == .increased || reduceTransparency {
-            return colorScheme == .dark ? Color(white: 0.08, opacity: 0.84) : Color(white: 0.96, opacity: 0.88)
-        }
-        return colorScheme == .dark ? Color.black.opacity(0.56) : Color.white.opacity(0.62)
-    }
-
-    private var baseScrimNSColor: NSColor? {
-        guard includeBaseScrim else { return nil }
-        if contrast == .increased || reduceTransparency {
-            return colorScheme == .dark
-                ? NSColor(white: 0.08, alpha: 0.84)
-                : NSColor(white: 0.96, alpha: 0.88)
-        }
-        return colorScheme == .dark
-            ? NSColor.black.withAlphaComponent(0.56)
-            : NSColor.white.withAlphaComponent(0.62)
-    }
-
     func body(content: Content) -> some View {
-        let useRegular = contrast == .increased || reduceTransparency
         if #available(macOS 26.0, *) {
             if interactive {
-                let base: Glass = useRegular ? .regular : .clear
+                let glass: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
                 content
-                    .background {
-                        ZStack {
-                            if includeBaseScrim {
-                                shape.fill(baseScrim)
-                            }
-                            if let tint {
-                                shape.fill(tint)
-                            }
-                        }
-                    }
                     .clipShape(shape)
-                    .glassEffect(base.interactive(), in: shape)
+                    .glassEffect(glass.interactive(), in: shape)
                     .overlay {
                         if contrast == .increased {
                             shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)
@@ -199,10 +159,8 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
                 content
                     .clipShape(shape)
                     .background {
-                        NativeClearGlassBackdrop(
+                        NativeGlassBackdrop(
                             cornerRadius: fixedCornerRadius,
-                            style: useRegular ? .regular : .clear,
-                            baseScrim: baseScrimNSColor,
                             tintColor: tint.map { NSColor($0) },
                             alpha: glassRevealAlpha
                         )
@@ -218,13 +176,8 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
                 .background {
                     LegacyGlassSurface()
                         .overlay {
-                            ZStack {
-                                if includeBaseScrim {
-                                    shape.fill(colorScheme == .dark ? Color.black.opacity(0.28) : Color.white.opacity(0.32))
-                                }
-                                if let tint {
-                                    shape.fill(tint)
-                                }
+                            if let tint {
+                                shape.fill(tint)
                             }
                         }
                         .clipShape(shape)
@@ -241,101 +194,52 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
 }
 
 @available(macOS 26.0, *)
-private struct NativeClearGlassBackdrop: NSViewRepresentable {
+private struct NativeGlassBackdrop: NSViewRepresentable {
     let cornerRadius: CGFloat?
-    let style: NSGlassEffectView.Style
-    let baseScrim: NSColor?
     let tintColor: NSColor?
     let alpha: CGFloat
 
     func makeNSView(context: Context) -> AutoRadiusGlassEffectView {
         let view = AutoRadiusGlassEffectView()
-        view.style = style
+        view.style = .regular
         view.fixedCornerRadius = cornerRadius
-        view.updateScrim(base: baseScrim, tint: tintColor)
+        view.tintColor = tintColor
         view.alphaValue = alpha
         return view
     }
 
     func updateNSView(_ nsView: AutoRadiusGlassEffectView, context: Context) {
-        if nsView.style != style { nsView.style = style }
+        if nsView.style != .regular { nsView.style = .regular }
         if nsView.fixedCornerRadius != cornerRadius {
             nsView.fixedCornerRadius = cornerRadius
             nsView.updateCornerRadius()
         }
-        nsView.updateScrim(base: baseScrim, tint: tintColor)
+        if nsView.tintColor != tintColor {
+            nsView.tintColor = tintColor
+        }
         if abs(nsView.alphaValue - alpha) > 0.0005 {
             nsView.alphaValue = alpha
         }
     }
 }
 
-/// Standalone `NSGlassEffectView` with its smoked legibility backing inside `contentView`
-/// (so macOS draws the bright Fresnel specular rim on top of the scrim) and passthrough
+/// Standalone `NSGlassEffectView` with automatic capsule/fixed corner radius and passthrough
 /// hit-testing so SwiftUI controls above it receive all pointer events directly.
 @available(macOS 26.0, *)
 private final class AutoRadiusGlassEffectView: NSGlassEffectView {
     var fixedCornerRadius: CGFloat?
-    private let scrimHost = NSView()
-    private let tintLayer = CALayer()
-    private var storedBase: NSColor?
-    private var storedTint: NSColor?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        scrimHost.wantsLayer = true
-        scrimHost.layer?.masksToBounds = true
-        scrimHost.layer?.cornerCurve = .continuous
-        scrimHost.layer?.addSublayer(tintLayer)
-        tintLayer.cornerCurve = .continuous
-        scrimHost.autoresizingMask = [.width, .height]
-        contentView = scrimHost
-    }
-
-    required init?(coder: NSCoder) { nil }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func layout() {
         super.layout()
         updateCornerRadius()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        tintLayer.frame = scrimHost.bounds
-        CATransaction.commit()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        applyColors()
     }
 
     func updateCornerRadius() {
         let radius = fixedCornerRadius ?? (min(bounds.width, bounds.height) / 2)
         if abs(cornerRadius - radius) > 0.25 {
             cornerRadius = radius
-        }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        scrimHost.layer?.cornerRadius = radius
-        tintLayer.cornerRadius = radius
-        CATransaction.commit()
-    }
-
-    func updateScrim(base: NSColor?, tint: NSColor?) {
-        guard storedBase != base || storedTint != tint else { return }
-        storedBase = base
-        storedTint = tint
-        applyColors()
-    }
-
-    private func applyColors() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            scrimHost.layer?.backgroundColor = storedBase?.cgColor
-            tintLayer.backgroundColor = storedTint?.cgColor
-            CATransaction.commit()
         }
     }
 }
@@ -380,11 +284,14 @@ struct CardBackground: ViewModifier {
     }
 }
 
-/// Supporting text: section headers, units, captions. High enough contrast to stay razor-sharp
-/// on smoked clear Liquid Glass over busy or bright backdrops, matching Control Center subtitles.
+/// Supporting text: section headers, units, captions. Uses native `.secondary` vibrancy
+/// on Apple's adaptive Liquid Glass and steps up under Increase Contrast.
 struct SupportingStyle: ShapeStyle {
     func resolve(in environment: EnvironmentValues) -> some ShapeStyle {
-        Color.primary.opacity(environment.colorSchemeContrast == .increased ? 0.95 : 0.84)
+        if environment.colorSchemeContrast == .increased {
+            return AnyShapeStyle(Color.primary.opacity(0.92))
+        }
+        return AnyShapeStyle(Color.secondary)
     }
 }
 
@@ -396,42 +303,36 @@ extension View {
     func controlCenterGlass(
         cornerRadius: CGFloat = Theme.moduleRadius,
         tint: Color? = nil,
-        includeBaseScrim: Bool = true,
         interactive: Bool = false
     ) -> some View {
         modifier(ControlCenterGlassModifier(
             shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
             fixedCornerRadius: cornerRadius,
             tint: tint,
-            includeBaseScrim: includeBaseScrim,
             interactive: interactive
         ))
     }
 
     func controlCenterCapsuleGlass(
         tint: Color? = nil,
-        includeBaseScrim: Bool = true,
         interactive: Bool = false
     ) -> some View {
         modifier(ControlCenterGlassModifier(
             shape: Capsule(),
             fixedCornerRadius: nil,
             tint: tint,
-            includeBaseScrim: includeBaseScrim,
             interactive: interactive
         ))
     }
 
     func controlCenterCircleGlass(
         tint: Color? = nil,
-        includeBaseScrim: Bool = true,
         interactive: Bool = false
     ) -> some View {
         modifier(ControlCenterGlassModifier(
             shape: Circle(),
             fixedCornerRadius: nil,
             tint: tint,
-            includeBaseScrim: includeBaseScrim,
             interactive: interactive
         ))
     }

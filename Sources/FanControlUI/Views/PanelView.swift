@@ -234,10 +234,18 @@ private struct DetailsTogglePill: View {
 }
 
 private struct DetailsToggleButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let base = configuration.label
             .controlCenterCapsuleGlass(interactive: true)
-            .liquidGlassInteraction(Capsule(), isPressed: configuration.isPressed, pressScale: 1.025)
+        if #available(macOS 26.0, *) {
+            base
+        } else {
+            base
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
+                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
+        }
     }
 }
 

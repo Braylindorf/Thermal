@@ -45,11 +45,13 @@ struct NoticeBanner: View {
                     Spacer()
                     if !isFailsafe {
                         Button("Dismiss") { model.dismissNotice() }
-                            .glassActionButton(tone: .neutral, minHeight: 28)
+                            .nativeGlassButton()
+                            .controlSize(.small)
                     }
                     if model.suspendedIntent != nil {
                         Button("Restore My Speeds") { model.restoreSuspendedSettings() }
-                            .glassActionButton(tone: .accent, minHeight: 28)
+                            .nativeGlassButton(prominent: true)
+                            .controlSize(.small)
                             .disabled(!model.canRestoreSuspended)
                     }
                 }
@@ -153,7 +155,9 @@ struct SetupCard: View {
                     } label: {
                         ZStack {
                             // Both labels occupy the space so the button never changes width.
-                            Text(copy.button).opacity(model.isInstalling ? 0 : 1)
+                            Text(copy.button)
+                                .frame(maxWidth: .infinity)
+                                .opacity(model.isInstalling ? 0 : 1)
                             HStack(spacing: 6) {
                                 // Only exists while visible: a hidden indeterminate spinner
                                 // still animates every frame.
@@ -167,7 +171,8 @@ struct SetupCard: View {
                             .opacity(model.isInstalling ? 1 : 0)
                         }
                     }
-                    .glassActionButton(tone: .accent, fullWidth: true, minHeight: 34)
+                    .nativeGlassButton(prominent: true)
+                    .controlSize(.large)
                     .disabled(model.isInstalling)
                     .accessibilityLabel(model.isInstalling ? "Waiting for administrator approval" : copy.button)
                 }

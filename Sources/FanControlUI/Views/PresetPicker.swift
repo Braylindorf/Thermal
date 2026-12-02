@@ -89,16 +89,14 @@ struct PresetButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.tileRadius, style: .continuous)
         let increased = contrast == .increased
-        let pressed = configuration.isPressed
-        // Each preset is its own floating interactive Liquid Glass tile: crystal-clear when
-        // idle, glowing accent-tinted glass when active, and softly tinted with a crisp accent
-        // rim while applying so it never claims to be applied before the helper confirms.
-        configuration.label
+        // Each preset is a native interactive Liquid Glass tile: regular glass when idle,
+        // accent-tinted glass when active, and softly tinted with an accent border while
+        // applying so it never claims to be applied before the helper confirms.
+        let base = configuration.label
             .foregroundStyle(state == .active ? Color.white : Color.primary)
             .controlCenterGlass(
                 cornerRadius: Theme.tileRadius,
-                tint: glassTint(pressed: pressed),
-                includeBaseScrim: state != .active,
+                tint: glassTint,
                 interactive: true
             )
             .overlay {
@@ -108,16 +106,23 @@ struct PresetButtonStyle: ButtonStyle {
             }
             // The pick itself shows at once; only the settle into the active tile eases.
             .animation(reduceMotion || state == .applying ? nil : Motion.control, value: state)
-            .liquidGlassInteraction(shape, isPressed: pressed, pressScale: 1.05)
             .opacity(isEnabled ? 1 : 0.45)
+
+        if #available(macOS 26.0, *) {
+            base
+        } else {
+            base
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
+        }
     }
 
-    private func glassTint(pressed: Bool) -> Color? {
+    private var glassTint: Color? {
         switch state {
         case .active:
-            return Color.accentColor.opacity(pressed ? 0.92 : 0.84)
+            return Color.accentColor
         case .applying:
-            return Color.accentColor.opacity(pressed ? 0.44 : 0.34)
+            return Color.accentColor.opacity(0.35)
         case .idle:
             return nil
         }

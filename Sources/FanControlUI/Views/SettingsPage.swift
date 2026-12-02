@@ -52,14 +52,15 @@ struct SettingsPage: View {
                 row {
                     Text("Temperature")
                     Spacer()
-                    GlassSegmentedControl(
-                        label: "Temperature unit",
-                        options: [
-                            .init(title: "°C", value: TemperatureUnit.celsius, accessibilityLabel: "Celsius"),
-                            .init(title: "°F", value: TemperatureUnit.fahrenheit, accessibilityLabel: "Fahrenheit"),
-                        ],
-                        selection: model.settings.unit
-                    ) { model.settings.unit = $0 }
+                    Picker("Temperature unit", selection: $model.settings.unit) {
+                        Text("°C").tag(TemperatureUnit.celsius).accessibilityLabel("Celsius")
+                        Text("°F").tag(TemperatureUnit.fahrenheit).accessibilityLabel("Fahrenheit")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                    .accessibilityLabel("Temperature unit")
                 }
                 Divider()
                 row(caption: "Sensors without a known name are hidden unless this is on.") {
@@ -87,10 +88,9 @@ struct SettingsPage: View {
                 Spacer()
                 Button { NSApp.terminate(nil) } label: {
                     Label("Quit Mac Fan Control", systemImage: "power")
-                        .font(.callout.weight(.medium))
                         .labelStyle(CompactIconLabelStyle())
                 }
-                .glassCapsuleButton()
+                .nativeGlassButton()
             }
         }
         .onExitCommand(perform: back) // Esc returns to the main panel
@@ -107,17 +107,15 @@ struct SettingsPage: View {
             }
             .font(.callout)
 
-            GlassSegmentedControl(
-                label: "Menu bar readout",
-                options: [
-                    .init(title: "Icon", value: MenuBarReadout.iconOnly, accessibilityLabel: MenuBarReadout.iconOnly.title),
-                    .init(title: "Temp", value: MenuBarReadout.temperature, accessibilityLabel: MenuBarReadout.temperature.title),
-                    .init(title: "Speed", value: MenuBarReadout.fanSpeed, accessibilityLabel: MenuBarReadout.fanSpeed.title),
-                    .init(title: "Both", value: MenuBarReadout.both, accessibilityLabel: MenuBarReadout.both.title),
-                ],
-                selection: model.settings.readout,
-                expandsToFill: true
-            ) { model.settings.readout = $0 }
+            Picker("Menu bar", selection: $model.settings.readout) {
+                Text("Icon").tag(MenuBarReadout.iconOnly).accessibilityLabel(MenuBarReadout.iconOnly.title)
+                Text("Temp").tag(MenuBarReadout.temperature).accessibilityLabel(MenuBarReadout.temperature.title)
+                Text("Speed").tag(MenuBarReadout.fanSpeed).accessibilityLabel(MenuBarReadout.fanSpeed.title)
+                Text("Both").tag(MenuBarReadout.both).accessibilityLabel(MenuBarReadout.both.title)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityLabel("Menu bar readout")
         }
     }
 
@@ -183,7 +181,8 @@ struct SettingsPage: View {
         }
         if state == .needsApproval {
             Button("Open Login Items…") { model.openLoginItemsSettings() }
-                .glassActionButton(tone: .neutral, minHeight: 28)
+                .nativeGlassButton()
+                .controlSize(.small)
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
@@ -241,12 +240,15 @@ struct SettingsPage: View {
                             .foregroundStyle(.supporting)
                             .fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: 8) {
-                            Button("Cancel") {
+                            Button {
                                 withAnimation(reduceMotion ? nil : Motion.control) {
                                     confirmingRemoval = false
                                 }
+                            } label: {
+                                Text("Cancel")
+                                    .frame(maxWidth: .infinity)
                             }
-                            .glassActionButton(tone: .neutral, fullWidth: true, minHeight: 32)
+                            .nativeGlassButton()
 
                             Button(role: .destructive) {
                                 withAnimation(reduceMotion ? nil : Motion.control) {
@@ -255,8 +257,10 @@ struct SettingsPage: View {
                                 Task { await model.removeHelper() }
                             } label: {
                                 Text("Remove Helper")
+                                    .frame(maxWidth: .infinity)
                             }
-                            .glassActionButton(tone: .destructiveProminent, fullWidth: true, minHeight: 32)
+                            .nativeGlassButton(prominent: true)
+                            .tint(.red)
                         }
                     }
                     .padding(11)
@@ -268,7 +272,7 @@ struct SettingsPage: View {
                             .font(.caption)
                             .foregroundStyle(.supporting)
                             .fixedSize(horizontal: false, vertical: true)
-                        Button {
+                        Button(role: .destructive) {
                             withAnimation(reduceMotion ? nil : Motion.control) {
                                 confirmingRemoval = true
                             }
@@ -276,6 +280,7 @@ struct SettingsPage: View {
                             ZStack {
                                 Label("Remove Helper…", systemImage: "trash")
                                     .labelStyle(CompactIconLabelStyle())
+                                    .frame(maxWidth: .infinity)
                                     .opacity(model.isRemovingHelper ? 0 : 1)
                                 if model.isRemovingHelper {
                                     HStack(spacing: 6) {
@@ -285,7 +290,9 @@ struct SettingsPage: View {
                                 }
                             }
                         }
-                        .glassActionButton(tone: .destructive, fullWidth: true, minHeight: 34)
+                        .nativeGlassButton()
+                        .tint(.red)
+                        .controlSize(.large)
                         .disabled(model.isRemovingHelper)
                     }
                     .transition(.opacity)
@@ -336,32 +343,35 @@ struct DemoControls: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Button("Overheat") { demo.simulateOverheat() }
-                .glassActionButton(tone: .neutral, fullWidth: true, minHeight: 30)
-                .accessibilityLabel("Simulate Overheating")
-            Button("Restart Helper") { demo.simulateHelperRestart() }
-                .glassActionButton(tone: .neutral, fullWidth: true, minHeight: 30)
+            Button { demo.simulateOverheat() } label: {
+                Text("Overheat").frame(maxWidth: .infinity)
+            }
+            .nativeGlassButton()
+            .accessibilityLabel("Simulate Overheating")
+
+            Button { demo.simulateHelperRestart() } label: {
+                Text("Restart Helper").frame(maxWidth: .infinity)
+            }
+            .nativeGlassButton()
         }
         VStack(alignment: .leading, spacing: 6) {
             Text("Next setup")
                 .font(.callout)
-            GlassSegmentedControl(
-                label: "Next setup",
-                options: [
-                    .init(title: "Succeed", value: DemoInstallOutcome.succeed, accessibilityLabel: DemoInstallOutcome.succeed.title),
-                    .init(title: "Cancel", value: DemoInstallOutcome.cancel, accessibilityLabel: DemoInstallOutcome.cancel.title),
-                    .init(title: "Fail", value: DemoInstallOutcome.fail, accessibilityLabel: DemoInstallOutcome.fail.title),
-                ],
-                selection: outcome,
-                expandsToFill: true
-            ) { outcome = $0 }
+            Picker("Next setup", selection: $outcome) {
+                Text("Succeed").tag(DemoInstallOutcome.succeed).accessibilityLabel(DemoInstallOutcome.succeed.title)
+                Text("Cancel").tag(DemoInstallOutcome.cancel).accessibilityLabel(DemoInstallOutcome.cancel.title)
+                Text("Fail").tag(DemoInstallOutcome.fail).accessibilityLabel(DemoInstallOutcome.fail.title)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityLabel("Next setup")
         }
         .onAppear { outcome = demo.nextInstallOutcome }
         .onChange(of: outcome) { _, value in demo.nextInstallOutcome = value }
     }
 }
 
-/// Label on the leading edge, Liquid Glass switch on the trailing edge, like System Settings.
+/// Label on the leading edge, native macOS switch on the trailing edge, like System Settings.
 struct SettingSwitch: View {
     let title: String
     @Binding var isOn: Bool
@@ -371,8 +381,9 @@ struct SettingSwitch: View {
             Text(title)
             Spacer(minLength: 8)
             Toggle(title, isOn: $isOn)
-                .toggleStyle(GlassSwitchToggleStyle())
+                .toggleStyle(.switch)
                 .labelsHidden()
+                .controlSize(.small)
                 .accessibilityLabel(title)
         }
     }

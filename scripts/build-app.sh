@@ -168,9 +168,16 @@ printf 'APPL????' > "${STAGING_BUNDLE}/Contents/PkgInfo"
 
 plutil -lint "${STAGING_BUNDLE}/Contents/Info.plist" >/dev/null || die "bundled Info.plist failed plutil -lint"
 
+# Stamp the active macOS SDK version on the staged binaries so macOS 26+ enables
+# native Liquid Glass controls (SwiftPM otherwise leaves LC_BUILD_VERSION.sdk at minos).
+SDK_VERSION="$(xcrun --show-sdk-version)"
+[[ -n "${SDK_VERSION}" ]] || die "could not determine active macOS SDK version"
+
 # Preserve debug symbols alongside the app and discard local symbols before signing.
 for executable in "${APP_EXECUTABLE}" "${HELPER_EXECUTABLE}"; do
     staged_binary="${STAGING_BUNDLE}/Contents/MacOS/${executable}"
+    xcrun vtool -set-build-version macos "${MIN_OS}" "${SDK_VERSION}" \
+        -replace -output "${staged_binary}" "${staged_binary}"
     xcrun dsymutil "${staged_binary}" -o "${STAGING_DSYMS}/${executable}.dSYM"
     xcrun strip -x "${staged_binary}"
 done
