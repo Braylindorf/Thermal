@@ -277,7 +277,8 @@ final class HelperSessionTests: XCTestCase {
 
         let revert = AutomaticRevert(id: "B", cause: .thermal, reason: "Too hot.")
         let writeRevert = AutomaticRevert(id: "C", cause: .hardware, reason: "Write failed.", duringTargetWrite: true)
-        for refusal in [FanControlError.revertNotSeen(revert), .revertNotSeen(writeRevert), .requestEnded, .rejected("Too hot.")] {
+        for refusal in [FanControlError.revertNotSeen(revert), .revertNotSeen(writeRevert), .recoveryPending,
+                        .requestEnded, .rejected("Too hot.")] {
             mac.helper.targetRefusal = refusal
             await assertThrows(refusal) { _ = try await mac.session.setTarget(0, rpm: 3000, lastSeenRevertID: "A") }
         }

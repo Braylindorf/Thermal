@@ -115,6 +115,17 @@ final class VirtualTime: @unchecked Sendable {
 
     func sleep(_ seconds: TimeInterval) { now += seconds }
 
+    /// What the app waits with instead of `Task.sleep`. Like that, it returns at once when cancelled.
+    func wait(_ seconds: TimeInterval) async {
+        let id = newID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { waiter in
+                if Task.isCancelled { return waiter.resume() }
+                after(seconds, duringSleep: true, isApp: true, id: id) { waiter.resume() }
+            }
+        } onCancel: { fireNow(id) }
+    }
+
     @MainActor
     func advance(_ seconds: TimeInterval, afterEach check: () -> Void) async {
         let end = awake + seconds

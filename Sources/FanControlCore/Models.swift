@@ -180,6 +180,8 @@ public enum FanControlError: Error, Equatable, LocalizedError {
     case rejected(String)
     /// The helper has taken the fans back since the revert the app last acted on.
     case revertNotSeen(AutomaticRevert)
+    /// The helper takes no speed until it has confirmed every fan on Auto, which it keeps trying.
+    case recoveryPending
     /// The helper gave the request up unfinished, because it or the app's connection was ending.
     case requestEnded
     case installCancelled
@@ -192,6 +194,7 @@ public enum FanControlError: Error, Equatable, LocalizedError {
         case .helperUnreachable(let why): return "The fan control helper isn't responding. \(why)"
         case .rejected(let why): return why
         case .revertNotSeen(let revert): return revert.reason
+        case .recoveryPending: return "Automatic control has not been confirmed for every fan."
         case .requestEnded: return "The control request ended."
         case .installCancelled: return "Setup was cancelled."
         case .installFailed(let why): return "Setup failed. \(why)"

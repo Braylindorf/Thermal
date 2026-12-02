@@ -128,9 +128,7 @@ package final class FanController {
             if let lastRevert, lastRevert.refuses(seenID: lastSeenRevertID, atRatedMaximum: atRatedMaximum) {
                 throw FanControlError.revertNotSeen(lastRevert)
             }
-            guard !cleanupPending else {
-                throw FanControlError.rejected("Automatic control has not been confirmed for every fan.")
-            }
+            guard !cleanupPending else { throw FanControlError.recoveryPending }
         }
         heartbeat()
         guard !cancelled() else { throw FanControlError.requestEnded }

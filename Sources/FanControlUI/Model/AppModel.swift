@@ -426,10 +426,13 @@ public final class AppModel {
         return fans.contains { $0.isForced }
     }
 
+    /// True while the helper is still returning every fan to Auto. It takes no speed until then.
+    private var isRecovering: Bool { helperState?.automaticRecoveryPending == true }
+
     private func isRecoveringFan(_ fan: FanReading) -> Bool {
         // A fan read may predate a successful hand-back. Use it with a live helper only
         // when the helper itself says it hasn't confirmed Auto.
-        helperState?.automaticRecoveryPending == true && fan.isForced
+        isRecovering && fan.isForced
     }
 
     var hasCustomIntent: Bool { intent.values.contains { $0.isCustom } }
@@ -836,7 +839,7 @@ public final class AppModel {
             && forcedTargets.isEmpty
             // Also one that a helper which crashed has left behind: the next one returns it.
             && !latestFans.contains { $0.isForced }
-            && helperState?.automaticRecoveryPending != true
+            && !isRecovering
             && !latestFans.contains { wantsSpeed(for: $0.index) && !isWaitingForReading($0.index) }
             && !isSending
             && helperRefreshTask == nil
@@ -1211,8 +1214,11 @@ public final class AppModel {
     private func applyIntent(chosen: Set<Int> = []) {
         guard controlAvailable else { return }
         handBackUnwantedSpeeds()
+        // The answer that says the recovery is over brings this back here. What the user has just
+        // chosen is tried all the same, because it may be over by now.
         for fan in latestFans where !failedFans.contains(fan.index) {
-            guard chosen.contains(fan.index) || (forcedTargets[fan.index] == nil && !applyingFans.contains(fan.index)),
+            guard chosen.contains(fan.index)
+                    || (!isRecovering && forcedTargets[fan.index] == nil && !applyingFans.contains(fan.index)),
                   let rpm = mode(for: fan.index).customRPM.flatMap({ fan.clampedRPM(Double($0)) }) else { continue }
             enqueue(.target(fan: fan.index, rpm: rpm, throttled: false))
         }
@@ -1245,6 +1251,7 @@ public final class AppModel {
         // update. The curve stays the user's choice, so one that wasn't refused takes over again with
         // the next readings.
         for index in forcedTargets.keys.sorted() where lacksReadings(index) { handBack(index) }
+        if edited == nil, isRecovering { return }
         for fan in latestFans {
             guard edited?.contains(fan.index) ?? !failedFans.union(unansweredFans).contains(fan.index),
                   case .sensorBased(let curve) = mode(for: fan.index),
@@ -1780,6 +1787,9 @@ public final class AppModel {
                        !queue.contains(where: { $0.fan == fan || $0 == .allAuto }) {
                         enqueue(op)
                     }
+                    return false
+                // Only for now. The answer that says the fans are back on Auto sends it again.
+                case FanControlError.recoveryPending:
                     return false
                 // Lost on the way is not turned down. That snapshot says whether the fan is held,
                 // or that the helper is gone.

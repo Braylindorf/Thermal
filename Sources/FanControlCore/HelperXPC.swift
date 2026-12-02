@@ -24,11 +24,13 @@ package enum TargetReply: Codable, Sendable {
     case applied(Int)
     case rejected(String)
     case revertNotSeen(AutomaticRevert)
+    case recoveryPending
     case requestEnded
 
     package init(_ error: Error) {
         switch error {
         case FanControlError.revertNotSeen(let revert): self = .revertNotSeen(revert)
+        case FanControlError.recoveryPending: self = .recoveryPending
         case FanControlError.requestEnded: self = .requestEnded
         default: self = .rejected(error.localizedDescription)
         }
@@ -39,6 +41,7 @@ package enum TargetReply: Codable, Sendable {
         case .applied(let rpm): return .success(rpm)
         case .rejected(let reason): return .failure(.rejected(reason))
         case .revertNotSeen(let revert): return .failure(.revertNotSeen(revert))
+        case .recoveryPending: return .failure(.recoveryPending)
         case .requestEnded: return .failure(.requestEnded)
         }
     }

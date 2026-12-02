@@ -17,7 +17,9 @@ final class RevertReportTests: XCTestCase {
         XCTAssertEqual(unfinished.forcedTargets, [0: 3000], "still held, and reported as held")
         XCTAssertEqual(unfinished.lastAutomaticRevert?.reason, "Client heartbeat timed out.")
         XCTAssertNotNil(unfinished.lastAutomaticRevert?.id)
-        XCTAssertThrowsError(try controller.setTarget(0, rpm: 4000), "no new speed until it is done")
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 4000), "no new speed until it is done") {
+            XCTAssertEqual($0 as? FanControlError, .recoveryPending, "and not turned down for good")
+        }
 
         hardware.refusesAuto = false
         controller.tick()

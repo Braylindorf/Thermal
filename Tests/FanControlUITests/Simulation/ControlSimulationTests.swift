@@ -499,15 +499,7 @@ final class ControlSimulation {
         let time = time, activity = ActivityRecorder()
         configuration.now = { Date(timeIntervalSinceReferenceDate: time.now) }
         configuration.beginActivity = { activity.begin() }
-        configuration.sleeper = { seconds in
-            let id = time.newID()
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { waiter in
-                    if Task.isCancelled { return waiter.resume() }
-                    time.after(seconds, duringSleep: true, isApp: true, id: id) { waiter.resume() }
-                }
-            } onCancel: { time.fireNow(id) }
-        }
+        configuration.sleeper = { await time.wait($0) }
         let model = AppModel(services: AppServices(fans: hardware, temperatures: hardware, control: control),
                              store: store, loginItem: FakeLoginItem(), configuration: configuration)
         if chance(0.1) { model.settings.restoreOnLaunch.toggle() }
