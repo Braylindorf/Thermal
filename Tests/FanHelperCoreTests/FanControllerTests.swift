@@ -185,8 +185,9 @@ final class FanControllerTests: XCTestCase {
     }
 
     func testTargetReplyNamesTheThermalRevertWhenTheRangeReadFails() throws {
-        let (controller, smc, _) = fixture()
+        let (controller, smc, clock) = fixture()
         _ = try controller.setTarget(0, rpm: 3200)
+        clock.now += 5
         smc.hottest = 103
         smc.failRange = true
 
