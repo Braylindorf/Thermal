@@ -53,6 +53,11 @@ cat > "${temp}/bin/osascript" <<'SH'
 #!/bin/bash
 if [[ "$1" == -l ]]; then
     appear "${@: -2}"
+    if [[ "${TEST_CASE}" == swapped && "${@: -2:1}" == "${TEST_DEST}" ]]; then
+        rm -rf "${TEST_DEST}"
+        mkdir "${TEST_DEST}"
+        printf 'unrelated\n' > "${TEST_DEST}/keep"
+    fi
     exec /usr/bin/osascript "$@"
 fi
 echo false
@@ -67,7 +72,7 @@ fail() {
 }
 
 shopt -s nullglob
-for TEST_CASE in success bad-signature collision; do
+for TEST_CASE in success bad-signature collision swapped; do
     export TEST_CASE
     rm -rf "${THERMAL_INSTALL_DIR}"
     mkdir "${THERMAL_INSTALL_DIR}"
@@ -93,6 +98,12 @@ for TEST_CASE in success bad-signature collision; do
                 fail "expected the competing directory to be left in place"
             [[ "${#staging[@]}" == 1 && "$(cat "${staging[0]}/previous/Contents/Resources/version")" == previous ]] ||
                 fail "expected the previous bundle to be preserved in staging"
+            ;;
+        swapped)
+            [[ "${status}" != 0 && -f "${TEST_DEST}/keep" ]] ||
+                fail "expected the folder swapped in before the rename to be put back"
+            /usr/bin/grep -q 'refusing to replace' "${temp}/output" || fail "expected the replacement to be refused"
+            [[ "${#staging[@]}" == 0 ]] || fail "staging should be cleaned up"
             ;;
     esac
     printf 'PASS %s\n' "${TEST_CASE}"
