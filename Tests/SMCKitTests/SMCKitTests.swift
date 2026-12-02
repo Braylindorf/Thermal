@@ -319,6 +319,16 @@ final class SMCKitTests: XCTestCase {
         }
     }
 
+    func testASensorIsReadableAfterOneFalseNotFound() {
+        let smc = FakeSMC()
+        smc.values = ["TC0P": float("TC0P", 65)]
+        let connection = smc.connection()
+        smc.keyInfoResponse = (KERN_SUCCESS, 0x84)
+        XCTAssertNil(connection.readValue("TC0P"))
+        smc.keyInfoResponse = (KERN_SUCCESS, 0)
+        XCTAssertEqual(connection.readValue("TC0P")?.doubleValue, 65)
+    }
+
     func testHardwareFanIDNamingAndFallback() throws {
         let smc = FakeSMC()
         smc.addFan(0, modeKey: "F0Md", mode: 0)

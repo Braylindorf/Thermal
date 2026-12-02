@@ -51,7 +51,9 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
     }
 
     public func readValue(_ key: String) -> SMCValue? {
-        try? readRegister(key, policy: Self.discoveryKeys.contains(key) ? .recheck : .cached)
+        // Temperature keys are only read because the SMC listed them, so a miss is worth asking again.
+        let recheck = Self.discoveryKeys.contains(key) || key.hasPrefix("T")
+        return try? readRegister(key, policy: recheck ? .recheck : .cached)
     }
 
     private func readRegister(_ key: String, policy: MissingKeyPolicy) throws -> SMCValue? {
