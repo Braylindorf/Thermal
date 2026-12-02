@@ -1371,6 +1371,11 @@ public final class AppModel {
             show("Saved presets return once your Mac cools below \(resumeTemperatureText).", kind: .info)
             return
         }
+        // Without the fans there is nothing to apply it to, and it would only erase the current choices.
+        if fans.isEmpty {
+            show("Saved presets return once your fans can be read again.", kind: .info)
+            return
+        }
         dropSuspended(for: suspendedIntent?.keys.map { $0 } ?? [])
         failedFans = []
         pendingPreset = nil

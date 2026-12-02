@@ -1201,6 +1201,23 @@ final class Phase3FeatureTests: XCTestCase {
         XCTAssertTrue(h.model.settings.savedPresets.isEmpty)
     }
 
+    func testASavedPresetLeavesTheChoicesAloneWhileTheFansAreUnreadable() async {
+        let preset = SavedPreset(name: "Quiet", modes: [0: .custom(rpm: 2000)])
+        let h = Harness()
+        h.model.settings.savedPresets = [preset]
+        await h.start()
+        h.model.setCustomSpeed(2400, for: 0, isFinal: true)
+        await h.settle()
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.poll()
+
+        h.model.applySavedPreset(preset)
+        XCTAssertNotNil(h.model.message, "the click must not seem to do nothing")
+        await h.settle()
+        XCTAssertEqual(h.model.mode(for: 0), .custom(rpm: 2400))
+        XCTAssertEqual(h.control.forced, [0: 2400])
+    }
+
     func testMenuBarSensorSelectionUsesChosenGroup() async {
         let h = Harness()
         await h.start()
