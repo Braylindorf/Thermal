@@ -515,6 +515,105 @@ final class TemperatureKitTests: XCTestCase {
         XCTAssertEqual(monitor.readTemperatures().map(\.id), ["Tp01"])
     }
 
+    // MARK: Incomplete First Scan
+
+    func testASensorMissedByTheFirstScanAppearsInItsUsualPlace() {
+        // Unreadable or implausible then, whichever kind of poll comes next.
+        for missed in [nil, fltValue("Tg05", 0.0), fltValue("Tg05", 129.0)] {
+            for wellKnownOnly in [false, true] {
+                let clock = TestClock()
+                let reader = FakeSMCReader(keys: ["TB0T", "Tg05", "Tp01"], values: [
+                    "TB0T": fltValue("TB0T", 33.0),
+                    "Tp01": fltValue("Tp01", 60.0),
+                ])
+                reader.setValue(missed, for: "Tg05")
+                let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+                XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: wellKnownOnly).map(\.id), ["Tp01", "TB0T"])
+
+                reader.setValue(fltValue("Tg05", 50.0), for: "Tg05")
+                clock.advance(2)
+                let found = monitor.readTemperatures(wellKnownOnly: wellKnownOnly)
+                XCTAssertEqual(found.map(\.id), ["Tp01", "Tg05", "TB0T"])
+                XCTAssertEqual(found[1].group, .gpu)
+                XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: !wellKnownOnly), found)
+                XCTAssertEqual(reader.allKeysCallCount, 1, "the list was complete")
+            }
+        }
+    }
+
+    func testDisconnectedSensorsAreAskedLessAndLessOften() {
+        let clock = TestClock()
+        let dead = (0..<200).map { String(format: "TX%02X", $0) }
+        let reader = FakeSMCReader(keys: ["Tp01"] + dead, values: ["Tp01": fltValue("Tp01", 60.0)])
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+
+        var askedAt: [Int] = []
+        for second in 0...120 {
+            let before = reader.readCount(for: dead[199])
+            XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: second.isMultiple(of: 2)).map(\.id), ["Tp01"])
+            if reader.readCount(for: dead[199]) > before { askedAt.append(second) }
+            clock.advance(1)
+        }
+        XCTAssertEqual(askedAt, [0, 2, 6, 14, 30, 60, 90, 120])
+        XCTAssertEqual(reader.allKeysCallCount, 1)
+    }
+
+    func testKeysThatAreNotTemperaturesAreNotAskedAgain() {
+        let clock = TestClock()
+        let reader = FakeSMCReader(keys: ["Tp01", "TG0B"], values: [
+            "Tp01": fltValue("Tp01", 60.0),
+            "TG0B": SMCValue(key: "TG0B", dataType: "ioft", bytes: [0, 0, 0x23, 0, 0, 0, 0, 0]),
+        ])
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+        for _ in 0..<10 {
+            _ = monitor.readTemperatures()
+            clock.advance(60)
+        }
+        XCTAssertEqual(reader.readCount(for: "TG0B"), 1)
+    }
+
+    func testAnIncompleteKeyListIsCompletedLater() {
+        for wellKnownOnly in [false, true] {
+            let clock = TestClock()
+            let reader = FakeSMCReader(keys: ["Tp01", "F0Ac"], values: [
+                "#KEY": SMCValue(key: "#KEY", dataType: "ui32", bytes: [0, 0, 0, 3]),
+                "Tp01": fltValue("Tp01", 60.0),
+                "Tg05": fltValue("Tg05", 50.0),
+            ])
+            let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+            XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: wellKnownOnly).map(\.id), ["Tp01"])
+
+            // The next list has the GPU but lacks the CPU, which must not be lost again.
+            reader.setKeys(["Tg05", "F0Ac"])
+            clock.advance(2)
+            XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: wellKnownOnly).map(\.id), ["Tp01", "Tg05"])
+
+            reader.setKeys(["Tp01", "Tg05", "F0Ac"])
+            for _ in 0..<60 {
+                clock.advance(60)
+                XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: wellKnownOnly).map(\.id), ["Tp01", "Tg05"])
+            }
+            XCTAssertEqual(reader.allKeysCallCount, 3, "a complete list is kept")
+        }
+    }
+
+    func testAListThatNeverCompletesIsSoonReadOnlyRarely() {
+        let clock = TestClock()
+        let reader = FakeSMCReader(keys: ["Tp01"], values: [
+            "#KEY": SMCValue(key: "#KEY", dataType: "ui32", bytes: [0, 0, 0, 2]),
+            "Tp01": fltValue("Tp01", 60.0),
+        ])
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+        var listedAt: [Int] = []
+        for second in 0...2400 {
+            let before = reader.allKeysCallCount
+            _ = monitor.readTemperatures()
+            if reader.allKeysCallCount > before { listedAt.append(second) }
+            clock.advance(1)
+        }
+        XCTAssertEqual(listedAt, [0, 2, 6, 14, 30, 90, 180, 330, 600, 1140, 1740, 2340])
+    }
+
     // MARK: Thread Safety
 
     func testConcurrentReadsAreThreadSafeAndDiscoverOnce() {
@@ -542,6 +641,21 @@ final class TemperatureKitTests: XCTestCase {
         group.wait()
 
         XCTAssertEqual(reader.allKeysCallCount, 1)
+    }
+
+    func testConcurrentReadsAgreeWhileAMissedSensorIsAdded() {
+        let clock = TestClock()
+        let reader = FakeSMCReader(keys: ["Tp01", "Tg05"], values: ["Tp01": fltValue("Tp01", 60.0)])
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+        XCTAssertEqual(monitor.readTemperatures().map(\.id), ["Tp01"])
+
+        reader.setValue(fltValue("Tg05", 50.0), for: "Tg05")
+        clock.advance(2)
+        DispatchQueue.concurrentPerform(iterations: 32) { index in
+            let readings = monitor.readTemperatures(wellKnownOnly: index.isMultiple(of: 2))
+            XCTAssertEqual(readings.map(\.id), ["Tp01", "Tg05"])
+        }
+        XCTAssertEqual(reader.readCount(for: "Tg05"), 1 + 32, "once for the first scan, once for each read")
     }
 
     func testConcurrentReadsOfASilentSMCEnumerateOncePerRetry() {

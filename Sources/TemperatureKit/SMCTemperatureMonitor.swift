@@ -3,10 +3,11 @@ import Foundation
 
 /// Discovers and polls temperature sensors from an `SMCReading` source.
 ///
-/// Key enumeration (`allKeys()`) is performed once and cached as a pre-sorted
-/// list of valid temperature sensors so steady-state polling (`readTemperatures()`)
-/// only reads known-valid sensor keys with minimal allocations. Until a discovery
-/// finds something, polls retry it, at growing intervals.
+/// The SMC's keys are listed once and the sensors found among them cached as a pre-sorted
+/// list, so steady-state polling (`readTemperatures()`) only reads known-valid sensor keys
+/// with minimal allocations. At growing intervals a poll also asks for the temperature keys
+/// that have given no plausible reading yet, and lists the keys again if some were left out.
+/// A sensor joins the list for good, in its sorted place, once it has answered.
 public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Sendable {
     /// Minimum plausible reading in Celsius (filters 0.0 and negative sentinel values).
     public static let minPlausibleCelsius: Double = FanSafetyLimits.minPlausibleCelsius
@@ -38,15 +39,26 @@ public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Send
     /// Monotonic seconds, replaceable in tests.
     private let now: @Sendable () -> TimeInterval
     private let lock = NSLock()
-    /// `nil` until a discovery finds at least one sensor; never empty.
-    private var cachedSensors: SensorSet?
-    /// An SMC that isn't answering yet (at login, say) usually does within seconds, but one
-    /// that never will shouldn't cost hundreds of calls on every poll.
-    private var retryDelay = firstRetryDelay
-    private var nextDiscovery = -TimeInterval.infinity
+    private var sensors = SensorSet([])
+    /// Every temperature key listed so far, and those of them that aren't a sensor yet. Some
+    /// never will be: Macs list keys for sensors they don't have.
+    private var listedKeys = Set<String>()
+    private var awaitedKeys: [String] = []
+    /// How many keys of any kind the longest list had.
+    private var listLength = 0
 
-    private static let firstRetryDelay: TimeInterval = 2
-    private static let longestRetryDelay: TimeInterval = 30
+    /// An SMC or sensor that isn't answering yet (at login, say) usually does within seconds,
+    /// but one that never will shouldn't cost hundreds of calls on every poll.
+    private var lookDelay = firstDelay
+    private var nextLook = -TimeInterval.infinity
+    /// Listing takes a couple of thousand calls, so a list that stays incomplete is read
+    /// less often still.
+    private var listingDelay = firstDelay
+    private var nextListing = -TimeInterval.infinity
+
+    private static let firstDelay: TimeInterval = 2
+    private static let longestLookDelay: TimeInterval = 30
+    private static let longestListingDelay: TimeInterval = 600
 
     public convenience init(reader: any SMCReading) {
         self.init(reader: reader, platform: .current)
@@ -74,133 +86,91 @@ public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Send
     /// With `wellKnownOnly`, polls only sensors with a known friendly name (a handful, against
     /// a couple of hundred on recent Macs). Falls back to polling every sensor when none is
     /// well known or none of them is readable right now, so the hottest well-known reading
-    /// (or, failing that, the hottest reading) is the same as a full read's. Discovery, the
-    /// first time, still reads every key once.
+    /// (or, failing that, the hottest reading) is the same as a full read's. Looking for
+    /// sensors covers every key either way.
     public func readTemperatures(wellKnownOnly: Bool) -> [TemperatureReading] {
-        guard let existing = loadCachedSensors() else {
-            let initial = discoverAndReadInitial()
-            guard wellKnownOnly else { return initial }
-            let known = initial.filter(\.isWellKnown)
-            return known.isEmpty ? initial : known
+        let (sensors, fresh) = lock.withLock { () -> (SensorSet, [String: Double]) in
+            let fresh = now() >= nextLook ? lookForSensors() : [:]
+            return (self.sensors, fresh)
         }
-        if wellKnownOnly && !existing.wellKnown.isEmpty {
-            let known = poll(sensors: existing.wellKnown)
+        if wellKnownOnly {
+            let known = poll(sensors.wellKnown, fresh: fresh)
             if !known.isEmpty { return known }
         }
-        return poll(sensors: existing.all)
+        return poll(sensors.all, fresh: fresh)
     }
 
-    /// Re-enumerates SMC keys and rebuilds the cached sensor list on demand.
+    /// Forgets every sensor and looks for them anew.
     public func rediscover() {
-        lock.lock()
-        defer { lock.unlock() }
-        _ = discoverUnlocked()
+        lock.withLock {
+            sensors = SensorSet([])
+            listedKeys = []
+            awaitedKeys = []
+            listLength = 0
+            lookDelay = Self.firstDelay
+            listingDelay = Self.firstDelay
+            nextListing = -.infinity
+            _ = lookForSensors()
+        }
     }
 
     // MARK: - Discovery & Filtering
 
-    private func loadCachedSensors() -> SensorSet? {
-        lock.lock()
-        defer { lock.unlock() }
-        return cachedSensors
-    }
-
-    private func discoverAndReadInitial() -> [TemperatureReading] {
-        lock.lock()
-        if let existing = cachedSensors {
-            lock.unlock()
-            return poll(sensors: existing.all)
+    /// Asks every awaited key, adds those that turn out to be sensors and returns what they
+    /// read. Call with the lock held.
+    private func lookForSensors() -> [String: Double] {
+        listKeysIfIncomplete()
+        var found: [String: Double] = [:]
+        awaitedKeys.removeAll { key in
+            guard let value = reader.readValue(key) else { return false }
+            guard Self.isTemperatureDataType(value.dataType) else { return true }
+            guard let celsius = Self.plausibleCelsius(value) else { return false }
+            found[key] = celsius
+            return true
         }
-        let initialReadings = now() >= nextDiscovery ? discoverUnlocked() : []
-        lock.unlock()
-        return initialReadings
-    }
-
-    /// Discovers and caches what was found, or schedules a retry when that is nothing.
-    private func discoverUnlocked() -> [TemperatureReading] {
-        let (sensors, readings) = performDiscoveryUnlocked()
-        if sensors.isEmpty {
-            cachedSensors = nil
-            nextDiscovery = now() + retryDelay
-            retryDelay = min(retryDelay * 2, Self.longestRetryDelay)
-        } else {
-            cachedSensors = SensorSet(sensors)
-            retryDelay = Self.firstRetryDelay
-        }
-        return readings
-    }
-
-    private func poll(sensors: [DiscoveredSensor]) -> [TemperatureReading] {
-        guard !sensors.isEmpty else { return [] }
-        var readings: [TemperatureReading] = []
-        readings.reserveCapacity(sensors.count)
-        for sensor in sensors {
-            guard let celsius = readPlausibleCelsius(for: sensor.key) else {
-                continue
+        if !found.isEmpty {
+            let new = found.keys.map { key in
+                let descriptor = SensorCatalog.describe(key: key, platform: platform)
+                return DiscoveredSensor(key: key, name: descriptor.name, group: descriptor.group,
+                                        isWellKnown: descriptor.isWellKnown)
             }
-            readings.append(
-                TemperatureReading(
-                    id: sensor.key,
-                    name: sensor.name,
-                    group: sensor.group,
-                    celsius: celsius,
-                    isWellKnown: sensor.isWellKnown
-                )
-            )
+            sensors = SensorSet((sensors.all + new).sorted(by: Self.compareSensors))
+            // Others may be about to wake up too.
+            lookDelay = Self.firstDelay
         }
-        return readings
+        nextLook = now() + lookDelay
+        lookDelay = min(lookDelay * 2, Self.longestLookDelay)
+        return found
     }
 
-    private func performDiscoveryUnlocked() -> ([DiscoveredSensor], [TemperatureReading]) {
-        let allKeys = reader.allKeys()
-        guard !allKeys.isEmpty else {
-            return ([], [])
+    /// `allKeys()` leaves out the keys it couldn't get, which only the SMC's own count reveals.
+    private func listKeysIfIncomplete() {
+        guard now() >= nextListing,
+              listLength == 0 || Double(listLength) < reader.readValue("#KEY")?.doubleValue ?? 0 else { return }
+        let keys = reader.allKeys()
+        // Finding none at all is quick, so that is simply repeated with the next look.
+        guard !keys.isEmpty else { return }
+        for key in keys where Self.isTemperatureKeyName(key) && listedKeys.insert(key).inserted {
+            awaitedKeys.append(key)
         }
-
-        var seen = Set<String>()
-        var discovered: [(sensor: DiscoveredSensor, initialCelsius: Double)] = []
-
-        for key in allKeys {
-            guard Self.isTemperatureKeyName(key), seen.insert(key).inserted else {
-                continue
-            }
-            guard let celsius = readPlausibleCelsius(for: key) else {
-                continue
-            }
-            let descriptor = SensorCatalog.describe(key: key, platform: platform)
-            let sensor = DiscoveredSensor(
-                key: key,
-                name: descriptor.name,
-                group: descriptor.group,
-                isWellKnown: descriptor.isWellKnown
-            )
-            discovered.append((sensor, celsius))
-        }
-
-        discovered.sort { lhs, rhs in
-            Self.compareSensors(lhs.sensor, rhs.sensor)
-        }
-
-        let sensors = discovered.map(\.sensor)
-        let readings = discovered.map { item in
-            TemperatureReading(
-                id: item.sensor.key,
-                name: item.sensor.name,
-                group: item.sensor.group,
-                celsius: item.initialCelsius,
-                isWellKnown: item.sensor.isWellKnown
-            )
-        }
-        return (sensors, readings)
+        listLength = max(listLength, keys.count)
+        nextListing = now() + listingDelay
+        listingDelay = min(listingDelay * 2, Self.longestListingDelay)
     }
 
-    private func readPlausibleCelsius(for key: String) -> Double? {
-        guard let value = reader.readValue(key),
-              Self.isTemperatureDataType(value.dataType),
-              let celsius = value.doubleValue,
-              Self.isPlausibleTemperature(celsius) else {
-            return nil
+    private func poll(_ sensors: [DiscoveredSensor], fresh: [String: Double]) -> [TemperatureReading] {
+        sensors.compactMap { sensor in
+            guard let celsius = fresh[sensor.key] ?? reader.readValue(sensor.key).flatMap(Self.plausibleCelsius) else {
+                return nil
+            }
+            return TemperatureReading(id: sensor.key, name: sensor.name, group: sensor.group,
+                                      celsius: celsius, isWellKnown: sensor.isWellKnown)
         }
+    }
+
+    private static func plausibleCelsius(_ value: SMCValue) -> Double? {
+        guard isTemperatureDataType(value.dataType), let celsius = value.doubleValue,
+              isPlausibleTemperature(celsius) else { return nil }
         return celsius
     }
 
