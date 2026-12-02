@@ -563,7 +563,10 @@ public final class AppModel {
             return applied.map { .holding(rpm: $0) } ?? .notApplied
         case .sensorBased(let curve):
             let sensor = curve.sensor.displayName
-            if let applied { return .curve(sensor: sensor, rpm: applied) }
+            if let applied {
+                // Without a reading it no longer sets the speed, which is on its way back to Auto.
+                return curvesWithoutReading.contains(fan.index) ? .holding(rpm: applied) : .curve(sensor: sensor, rpm: applied)
+            }
             if failedFans.contains(fan.index) { return .notApplied }
             return curvesWithoutReading.contains(fan.index) ? .curveWithoutReading : .curveStarting(sensor: sensor)
         }

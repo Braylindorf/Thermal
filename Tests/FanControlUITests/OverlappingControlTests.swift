@@ -80,6 +80,21 @@ final class OverlappingControlTests: XCTestCase {
         XCTAssertEqual(h.model.status(for: h.model.fans[0]), .curveWithoutReading)
     }
 
+    func testACurveWithoutAReadingIsNotNamedWhileItsFanCannotBeHandedBack() async {
+        let h = Harness()
+        await h.start()
+        h.model.setSensorCurve(SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 90), for: 0, isFinal: true)
+        await h.settle()
+        let held = h.control.forced[0] ?? 0
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .curve(sensor: "CPU", rpm: held))
+
+        h.temperatures.readings = []
+        h.control.autoError = .rejected("No.")
+        await h.poll()
+        XCTAssertEqual(h.control.forced[0], held)
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .holding(rpm: held))
+    }
+
     func testAnOlderRefusalDoesNotClearTheNewerPendingPreset() async {
         let h = Harness()
         await h.start()
