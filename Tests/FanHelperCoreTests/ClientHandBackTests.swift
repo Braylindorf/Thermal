@@ -76,10 +76,10 @@ private final class ClientHardware: FanHardware {
     func count() throws -> Int { 1 }
     func ratedRange(_ index: Int) throws -> (min: Double, max: Double) { (1200, 5779) }
     func manualTarget(_ index: Int) throws -> Int? { target }
-    func hold(_ index: Int, rpm: Int, checkSafety: (Int?) throws -> Void) throws {
+    func hold(_ index: Int, rpm: Int, checkSafety: (Int) throws -> Void) throws {
         target = rpm
         try duringHold()
-        try checkSafety(nil)
+        try checkSafety(5779)
     }
     func setAuto(_ index: Int) throws -> Bool {
         defer { target = nil }

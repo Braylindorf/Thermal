@@ -6,7 +6,7 @@ import XCTest
 final class ChangingFanRangeTests: XCTestCase {
     func testRisingMaximumDuringManualEntryStopsAHotHoldBeforeWritingTheTarget() {
         let (controller, smc) = fixture(celsius: 104)
-        smc.raiseMaximumOn = "F0Md"
+        smc.changeMaximumOn = "F0Md"
 
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 5779, lastSeenRevertID: nil)) {
             guard case FanControlError.rejected = $0 else {
@@ -21,7 +21,7 @@ final class ChangingFanRangeTests: XCTestCase {
 
     func testRisingMaximumDuringManualEntryAllowsACoolHold() throws {
         let (controller, smc) = fixture(celsius: 65)
-        smc.raiseMaximumOn = "F0Md"
+        smc.changeMaximumOn = "F0Md"
 
         XCTAssertEqual(try controller.setTarget(0, rpm: 5779, lastSeenRevertID: nil), 5779)
         XCTAssertEqual(smc.target, 5779)
@@ -38,7 +38,7 @@ final class ChangingFanRangeTests: XCTestCase {
 
         smc.celsius = 65
         smc.writes.removeAll()
-        smc.raiseMaximumOn = "F0Md"
+        smc.changeMaximumOn = "F0Md"
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 5779, lastSeenRevertID: nil)) {
             XCTAssertEqual($0 as? FanControlError, .revertNotSeen(revert))
         }
@@ -48,7 +48,7 @@ final class ChangingFanRangeTests: XCTestCase {
 
     func testRisingMaximumDuringTargetWriteStopsAHotHold() {
         let (controller, smc) = fixture(celsius: 104)
-        smc.raiseMaximumOn = "F0Tg"
+        smc.changeMaximumOn = "F0Tg"
         smc.missMaximumAfterWritingTarget = true
 
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 5779, lastSeenRevertID: nil)) {
@@ -58,6 +58,17 @@ final class ChangingFanRangeTests: XCTestCase {
         }
         XCTAssertEqual(controller.lastRevert?.cause, .thermal)
         XCTAssertEqual(smc.mode, 0)
+    }
+
+    func testAMaximumThatFallsDuringTheTargetWriteEndsTheHold() {
+        let (controller, smc) = fixture(celsius: 65)
+        smc.changeMaximumOn = "F0Tg"
+        smc.changedMaximum = 5500
+
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 5779, lastSeenRevertID: nil))
+        XCTAssertEqual(smc.mode, 0)
+        XCTAssertEqual(controller.state().forcedTargets, [:])
+        XCTAssertEqual(controller.lastRevert?.cause, .hardware)
     }
 
     func testOneUnreadableRangeAfterWritingDoesNotOverrideFullSpeed() throws {
@@ -85,7 +96,8 @@ final class ChangingFanRangeTests: XCTestCase {
         var mode: UInt8 = 0
         var target: Double = 1200
         var maximum: Float = 5779
-        var raiseMaximumOn: String?
+        var changeMaximumOn: String?
+        var changedMaximum: Float = 6200
         var missMaximumAfterWritingTarget = false
         var remainingMaximumMisses = 0
         var writes: [String] = []
@@ -111,7 +123,7 @@ final class ChangingFanRangeTests: XCTestCase {
 
         func write(_ register: SMCValue, _ bytes: [UInt8]) {
             writes.append(register.key)
-            if register.key == raiseMaximumOn { maximum = 6200 }
+            if register.key == changeMaximumOn { maximum = changedMaximum }
             if register.key == "F0Md" { mode = bytes[0] }
             if register.key == "F0Tg" {
                 target = SMCValue(key: register.key, dataType: register.dataType, bytes: bytes).doubleValue!

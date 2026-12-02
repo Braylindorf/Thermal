@@ -131,8 +131,8 @@ func run(_ arguments: [String]) throws -> Int32 {
         }
     case let args where args.count == 2 && args[0] == "--key" && args[1].utf8.count == 4:
         let connection = try SMCConnection()
-        guard let value = connection.readValue(args[1]) else {
-            print("\(args[1]) absent or unreadable")
+        guard let value = try connection.readRegister(args[1]) else {
+            print("\(args[1]) absent")
             return 1
         }
         print(describe(value))

@@ -37,7 +37,7 @@ private final class StubbornHardware: FanHardware {
     func count() throws -> Int { 1 }
     func ratedRange(_ index: Int) throws -> (min: Double, max: Double) { (1200, 5779) }
     func manualTarget(_ index: Int) throws -> Int? { target }
-    func hold(_ index: Int, rpm: Int, checkSafety: (Int?) throws -> Void) throws { target = rpm }
+    func hold(_ index: Int, rpm: Int, checkSafety: (Int) throws -> Void) throws { target = rpm }
     func setAuto(_ index: Int) throws -> Bool {
         if refusesAuto { throw FanControlError.rejected("The SMC would not return to Auto.") }
         defer { target = nil }

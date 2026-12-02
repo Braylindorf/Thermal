@@ -59,7 +59,7 @@ package final class SMCFanHardware {
         return rpm
     }
 
-    package func hold(_ index: Int, rpm: Int, checkSafety: (Int?) throws -> Void) throws {
+    package func hold(_ index: Int, rpm: Int, checkSafety: (_ ratedMaximum: Int) throws -> Void) throws {
         try validateIndex(index)
         let ratedMaximum = try validatedMaximum(index, rpm: rpm)
 
@@ -88,7 +88,7 @@ package final class SMCFanHardware {
         for attempt in 0...10 {
             try checkSafety(latestMaximum)
             if let actual = try manualTarget(index), abs(actual - rpm) <= 1 {
-                try checkSafety(nil)
+                try checkSafety(validatedMaximum(index, rpm: rpm))
                 return
             }
             if attempt < 10 { pause(0.05) }

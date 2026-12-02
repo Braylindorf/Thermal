@@ -7,8 +7,8 @@ package protocol FanHardware: AnyObject {
     func count() throws -> Int
     func ratedRange(_ index: Int) throws -> (min: Double, max: Double)
     func manualTarget(_ index: Int) throws -> Int?
-    /// Supplies the validated maximum during the write, and nil to refresh it at confirmation.
-    func hold(_ index: Int, rpm: Int, checkSafety: (Int?) throws -> Void) throws
+    /// Gives `checkSafety` the latest rated maximum, the last time after the speed was confirmed.
+    func hold(_ index: Int, rpm: Int, checkSafety: (_ ratedMaximum: Int) throws -> Void) throws
     func setAuto(_ index: Int) throws -> Bool
     func clearUnlock() throws -> Bool
     func temperatureScan(including needed: Set<String>, countingMisses: Bool)
@@ -171,9 +171,7 @@ package final class FanController {
                 let reason = self.checkTemperature(fresh: false, revertOnTrip: false)
                 guard reason != nil || self.lastRevert?.refuses(seenID: lastSeenRevertID, atRatedMaximum: false) == true
                 else { return }
-                // A single missed confirmation read should not take away Full Blast.
-                let latest = maximum ?? self.ratedMaximum(index) ?? self.ratedMaximum(index)
-                let atRatedMaximum = applied == latest
+                let atRatedMaximum = applied == maximum
                 if let reason, !atRatedMaximum {
                     throw HoldStopped.tooHot(reason)
                 }
