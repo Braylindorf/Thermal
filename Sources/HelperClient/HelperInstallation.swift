@@ -239,9 +239,17 @@ enum HelperInstallation {
         "do shell script " + scriptLiteral(command) + " with administrator privileges"
     }
 
+    /// What the script had to say, out of what osascript made of it, such as
+    /// `0:138: execution error: First line.<carriage return>Second line. (1)`.
     static func administrationError(_ message: String) -> FanControlError {
-        let detail = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        var detail = message.trimmingCharacters(in: .whitespacesAndNewlines)
         if detail.hasSuffix("(-128)") { return .installCancelled }
+        detail = detail.replacingOccurrences(of: "\r", with: "\n")
+        if let prefix = detail.range(of: #"(?m)^\d+:\d+: execution error: "#, options: .regularExpression) {
+            detail = detail[prefix.upperBound...]
+                .replacingOccurrences(of: #" \(-?\d+\)$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         return .installFailed(detail.isEmpty ? "The administrator command failed." : detail)
     }
 

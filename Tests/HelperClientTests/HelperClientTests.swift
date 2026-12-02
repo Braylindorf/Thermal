@@ -128,8 +128,33 @@ final class HelperClientTests: XCTestCase {
 
     func testAdministratorCancellationMapping() {
         XCTAssertEqual(HelperInstallation.administrationError("execution error: User canceled. (-128)\n"), .installCancelled)
-        XCTAssertEqual(HelperInstallation.administrationError("failed (1)"), .installFailed("failed (1)"))
+        XCTAssertEqual(HelperInstallation.administrationError("0:138: execution error: Cancelado. (-128)\n"), .installCancelled)
         XCTAssertEqual(HelperInstallation.administrationError(""), .installFailed("The administrator command failed."))
+        XCTAssertEqual(HelperInstallation.administrationError("0:9: execution error:  (1)\n"),
+                       .installFailed("The administrator command failed."))
+    }
+
+    func testSetupErrorsReadAsTheScriptWroteThem() throws {
+        // The real osascript, without the administrator part, so what it adds is what it adds.
+        func message(_ command: String) throws -> FanControlError {
+            let process = Process()
+            let errors = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", "do shell script " + HelperInstallation.scriptLiteral(command)]
+            process.standardError = errors
+            try process.run()
+            let data = errors.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 1)
+            return HelperInstallation.administrationError(String(decoding: data, as: UTF8.self))
+        }
+        XCTAssertEqual(try message("echo 'It failed: 5 (of 6).' >&2\necho 'Try again.' >&2\nexit 1"),
+                       .installFailed("It failed: 5 (of 6).\nTry again."))
+        XCTAssertEqual(try message("echo 'Ends in a number (-128)' >&2\nexit 3"), .installFailed("Ends in a number (-128)"))
+        XCTAssertEqual(HelperInstallation.administrationError("osascript[1:2] A warning.\n0:138: execution error: It failed. (1)\n"),
+                       .installFailed("It failed."))
+        XCTAssertEqual(HelperInstallation.administrationError("Something else entirely"), .installFailed("Something else entirely"))
+        XCTAssertEqual(HelperInstallation.administrationError("failed (1)"), .installFailed("failed (1)"))
     }
 
     func testStatusMapping() {
