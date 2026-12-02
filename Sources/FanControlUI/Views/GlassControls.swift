@@ -95,7 +95,7 @@ struct GlassSegmentedControl<Value: Hashable>: View {
                     .allowsHitTesting(false)
                     .animation(reduceMotion ? nil : Motion.lens, value: selection)
                     .animation(reduceMotion ? nil : Motion.lens, value: isDragging)
-                    .animation(reduceMotion ? nil : Motion.control, value: isInteracting)
+                    .animation(reduceMotion ? nil : (isInteracting ? Motion.press : Motion.release), value: isInteracting)
             }
         }
         .coordinateSpace(name: trackSpace)
@@ -140,6 +140,10 @@ struct GlassSegmentedControl<Value: Hashable>: View {
         }
         .fixedSize()
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: activeValue)
+        // A light tick on a Force Touch trackpad as a drag snaps the lens to another option.
+        .sensoryFeedback(.alignment, trigger: dragTarget) { old, new in
+            old != nil && new != nil && old != new
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(label)
     }
@@ -231,7 +235,78 @@ private struct GlassLens: View {
             }
             .shadow(color: .black.opacity(dark ? 0.28 : 0.14), radius: 2.5, y: 1)
             .frame(width: width, height: height)
-            .scaleEffect(x: isInteracting ? 1.04 : 1, y: isInteracting ? 1.06 : 1)
+            .scaleEffect(x: isInteracting ? 1.08 : 1, y: isInteracting ? 1.14 : 1)
+    }
+}
+
+/// Makes a Liquid Glass control respond to the pointer the way the system's own controls do:
+/// a soft sheen that follows the pointer while hovering, the glass swelling and brightening
+/// under a press, and a springy settle with a slight wobble when it is let go.
+///
+/// Apply it after the glass so the sheen sits on top of the glass's specular rim and the whole
+/// lens (glass, tint and label) scales as one piece.
+struct LiquidGlassInteraction<S: Shape>: ViewModifier {
+    let shape: S
+    let isPressed: Bool
+    var pressScale: CGFloat
+
+    @State private var hovering = false
+    /// Where the pointer last was, kept after it leaves so the sheen fades out in place.
+    @State private var lastPointer: CGPoint?
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var pressed: Bool { isPressed && isEnabled }
+
+    private var sheenOpacity: Double {
+        if reduceTransparency || !isEnabled { return 0 }
+        let dark = colorScheme == .dark
+        if pressed { return dark ? 0.26 : 0.5 }
+        if hovering { return dark ? 0.13 : 0.3 }
+        return 0
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                switch phase {
+                case .active(let location):
+                    lastPointer = location
+                    if !hovering { hovering = true }
+                case .ended:
+                    hovering = false
+                }
+            }
+            .overlay {
+                GeometryReader { proxy in
+                    let size = proxy.size
+                    let center = lastPointer.map {
+                        UnitPoint(x: $0.x / max(size.width, 1), y: $0.y / max(size.height, 1))
+                    } ?? .center
+                    RadialGradient(
+                        colors: [Color.white, Color.white.opacity(0)],
+                        center: center,
+                        startRadius: 0,
+                        endRadius: max(size.width, size.height) * (pressed ? 1.0 : 0.8)
+                    )
+                    .opacity(sheenOpacity)
+                    .blendMode(.plusLighter)
+                }
+                .clipShape(shape)
+                .allowsHitTesting(false)
+                .animation(reduceMotion ? nil : Motion.hover, value: sheenOpacity)
+            }
+            .scaleEffect(pressed && !reduceMotion ? pressScale : 1)
+            .animation(reduceMotion ? nil : (pressed ? Motion.press : Motion.release), value: pressed)
+    }
+}
+
+extension View {
+    /// Adds pointer sheen, press swell and a springy release to a Liquid Glass control.
+    func liquidGlassInteraction<S: Shape>(_ shape: S, isPressed: Bool, pressScale: CGFloat = 1.05) -> some View {
+        modifier(LiquidGlassInteraction(shape: shape, isPressed: isPressed, pressScale: pressScale))
     }
 }
 
@@ -239,43 +314,28 @@ private struct GlassLens: View {
 /// action buttons.
 struct ControlCenterIconButtonStyle: ButtonStyle {
     var size: CGFloat = Theme.headerHeight
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        let base = configuration.label
+        configuration.label
             .foregroundStyle(.primary)
             .frame(width: size, height: size)
             .contentShape(Circle())
             .controlCenterCircleGlass(interactive: true)
-        if #available(macOS 26.0, *) {
-            base
-        } else {
-            base
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
-        }
+            .liquidGlassInteraction(Circle(), isPressed: configuration.isPressed, pressScale: 1.1)
     }
 }
 
 /// A capsule interactive Control Center glass button with the same smoked legibility backing as
 /// the rest of the panel.
 struct ControlCenterCapsuleButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     func makeBody(configuration: Configuration) -> some View {
-        let base = configuration.label
+        configuration.label
             .foregroundStyle(.primary)
             .padding(.horizontal, 14)
             .frame(minHeight: 30)
             .contentShape(Capsule())
             .controlCenterCapsuleGlass(interactive: true)
-        if #available(macOS 26.0, *) {
-            base
-        } else {
-            base
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
-        }
+            .liquidGlassInteraction(Capsule(), isPressed: configuration.isPressed, pressScale: 1.06)
     }
 }
 

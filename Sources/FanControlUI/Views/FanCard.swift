@@ -16,6 +16,7 @@ struct FansSection: View {
             }
             .padding(Theme.modulePadding)
             .controlCenterGlass(cornerRadius: Theme.moduleRadius)
+            .detailsStage(0)
         } else if model.fans.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeader(title: "Fans")
@@ -27,10 +28,12 @@ struct FansSection: View {
             }
             .padding(Theme.modulePadding)
             .controlCenterGlass(cornerRadius: Theme.moduleRadius)
+            .detailsStage(0)
         } else {
             VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
-                ForEach(model.fans) { fan in
+                ForEach(Array(model.fans.enumerated()), id: \.element.id) { stage, fan in
                     FanCard(model: model, fan: fan)
+                        .detailsStage(stage)
                 }
             }
         }
@@ -69,6 +72,8 @@ struct FanCard: View {
                 Text(Format.rpm(fan.currentRPM))
                     .font(.system(.title2, design: .rounded).weight(.semibold))
                     .monospacedDigit()
+                    .contentTransition(.numericText(value: fan.currentRPM))
+                    .animation(reduceMotion ? nil : Motion.readout, value: fan.currentRPM)
                 Text("rpm").font(.callout).foregroundStyle(.supporting)
                 Spacer(minLength: 8)
                 statusText
@@ -137,6 +142,8 @@ struct FanCard: View {
         .font(.caption)
         .foregroundStyle(.supporting)
         .monospacedDigit()
+        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .trailing)))
+        .animation(reduceMotion ? nil : Motion.control, value: statusSpoken)
     }
 
     private var statusSpoken: String {

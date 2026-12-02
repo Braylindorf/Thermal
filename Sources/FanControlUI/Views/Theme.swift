@@ -32,27 +32,105 @@ enum Theme {
 /// Unified native macOS motion timings shared across the panel.
 enum Motion {
     /// Expanding the `Fans & Sensors` or `All sensors` section.
-    static let expand: Animation = .spring(duration: 0.30, bounce: 0.04)
+    static let expand: Animation = .spring(duration: 0.42, bounce: 0.12)
     /// Collapsing the `Fans & Sensors` section cleanly without a long spring tail.
-    static let collapse: Animation = .easeOut(duration: 0.22)
+    static let collapse: Animation = .spring(duration: 0.28, bounce: 0)
     /// Navigating between the main panel and Settings.
-    static let page: Animation = .easeOut(duration: 0.20)
+    static let page: Animation = .spring(duration: 0.36, bounce: 0.08)
     /// Inline control state transitions (chevrons, mode swaps, presets).
-    static let control: Animation = .spring(duration: 0.22, bounce: 0.0)
-    /// Tactile segmented lens glide.
-    static let lens: Animation = .spring(duration: 0.26, bounce: 0.08)
+    static let control: Animation = .spring(duration: 0.26, bounce: 0.1)
+    /// Tactile segmented lens glide, with the small overshoot of the system's own lens.
+    static let lens: Animation = .spring(duration: 0.34, bounce: 0.26)
+    /// Glass swelling under the pointer as a button goes down.
+    static let press: Animation = .spring(duration: 0.2, bounce: 0.18)
+    /// Glass settling back with a soft wobble when the button is let go.
+    static let release: Animation = .spring(duration: 0.5, bounce: 0.42)
+    /// The pointer sheen fading in and out on hover.
+    static let hover: Animation = .easeOut(duration: 0.18)
+    /// Live readouts rolling to a new value.
+    static let readout: Animation = .smooth(duration: 0.4)
 }
 
 private struct GlassRevealAlphaKey: EnvironmentKey {
     static let defaultValue: CGFloat = 1
 }
 
+private struct DetailsRevealProgressKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 1
+}
+
 extension EnvironmentValues {
     /// Live 0...1 reveal alpha fed directly to `NSGlassEffectView.alphaValue` during smooth
     /// expand/collapse animations so the glass, specular rim, scrim, and content fade in lockstep.
+    /// Nested reveals multiply into it, so a card fading in inside a page that is fading in
+    /// never shows brighter glass than its page.
     var glassRevealAlpha: CGFloat {
         get { self[GlassRevealAlphaKey.self] }
         set { self[GlassRevealAlphaKey.self] = newValue }
+    }
+
+    /// Raw 0...1 progress of the `Fans & Sensors` reveal, read by each module so they can
+    /// cascade in one after another rather than appearing as one rigid block.
+    var detailsRevealProgress: CGFloat {
+        get { self[DetailsRevealProgressKey.self] }
+        set { self[DetailsRevealProgressKey.self] = newValue }
+    }
+}
+
+/// Fades a group of glass modules in or out together: glass, rim, scrim and content share one
+/// alpha, and the group glides a few points along `slide`. Used as an animatable transition
+/// (`progress` 0 = gone, 1 = in place) for page pushes and section reveals.
+struct GlassRevealModifier: ViewModifier, Animatable {
+    var progress: CGFloat
+    var slide: CGSize = .zero
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let clamped = min(max(progress, 0), 1)
+        content
+            .transformEnvironment(\.glassRevealAlpha) { $0 *= clamped }
+            .opacity(clamped)
+            .offset(x: (1 - progress) * slide.width, y: (1 - progress) * slide.height)
+    }
+}
+
+extension AnyTransition {
+    /// Slides a page of glass modules a short way in from (and back out to) `edge`, fading the
+    /// native glass in lockstep with its content.
+    static func glassPage(from edge: HorizontalEdge, reduceMotion: Bool) -> AnyTransition {
+        let distance: CGFloat = reduceMotion ? 0 : (edge == .leading ? -28 : 28)
+        return .modifier(
+            active: GlassRevealModifier(progress: 0, slide: CGSize(width: distance, height: 0)),
+            identity: GlassRevealModifier(progress: 1, slide: CGSize(width: distance, height: 0))
+        )
+    }
+}
+
+/// Places one module in the `Fans & Sensors` cascade: later modules start a beat after earlier
+/// ones on the way in, and leave first on the way out.
+private struct DetailsStageModifier: ViewModifier {
+    let stage: Int
+    @Environment(\.detailsRevealProgress) private var progress
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let delay = min(CGFloat(stage) * 0.1, 0.3)
+        let local = reduceMotion ? progress : (progress - delay) / 0.7
+        content.modifier(GlassRevealModifier(
+            progress: min(local, 1.04),
+            slide: CGSize(width: 0, height: reduceMotion ? 0 : -14)
+        ))
+    }
+}
+
+extension View {
+    /// Joins the `Fans & Sensors` cascade at position `stage` (0 = first in).
+    func detailsStage(_ stage: Int) -> some View {
+        modifier(DetailsStageModifier(stage: stage))
     }
 }
 

@@ -139,6 +139,7 @@ struct TemperatureSection: View {
 struct HeadlineTile: View {
     let item: HeadlineTemperature
     let unit: TemperatureUnit
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let heat = HeatLevel(celsius: item.celsius)
@@ -158,6 +159,8 @@ struct HeadlineTile: View {
                 .foregroundStyle(heat.color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
+                .contentTransition(.numericText(value: item.celsius))
+                .animation(reduceMotion ? nil : Motion.readout, value: item.celsius)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)

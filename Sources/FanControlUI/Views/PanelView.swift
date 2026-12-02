@@ -14,18 +14,16 @@ struct PanelView: View {
         }
     }
 
-    private var pageTransition: AnyTransition {
-        reduceMotion ? .identity : .opacity
-    }
-
     var body: some View {
         ZStack(alignment: .top) {
+            // Settings pushes in from the trailing edge and the main page steps back toward
+            // the leading edge, then the reverse on the way back.
             if showingSettings {
                 SettingsPage(model: model) { setShowingSettings(false) }
-                    .transition(pageTransition)
+                    .transition(.glassPage(from: .trailing, reduceMotion: reduceMotion))
             } else {
                 MainPage(model: model) { setShowingSettings(true) }
-                    .transition(pageTransition)
+                    .transition(.glassPage(from: .leading, reduceMotion: reduceMotion))
             }
         }
         .background {
@@ -80,8 +78,9 @@ struct MainPage: View {
                 VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
                     FansSection(model: model)
                     TemperatureSection(model: model)
+                        .detailsStage(max(model.fans.count, 1))
                 }
-                .modifier(DetailsRevealModifier(progress: revealProgress, reduceMotion: reduceMotion))
+                .modifier(DetailsRevealModifier(progress: revealProgress))
                 .allowsHitTesting(showingDetails)
             }
         }
@@ -144,11 +143,11 @@ struct MainPage: View {
     }
 }
 
-/// Drives `glassRevealAlpha` (fed directly into each card's `NSGlassEffectView.alphaValue`),
-/// content opacity, and a gentle vertical glide in frame-by-frame lockstep.
+/// Publishes the reveal's progress frame by frame. Each module reads it through
+/// `detailsStage(_:)` and fades its own glass (`NSGlassEffectView.alphaValue`), content and
+/// glide in lockstep, a beat after the module above it.
 private struct DetailsRevealModifier: ViewModifier, Animatable {
     var progress: CGFloat
-    let reduceMotion: Bool
 
     var animatableData: CGFloat {
         get { progress }
@@ -156,11 +155,7 @@ private struct DetailsRevealModifier: ViewModifier, Animatable {
     }
 
     func body(content: Content) -> some View {
-        let clamped = min(max(progress, 0), 1)
-        content
-            .environment(\.glassRevealAlpha, clamped)
-            .opacity(clamped)
-            .offset(y: reduceMotion ? 0 : (1 - clamped) * -12)
+        content.environment(\.detailsRevealProgress, progress)
     }
 }
 
@@ -172,14 +167,17 @@ private struct DetailsTogglePill: View {
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var peakRPM: Double { model.fans.map(\.currentRPM).max() ?? 0 }
+
     private var fanSummary: String? {
         guard !model.fans.isEmpty else { return nil }
-        let peak = model.fans.map(\.currentRPM).max() ?? 0
-        if peak < 100 && !model.anyFanForced {
+        if peakRPM < 100 && !model.anyFanForced {
             return "Resting"
         }
-        return "\(Format.rpm(peak)) rpm"
+        return "\(Format.rpm(peakRPM)) rpm"
     }
+
+    private var hottest: Double { model.headlineTemperatures.map(\.celsius).max() ?? 0 }
 
     private var tempSummary: (text: String, heat: HeatLevel)? {
         guard let reading = model.headlineTemperatures.max(by: { $0.celsius < $1.celsius }) else { return nil }
@@ -205,6 +203,7 @@ private struct DetailsTogglePill: View {
                     if let fanSummary {
                         Text(fanSummary)
                             .foregroundStyle(.supporting)
+                            .contentTransition(.numericText(value: peakRPM))
                     }
                     if fanSummary != nil && tempSummary != nil {
                         Text("·")
@@ -213,8 +212,11 @@ private struct DetailsTogglePill: View {
                     if let tempSummary {
                         Text(tempSummary.text)
                             .foregroundStyle(tempSummary.heat == .normal ? AnyShapeStyle(.supporting) : AnyShapeStyle(tempSummary.heat.color))
+                            .contentTransition(.numericText(value: hottest))
                     }
                 }
+                .animation(reduceMotion ? nil : Motion.readout, value: peakRPM)
+                .animation(reduceMotion ? nil : Motion.readout, value: hottest)
                 .font(.caption.weight(.medium))
                 .monospacedDigit()
                 .lineLimit(1)
@@ -232,20 +234,10 @@ private struct DetailsTogglePill: View {
 }
 
 private struct DetailsToggleButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     func makeBody(configuration: Configuration) -> some View {
-        if #available(macOS 26.0, *) {
-            // Native `.interactive()` Liquid Glass supplies press/hover lensing without
-            // distorting the glass boundary via an external scale transform.
-            configuration.label
-                .controlCenterCapsuleGlass(interactive: true)
-        } else {
-            configuration.label
-                .controlCenterCapsuleGlass(interactive: true)
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
-        }
+        configuration.label
+            .controlCenterCapsuleGlass(interactive: true)
+            .liquidGlassInteraction(Capsule(), isPressed: configuration.isPressed, pressScale: 1.025)
     }
 }
 

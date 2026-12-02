@@ -47,11 +47,17 @@ struct PresetButton: View {
     let disabledReason: String?
     let action: () -> Void
 
+    /// Bumped each time this tile is picked, so its glyph gives the same little hop a Control
+    /// Center toggle gives when it turns on.
+    @State private var bounce = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         Button(action: action) {
             VStack(spacing: 5) {
                 Image(systemName: preset.symbol)
                     .font(.system(size: 18, weight: .medium))
+                    .symbolEffect(.bounce.up.byLayer, options: .speed(1.2), value: bounce)
                     .frame(height: 22)
                 Text(preset.title)
                     .font(.caption.weight(.semibold))
@@ -62,6 +68,11 @@ struct PresetButton: View {
         }
         .buttonStyle(PresetButtonStyle(state: state))
         .disabled(disabledReason != nil)
+        .onChange(of: state) { old, new in
+            // On the pick itself, or when the fans land on this preset from elsewhere; not
+            // again when a pick it already showed is confirmed.
+            if !reduceMotion && old == .idle && new != .idle { bounce += 1 }
+        }
         .accessibilityLabel(preset.title)
         .accessibilityHint(disabledReason ?? preset.explanation)
         .accessibilityValue(state == .applying ? "Applying" : "")
@@ -82,7 +93,7 @@ struct PresetButtonStyle: ButtonStyle {
         // Each preset is its own floating interactive Liquid Glass tile: crystal-clear when
         // idle, glowing accent-tinted glass when active, and softly tinted with a crisp accent
         // rim while applying so it never claims to be applied before the helper confirms.
-        let tile = configuration.label
+        configuration.label
             .foregroundStyle(state == .active ? Color.white : Color.primary)
             .controlCenterGlass(
                 cornerRadius: Theme.tileRadius,
@@ -95,17 +106,10 @@ struct PresetButtonStyle: ButtonStyle {
                     shape.strokeBorder(Color.accentColor, lineWidth: increased ? 2 : 1.5)
                 }
             }
-            .opacity(isEnabled ? 1 : 0.45)
             // The pick itself shows at once; only the settle into the active tile eases.
             .animation(reduceMotion || state == .applying ? nil : Motion.control, value: state)
-
-        if #available(macOS 26.0, *) {
-            tile
-        } else {
-            tile
-                .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: pressed)
-        }
+            .liquidGlassInteraction(shape, isPressed: pressed, pressScale: 1.05)
+            .opacity(isEnabled ? 1 : 0.45)
     }
 
     private func glassTint(pressed: Bool) -> Color? {
