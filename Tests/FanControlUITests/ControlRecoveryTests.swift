@@ -223,6 +223,38 @@ final class FailedWriteTests: XCTestCase {
         XCTAssertEqual(h.control.forced, [0: 3000])
     }
 
+    func testAReplacedSpeedIsNeverSentNorBlamedOnItsReplacement() async {
+        let gone = SensorCurve(sensor: .sensor(id: "Tz01", name: "Not read yet"))
+        let preset = SavedPreset(name: "Mine", modes: [0: .sensorBased(gone)])
+        // Still in the queue, and taken off it but waiting out the slider's throttle.
+        for throttled in [false, true] {
+            let turn = Gate()
+            let h = Harness { $0.holdThrottledSpeeds(at: turn) }
+            await h.start()
+            h.model.settings.readout = .temperature
+            await h.settle()
+            if throttled {
+                h.model.setCustomSpeed(2500, for: 0, isFinal: true)
+                await h.settle()
+            }
+            h.control.clearCalls()
+            h.control.targetError = .rejected("No.")
+            h.model.setCustomSpeed(3000, for: 0, isFinal: !throttled)
+            if throttled { await waitUntil { turn.waiting == 1 } }
+            h.model.applySavedPreset(preset)
+            turn.open()
+            await h.settle()
+            XCTAssertTrue(h.control.targetCalls.isEmpty)
+            XCTAssertFalse(h.model.failedFans.contains(0))
+            XCTAssertNil(h.model.message)
+
+            h.control.targetError = nil
+            h.temperatures.readings.append(TemperatureReading(id: "Tz01", name: "Here now", group: .other, celsius: 70, isWellKnown: false))
+            await h.poll()
+            XCTAssertNotNil(h.control.forced[0])
+        }
+    }
+
     func testAHelperThatKeepsDyingOnTheWriteIsNotRetriedForever() async {
         let h = Harness()
         await h.start()

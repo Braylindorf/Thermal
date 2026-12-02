@@ -1166,9 +1166,15 @@ public final class AppModel {
 
     // MARK: - User actions
 
+    /// Notes a new choice for these fans. It replaces any speed still waiting to be sent for
+    /// them, even when its own can't be worked out yet (a curve without a reading).
     private func recordChoice(for fans: some Sequence<Int>) {
         choiceRevision += 1
-        for fan in fans { latestChoiceByFan[fan] = choiceRevision }
+        for fan in fans {
+            latestChoiceByFan[fan] = choiceRevision
+            queue.removeAll { if case .target(fan, _, _) = $0 { return true } else { return false } }
+        }
+        syncApplyingFans()
     }
 
     public func applyPreset(_ preset: FanPreset) {
@@ -1566,10 +1572,11 @@ public final class AppModel {
             if case .target(let fan, _, true) = op, let last = lastTargetSentAt[fan] {
                 let wait = config.sliderThrottle - config.now().timeIntervalSince(last)
                 if wait > 0 {
+                    let choice = latestChoiceByFan[fan]
                     startOwedRefresh() // nothing is with the helper while this waits
                     await config.sleeper(wait)
-                    // A newer request for this fan arrived while waiting: it supersedes this one.
-                    if queue.contains(where: { $0.fan == fan || $0 == .allAuto }) { continue }
+                    // A newer choice or request for this fan arrived while waiting: it supersedes this one.
+                    if latestChoiceByFan[fan] != choice || queue.contains(where: { $0.fan == fan || $0 == .allAuto }) { continue }
                 }
             }
             // The user's wish for this fan was withdrawn while the write waited its turn (the
