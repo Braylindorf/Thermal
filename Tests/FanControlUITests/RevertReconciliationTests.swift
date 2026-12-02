@@ -140,6 +140,24 @@ final class RevertReconciliationTests: XCTestCase {
     }
 
     func testRestoringSpeedsKeepsAFanChosenSinceTheyWereStopped() async {
+        let h = await partlySuspended()
+        h.model.restoreSuspendedSettings()
+        await h.settle()
+        XCTAssertEqual(h.control.forced, [0: 3600, 1: 1200])
+    }
+
+    func testASecondRevertKeepsBothSetsOfSpeedsAvailableForRestore() async {
+        let h = await partlySuspended()
+        h.control.dropControl(reason: reason, id: "second-timeout")
+        await h.poll()
+        XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 3600), 1: .custom(rpm: 1200)])
+
+        h.model.restoreSuspendedSettings()
+        await h.settle()
+        XCTAssertEqual(h.control.forced, [0: 3600, 1: 1200])
+    }
+
+    private func partlySuspended() async -> Harness {
         let h = Harness()
         await h.start()
         h.model.applyPreset(.fullBlast)
@@ -159,9 +177,6 @@ final class RevertReconciliationTests: XCTestCase {
         await h.settle()
         XCTAssertEqual(h.control.forced, [0: 3600])
         XCTAssertEqual(h.model.suspendedIntent, [1: .custom(rpm: 1200)])
-
-        h.model.restoreSuspendedSettings()
-        await h.settle()
-        XCTAssertEqual(h.control.forced, [0: 3600, 1: 1200])
+        return h
     }
 }

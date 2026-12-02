@@ -265,6 +265,7 @@ public final class AppModel {
     /// The helper call (state or status) now running, shared by every poll that overlaps it,
     /// so a slow helper neither holds back readings nor gets a second call queued behind it.
     @ObservationIgnored private var helperRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var helperRefreshGeneration = 0
     /// A reading is owed as soon as the write or refresh now running is out of the way.
     @ObservationIgnored private var refreshOwed = false
     /// A write needs a new helper snapshot if the outstanding call might predate it.
@@ -275,6 +276,10 @@ public final class AppModel {
     /// In-flight reads from a previous power state must not drive writes after the next sleep.
     @ObservationIgnored private var powerGeneration = 0
     @ObservationIgnored private var sleepHandBack: Task<Bool, Never>?
+    /// Restoring after our own hand-back does not spend the retry budget for unexpected losses.
+    @ObservationIgnored private var needsHandBackRecovery = false
+    /// The first trustworthy reply may report a watchdog tick that beat us to Auto during sleep.
+    @ObservationIgnored private var sleepHandBackSpannedLease = false
     /// Ends the activity that keeps macOS from throttling the app. Nil while none is held.
     @ObservationIgnored private var endActivity: (@MainActor () -> Void)?
     @ObservationIgnored private var loopTask: Task<Void, Never>?
@@ -282,6 +287,8 @@ public final class AppModel {
     @ObservationIgnored private var loopInterval: TimeInterval?
     @ObservationIgnored private var lastSeenRevertReason: String?
     @ObservationIgnored private var lastSeenRevertID: String?
+    /// The app-side start time of a confirmed heartbeat, or of the first write in a new lease.
+    @ObservationIgnored private var lastKnownLeaseAt = Date.distantPast
     /// `choiceRevision` and `controlGeneration` when the last snapshot was acted on. The second
     /// is nil from the start of a poll until the helper has answered.
     @ObservationIgnored private var reconciledChoice = 0
@@ -318,8 +325,6 @@ public final class AppModel {
     /// The write the helper is working on right now.
     @ObservationIgnored private var inFlight: ControlOp?
     @ObservationIgnored private var drainFailed = false
-    /// Reserve the next helper call for the queue while an older snapshot finishes.
-    @ObservationIgnored private var refusalCheckPending = false
     @ObservationIgnored private var lastTargetSentAt: [Int: Date] = [:]
     /// An explicit choice made while an older write was outstanding can survive its refusal.
     @ObservationIgnored private var choiceRevision = 0
@@ -508,7 +513,7 @@ public final class AppModel {
     }
 
     public var pollInterval: TimeInterval {
-        let needsHeartbeat = anyFanForced || hasCustomIntent || isSending
+        let needsHeartbeat = anyFanForced || latestFans.contains { mode(for: $0.index).isCustom } || isSending
         let showsReadout = isFanless ? settings.readout.showsTemperature : (settings.readout != .iconOnly)
         var interval: TimeInterval
         if isPanelOpen {
@@ -530,7 +535,7 @@ public final class AppModel {
     /// switched on, a fan became forced, a write started...), so the faster interval, and
     /// with it the heartbeat, applies at once rather than after the current sleep.
     private func pollCadenceMayHaveChanged() {
-        guard loopTask != nil, let current = loopInterval, pollInterval < current else { return }
+        guard isPolling, let current = loopInterval, pollInterval < current else { return }
         startPolling()
     }
 
@@ -539,8 +544,8 @@ public final class AppModel {
     private var keepsSpeeds: Bool {
         guard !isAsleep, !isQuitting else { return false }
         return !forcedTargets.isEmpty
-            || (controlAvailable && intent.contains {
-                $0.value.isCustom && !failedFans.contains($0.key) && !isWaitingForReading($0.key)
+            || (controlAvailable && latestFans.contains {
+                mode(for: $0.index).isCustom && !failedFans.contains($0.index) && !isWaitingForReading($0.index)
             })
     }
 
@@ -647,6 +652,7 @@ public final class AppModel {
     }
 
     private func updateShownTemperature() {
+        guard hasReadTemperatures else { return }
         guard let hot = menuBarTemperatureReading(in: latestTemperatures) else {
             shownTemperature = nil
             return
@@ -674,6 +680,10 @@ public final class AppModel {
     public func start() async {
         guard !started else { return }
         started = true
+        if !settings.restoreOnLaunch && !intent.isEmpty {
+            intent = [:]
+            persistIntent()
+        }
         loginItemState = loginItem.currentState()
         await refresh()
         startPolling()
@@ -697,6 +707,8 @@ public final class AppModel {
         }
     }
 
+    var isPolling: Bool { loopTask != nil }
+
     public func stopPolling() {
         loopTask?.cancel()
         loopTask = nil
@@ -712,11 +724,14 @@ public final class AppModel {
         default: steadyStatus = false
         }
         return !isPanelOpen
-            && !pendingLaunchRestore
+            && !isRemovingHelper
+            && (!pendingLaunchRestore || isFanless)
             && steadyStatus
             && !anyFanForced
             && forcedTargets.isEmpty
-            && !intent.contains { $0.value.isCustom && !isWaitingForReading($0.key) }
+            && !latestFans.contains {
+                mode(for: $0.index).isCustom && (needsHandBackRecovery || !isWaitingForReading($0.index))
+            }
             && !isSending
             && helperRefreshTask == nil
             && !failsafeActive
@@ -806,6 +821,7 @@ public final class AppModel {
             let text = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             if fanReadError != text { fanReadError = text }
         }
+        updateActivity()
         publishReadings(force: false)
 
         // The helper call (also the heartbeat) goes out once the fans are known (the launch
@@ -814,7 +830,8 @@ public final class AppModel {
         // waking the helper so the root daemon stays exited at zero RAM/CPU. A curve whose
         // sensor has just come back asks at the next poll.
         let helperTask: Task<Void, Never>?
-        if inFlight != nil || refusalCheckPending || (!waitingForHelper && !helperRefreshOwed && helperCanSleep) {
+        if isRemovingHelper || inFlight != nil
+            || (!waitingForHelper && !helperRefreshOwed && helperCanSleep) {
             helperTask = helperRefreshTask
         } else {
             helperTask = helperRefreshTask ?? startHelperRefresh()
@@ -851,13 +868,23 @@ public final class AppModel {
 
     private func startHelperRefresh(reconcilingRefusalAfter revision: Int? = nil) -> Task<Void, Never> {
         helperRefreshOwed = false
+        // A refusal reserves the next snapshot before waiting for the old call to finish.
+        // Polls share the reservation, and the old call cannot clear it when it returns.
+        let previous = helperRefreshTask
+        let power = powerGeneration
+        helperRefreshGeneration += 1
+        let generation = helperRefreshGeneration
         let task = Task { [weak self] in
-            await self?.refreshHelper(reconcilingRefusalAfter: revision)
-            self?.helperRefreshTask = nil
-            self?.followSensorCurves()
-            self?.startOwedRefresh()
-            // The panel may have closed while the helper was answering.
-            self?.disconnectHelperIfIdle()
+            await previous?.value
+            guard let self else { return }
+            if power == powerGeneration, !isRemovingHelper {
+                await refreshHelper(reconcilingRefusalAfter: revision)
+            }
+            guard generation == helperRefreshGeneration else { return }
+            helperRefreshTask = nil
+            followSensorCurves()
+            startOwedRefresh()
+            disconnectHelperIfIdle()
         }
         helperRefreshTask = task
         return task
@@ -911,28 +938,28 @@ public final class AppModel {
         guard !isAsleep else { return }
         let power = powerGeneration
         let generation = controlGeneration
-        if controlAvailable {
-            do {
-                let state = try await services.control.state()
-                guard power == powerGeneration else { return }
-                handle(state: state, generationAtStart: generation, reconcilingRefusalAfter: revision)
-                return
-            } catch {
-                // Fall through and ask for the status, which classifies the problem.
-            }
+        let startedAt = config.now()
+        if controlAvailable, let state = try? await services.control.state() {
+            handle(state: state, generationAtStart: generation, reconcilingRefusalAfter: revision,
+                   heartbeatStartedAt: startedAt)
+            return
         }
         guard power == powerGeneration else { return }
         let status = await services.control.status()
         guard power == powerGeneration else { return }
-        apply(status: status, generationAtStart: generation, reconcilingRefusalAfter: revision)
+        apply(status: status, generationAtStart: generation, reconcilingRefusalAfter: revision,
+              heartbeatStartedAt: startedAt)
     }
 
-    private func apply(status: HelperStatus, generationAtStart: Int, reconcilingRefusalAfter revision: Int? = nil) {
+    private func apply(status: HelperStatus, generationAtStart: Int, reconcilingRefusalAfter revision: Int? = nil,
+                       heartbeatStartedAt: Date? = nil) {
+        guard !isRemovingHelper else { return }
         if case .ready = status, !controlAvailable { fansToRetry = failedFans }
         helperStatus = status
         switch status {
         case .ready(let state):
-            handle(state: state, generationAtStart: generationAtStart, reconcilingRefusalAfter: revision)
+            handle(state: state, generationAtStart: generationAtStart, reconcilingRefusalAfter: revision,
+                   heartbeatStartedAt: heartbeatStartedAt)
             return
         case .notInstalled, .needsUpdate:
             helperState = nil
@@ -957,29 +984,10 @@ public final class AppModel {
         }
     }
 
-    /// Applied once the helper and fan readings are both available after launch.
-    private func performLaunchRestore() {
-        guard let state = helperState else { return }
-        if !settings.restoreOnLaunch && !intent.isEmpty {
-            intent = [:]
-            persistIntent()
-        }
-        // An empty fan inventory leaves nothing to restore or keep the helper awake for.
-        if latestFans.isEmpty { intent = [:] }
-        if hasCustomIntent {
-            if state.thermalFailsafeActive && !intentIsFullSpeedOnly {
-                suspend(with: .failsafe(hottestCelsius: state.hottestCelsius))
-            } else {
-                applyIntent()
-            }
-        } else if !state.forcedTargets.isEmpty {
-            enqueue(.allAuto)
-        }
-    }
-
     /// Reconciles a helper state snapshot with the user's intent.
-    private func handle(state: HelperState, generationAtStart: Int, reconcilingRefusalAfter revision: Int? = nil) {
-        guard !isAsleep, !isQuitting else { return }
+    private func handle(state: HelperState, generationAtStart: Int, reconcilingRefusalAfter revision: Int?,
+                        heartbeatStartedAt: Date?) {
+        guard !isAsleep, !isQuitting, !isRemovingHelper else { return }
         helperState = state
 
         // A snapshot taken while a write was in flight may predate that write.
@@ -991,17 +999,27 @@ public final class AppModel {
             if trustworthy {
                 lastSeenRevertReason = state.lastAutomaticRevertReason
                 lastSeenRevertID = state.lastAutomaticRevertID
+                if let heartbeatStartedAt { lastKnownLeaseAt = max(lastKnownLeaseAt, heartbeatStartedAt) }
                 if revision == nil {
                     reconciledChoice = choiceRevision
                     reconciledGeneration = controlGeneration
                 }
-                if pendingLaunchRestore, hasLoadedFans, fanReadError == nil {
-                    pendingLaunchRestore = false
-                    performLaunchRestore()
-                }
+                sleepHandBackSpannedLease = false
             }
         }
         if trustworthy { forcedTargets = state.forcedTargets }
+
+        let restoringAtLaunch = pendingLaunchRestore
+        if restoringAtLaunch {
+            guard trustworthy else { return }
+            // A fanless Mac can let the helper go. If fans appear later, the saved speeds
+            // are still waiting for a usable inventory.
+            if hasCustomIntent && latestFans.isEmpty {
+                if !state.forcedTargets.isEmpty { enqueue(.allAuto) }
+                return
+            }
+            pendingLaunchRestore = false
+        }
 
         if state.thermalFailsafeActive {
             if intentIsFullSpeedOnly {
@@ -1015,13 +1033,18 @@ public final class AppModel {
             notice = suspendedIntent != nil ? .cooled : nil
         }
 
-        guard trustworthy, !pendingLaunchRestore else { return }
-        if let revision {
-            if let reason = unseenRevertReason(in: state) {
-                suspend(with: .reverted(reason: reason), keepingChoicesAfter: revision)
-            }
+        guard trustworthy else { return }
+        let revertReason = unseenRevertReason(in: state)
+        if let revision, let revertReason {
+            suspend(with: .reverted(reason: revertReason), keepingChoicesAfter: revision)
             return
         }
+        if restoringAtLaunch {
+            needsHandBackRecovery = false
+            applyIntent()
+            return
+        }
+        if revision != nil { return }
 
         // Custom fans we had applied that the helper no longer holds: control was lost.
         let lost = intent.contains { index, mode in
@@ -1029,18 +1052,25 @@ public final class AppModel {
         }
         // The failsafe only ever takes speeds below a fan's maximum. If the user has gone to full
         // speed since the last snapshot, what it took is the speeds they had before.
-        let tookOlderSpeeds = state.thermalFailsafeActive && intentIsFullSpeedOnly && choiceRevision > reconciledChoice
-        if hasCustomIntent, !tookOlderSpeeds, let reason = unseenRevertReason(in: state) {
+        let tookOlderSpeeds = state.thermalFailsafeActive && intentIsFullSpeedOnly
+            && choiceRevision > reconciledChoice && revertReason != Self.watchdogRevertReason
+        if hasCustomIntent, !tookOlderSpeeds, let revertReason {
             // The helper decided this itself. Respect it, whatever it still holds: it may not be
             // done handing fans back, or a speed sent meanwhile may have undone it. Below, those
             // fans are handed back too.
-            suspend(with: .reverted(reason: reason))
+            suspend(with: .reverted(reason: revertReason))
+        } else if needsHandBackRecovery && hasCustomIntent {
+            // An empty or failed read can't tell us which speeds may be sent.
+            guard !latestFans.isEmpty else { return }
+            needsHandBackRecovery = false
+            applyIntent()
+            return
         } else if lost || !fansToRetry.isDisjoint(with: failedFans) {
-            // Keep recovery pending across a failed fan read, even if the helper is back.
-            guard hasLoadedFans, fanReadError == nil else { return }
+            guard !latestFans.isEmpty else { return }
             reapplyAfterBenignLoss(retrying: lost ? failedFans : fansToRetry)
             return
         }
+        needsHandBackRecovery = false
         fansToRetry = []
 
         appliedTracking = Set(state.forcedTargets.keys).filter { intent[$0]?.isCustom == true }
@@ -1053,11 +1083,14 @@ public final class AppModel {
         }
     }
 
+    private static let watchdogRevertReason = "Client heartbeat timed out."
+
     /// Why the helper returned fans to macOS on its own, if that happened since the last
     /// snapshot acted on. The ID tells two reverts with the same wording apart; helpers too old
     /// to send one only have the wording to go by.
     private func unseenRevertReason(in state: HelperState) -> String? {
         guard let reason = state.lastAutomaticRevertReason else { return nil }
+        if sleepHandBackSpannedLease && reason == Self.watchdogRevertReason { return nil }
         let seen = state.lastAutomaticRevertID.map { $0 == lastSeenRevertID } ?? (reason == lastSeenRevertReason)
         return seen ? nil : reason
     }
@@ -1085,7 +1118,7 @@ public final class AppModel {
         applyIntent()
     }
 
-    /// Sets aside the speeds overtaken by a safety hand-back and removes their queued writes.
+    /// Sets aside the speeds that must stop and removes their queued writes.
     private func suspend(with newNotice: ControlNotice, keepingChoicesAfter revision: Int? = nil) {
         let newer = intent.filter { fan, _ in
             guard let revision else { return false }
@@ -1095,8 +1128,9 @@ public final class AppModel {
         if !stopped.isEmpty {
             suspendedIntent = (suspendedIntent ?? [:]).merging(stopped) { _, newest in newest }
             intent = newer
-            persistIntent()
+            if newNotice != .stoppedReapplying { persistIntent() }
         }
+        needsHandBackRecovery = false
         queue.removeAll {
             if case .target(let fan, _, _) = $0 { return newer[fan] == nil }
             return false
@@ -1123,23 +1157,17 @@ public final class AppModel {
             if !forcedTargets.isEmpty { enqueue(.allAuto) }
             return
         }
-        let activeFans = latestFans.isEmpty ? fans : latestFans
         var needsTempForCurve = false
-        for fan in activeFans where !failedFans.contains(fan.index) {
+        for fan in latestFans where !failedFans.contains(fan.index) {
             switch mode(for: fan.index) {
             case .auto:
                 if forcedTargets[fan.index] != nil { enqueue(.auto(fan: fan.index)) }
             case .custom(let rpm):
                 if let clamped = fan.clampedRPM(Double(rpm)) {
                     enqueue(.target(fan: fan.index, rpm: clamped, throttled: false))
-                } else {
-                    intent[fan.index] = nil
                 }
             case .sensorBased(let curve):
-                guard fan.hasValidRange else {
-                    intent[fan.index] = nil
-                    continue
-                }
+                guard fan.hasValidRange else { continue }
                 if let reading = temperature(for: curve.sensor, in: latestTemperatures),
                    let desired = curve.targetRPM(forCelsius: reading.celsius, fan: fan) {
                     enqueue(.target(fan: fan.index, rpm: desired, throttled: false))
@@ -1163,9 +1191,8 @@ public final class AppModel {
     /// gets an update when hysteresis allows; with `edited`, just those fans, whatever the change.
     private func evaluateSensorCurves(edited: Set<Int>? = nil, throttled: Bool = false) {
         guard hasSensorBasedIntent, controlAvailable, !failsafeActive, !isAsleep, !isQuitting,
-              !pendingLaunchRestore else { return }
-        let activeFans = latestFans.isEmpty ? fans : latestFans
-        for fan in activeFans where edited?.contains(fan.index) ?? !failedFans.contains(fan.index) {
+              !pendingLaunchRestore, !needsHandBackRecovery, !isRemovingHelper else { return }
+        for fan in latestFans where edited?.contains(fan.index) ?? !failedFans.contains(fan.index) {
             guard case .sensorBased(let curve) = mode(for: fan.index), fan.hasValidRange else { continue }
             guard let reading = temperature(for: curve.sensor, in: latestTemperatures) else {
                 // The read is in and the sensor isn't (or nothing was readable): hand the fan
@@ -1198,7 +1225,7 @@ public final class AppModel {
         guard unavailableReason(for: preset) == nil else { return }
         clearSuspension()
         failedFans = []
-        pendingPreset = preset
+        pendingPreset = isAsleep || isRemovingHelper ? nil : preset
         switch preset {
         case .auto:
             intent = [:]
@@ -1454,25 +1481,34 @@ public final class AppModel {
     public func removeHelper() async {
         guard !isRemovingHelper else { return }
         isRemovingHelper = true
-        defer { isRemovingHelper = false }
         queue.removeAll()
         syncApplyingFans()
         await drainTask?.value
+        await helperRefreshTask?.value
         do {
             try await services.control.uninstall()
-            intent = [:]
-            persistIntent()
-            suspendedIntent = nil
-            notice = nil
-            appliedTracking = []
-            let status = await services.control.status()
-            apply(status: status, generationAtStart: controlGeneration)
-            show("Helper removed. Fans are managed by macOS.", kind: .info)
-        } catch FanControlError.installCancelled {
-            show("Nothing was removed.", kind: .info)
         } catch {
-            show(Self.describe(error), kind: .error)
+            isRemovingHelper = false
+            appliedTracking = []
+            needsHandBackRecovery = true
+            requestRefresh()
+            if case FanControlError.installCancelled = error {
+                show("Nothing was removed.", kind: .info)
+            } else {
+                show(Self.describe(error), kind: .error)
+            }
+            return
         }
+        intent = [:]
+        persistIntent()
+        suspendedIntent = nil
+        notice = nil
+        appliedTracking = []
+        let status = await services.control.status()
+        isRemovingHelper = false
+        needsHandBackRecovery = false
+        apply(status: status, generationAtStart: controlGeneration)
+        show("Helper removed. Fans are managed by macOS.", kind: .info)
     }
 
     // MARK: - Settings
@@ -1501,6 +1537,7 @@ public final class AppModel {
 
         let activeWrite = inFlight == nil ? nil : drainTask
         let mustHandBack = activeWrite != nil || !forcedTargets.isEmpty || (controlAvailable && hasCustomIntent)
+        let handBackStarted = config.now()
         let work = Task {
             await activeWrite?.value
             let confirmed: Bool
@@ -1516,6 +1553,13 @@ public final class AppModel {
             }
             // If the helper could not confirm Auto, closing our session asks it to recover.
             await services.control.disconnectIfIdle()
+            let timeout = FanSafetyLimits.watchdogTimeout
+            let leaseAgeAtSleep = handBackStarted.timeIntervalSince(lastKnownLeaseAt)
+            // A lease already old enough to expire before sleep may have a real awake revert.
+            if mustHandBack, (0..<timeout).contains(leaseAgeAtSleep),
+               config.now().timeIntervalSince(handBackStarted) >= timeout {
+                sleepHandBackSpannedLease = true
+            }
             forcedTargets = [:]
             appliedTracking = []
             failedFans = []
@@ -1538,12 +1582,9 @@ public final class AppModel {
         _ = await sleepHandBack?.value
         await helperRefreshTask?.value
         guard power == powerGeneration, isAsleep, !Task.isCancelled, !isQuitting else { return }
-        // Use the same recovery path as a refused write if the helper is slow to return.
-        if !pendingLaunchRestore {
-            failedFans = Set(intent.compactMap { $0.value.isCustom ? $0.key : nil })
-            fansToRetry = failedFans
-        }
+        needsHandBackRecovery = true
         latestTemperatures = []
+        latestTemperaturesAreComplete = false
         hasReadTemperatures = false
         isAsleep = false
         refreshOwed = true
@@ -1567,7 +1608,7 @@ public final class AppModel {
     // MARK: - Control queue
 
     func enqueue(_ op: ControlOp) {
-        guard !isAsleep else { return }
+        guard !isAsleep, !isRemovingHelper else { return }
         switch op {
         case .allAuto:
             queue.removeAll()
@@ -1617,12 +1658,7 @@ public final class AppModel {
                     }
                 } else if !isAsleep && !isQuitting && !isRemovingHelper {
                     // A fresh snapshot must explain the refusal before another target goes out.
-                    refusalCheckPending = true
-                    await helperRefreshTask?.value
-                    refusalCheckPending = false
-                    if power == powerGeneration, !isAsleep, !isQuitting, !isRemovingHelper {
-                        await startHelperRefresh(reconcilingRefusalAfter: revision).value
-                    }
+                    await startHelperRefresh(reconcilingRefusalAfter: revision).value
                 }
             }
             currentOp = nil
@@ -1660,8 +1696,11 @@ public final class AppModel {
         do {
             switch op {
             case .target(let fan, let rpm, _):
-                lastTargetSentAt[fan] = config.now()
+                let sentAt = config.now()
+                lastTargetSentAt[fan] = sentAt
+                let startsLease = forcedTargets.isEmpty && appliedTracking.isEmpty
                 let applied = try await services.control.setTarget(fanIndex: fan, rpm: rpm)
+                if startsLease { lastKnownLeaseAt = max(lastKnownLeaseAt, sentAt) }
                 forcedTargets[fan] = applied
                 failedFans.remove(fan)
                 fansToRetry.remove(fan)
@@ -1684,9 +1723,10 @@ public final class AppModel {
                 if intent[fan]?.isCustom == true, (latestChoiceByFan[fan] ?? 0) <= revision {
                     failedFans.insert(fan)
                     // Lost on the way is not refused. The helper may already be back.
-                    if case FanControlError.helperUnreachable = error {
+                    switch error {
+                    case FanControlError.helperUnreachable, FanControlError.rejected("The control request ended."):
                         fansToRetry.insert(fan)
-                    } else {
+                    default:
                         fansToRetry.remove(fan)
                     }
                 }

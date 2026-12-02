@@ -62,6 +62,31 @@ final class SystemPowerMonitorTests: XCTestCase {
         XCTAssertEqual(h.control.calls, [.setTarget(0, 1200), .setAllAuto])
     }
 
+    func testSleepDeadlineDoesNotSendAutoPastAStillRunningWrite() async {
+        let h = Harness()
+        await h.start()
+        let write = Gate(), auto = Gate()
+        h.control.writeGate = write
+        h.model.applyPreset(.silent)
+        await waitUntil { write.waiting == 1 }
+        h.control.writeGate = auto
+        let monitor = SystemPowerMonitor(model: h.model, deadline: 0.05)
+        var acknowledged = false
+
+        monitor.receive(.willSleep) { acknowledged = true }
+        await waitUntil { acknowledged }
+        XCTAssertTrue(acknowledged)
+        XCTAssertEqual(h.control.count(.setAllAuto), 0)
+
+        write.open()
+        await waitUntil { auto.waiting == 1 }
+        XCTAssertEqual(h.control.forced, [0: 1200])
+        auto.open()
+        await h.model.systemWillSleep()
+        XCTAssertTrue(h.control.forced.isEmpty)
+        XCTAssertEqual(h.control.count(.setAllAuto), 1)
+    }
+
     func testDeadlineAcknowledgesOnceWhileHandBackContinues() async {
         let h = Harness()
         await h.start()

@@ -508,6 +508,7 @@ final class SafetyHandlingTests: XCTestCase {
         XCTAssertEqual(h.model.notice, .stoppedReapplying)
         XCTAssertEqual(h.model.mode(for: 0), .auto)
         XCTAssertLessThanOrEqual(h.control.targetCalls.count, 1 + 3)
+        XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [0: .custom(rpm: 3000)])
     }
 
     func testErrorsAppearAsInlineMessages() async {

@@ -8,6 +8,7 @@ final class FakeFans: FanMonitoring, @unchecked Sendable {
     private let lock = NSLock()
     private var _fans: [FanReading]
     var error: FanControlError?
+    private var _readGate: HardwareReadGate?
 
     init(_ fans: [FanReading] = FakeFans.standard) { _fans = fans }
 
@@ -21,9 +22,16 @@ final class FakeFans: FanMonitoring, @unchecked Sendable {
         set { lock.lock(); _fans = newValue; lock.unlock() }
     }
 
+    var readGate: HardwareReadGate? {
+        get { lock.withLock { _readGate } }
+        set { lock.withLock { _readGate = newValue } }
+    }
+
     func readFans() throws -> [FanReading] {
         if let error { throw error }
-        return fans
+        let readings = fans
+        readGate?.wait()
+        return readings
     }
 }
 
@@ -40,6 +48,7 @@ final class FakeTemperatures: TemperatureMonitoring, @unchecked Sendable {
     private var _reads: [Bool] = []
     private var _readsStarted = 0
     private var _readDelay: TimeInterval = 0
+    private var _readGate: HardwareReadGate?
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
@@ -48,6 +57,7 @@ final class FakeTemperatures: TemperatureMonitoring, @unchecked Sendable {
     /// Reads begun, finished or not.
     var readsStarted: Int { locked { _readsStarted } }
     var readDelay: TimeInterval { get { locked { _readDelay } } set { locked { _readDelay = newValue } } }
+    var readGate: HardwareReadGate? { get { locked { _readGate } } set { locked { _readGate = newValue } } }
     func clearReads() { locked { _reads = []; _readsStarted = 0 } }
 
     /// Sets one sensor's value.
@@ -68,13 +78,32 @@ final class FakeTemperatures: TemperatureMonitoring, @unchecked Sendable {
             return _readDelay
         }
         if delay > 0 { Thread.sleep(forTimeInterval: delay) }
-        return locked {
+        let readings = locked {
             _reads.append(wellKnownOnly)
             guard wellKnownOnly else { return _readings }
             let known = _readings.filter(\.isWellKnown)
             return known.isEmpty ? _readings : known
         }
+        readGate?.wait()
+        return readings
     }
+}
+
+/// Pauses a synchronous hardware read after capturing its answer.
+final class HardwareReadGate: @unchecked Sendable {
+    private let group = DispatchGroup()
+    private let lock = NSLock()
+    private var started = false
+    var waiting: Bool { lock.withLock { started } }
+
+    init() { group.enter() }
+
+    func wait() {
+        lock.withLock { started = true }
+        _ = group.wait(timeout: .now() + 5)
+    }
+
+    func open() { group.leave() }
 }
 
 /// Holds whoever waits at it until it is opened, so a test decides when an answer arrives.
@@ -125,6 +154,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var _targetErrors: [Int: FanControlError] = [:]
     private var _nextTargetError: FanControlError?
     private var _autoError: FanControlError?
+    private var _statusGate: Gate?
     private var _stateGate: Gate?
     private var _writeGate: Gate?
     private var _readbackOffset = 0
@@ -152,6 +182,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     /// Fails the next speed only.
     var nextTargetError: FanControlError? { get { locked { _nextTargetError } } set { locked { _nextTargetError = newValue } } }
     var autoError: FanControlError? { get { locked { _autoError } } set { locked { _autoError = newValue } } }
+    var statusGate: Gate? { get { locked { _statusGate } } set { locked { _statusGate = newValue } } }
     /// Holds each state read's answer, already made up, on its way back to the app.
     var stateGate: Gate? { get { locked { _stateGate } } set { locked { _stateGate = newValue } } }
     /// Holds each write before the helper acts on it.
@@ -180,8 +211,9 @@ final class FakeControl: FanControlService, @unchecked Sendable {
 
     func status() async -> HelperStatus {
         record(.status)
-        if let override = statusOverride { return override }
-        return installed ? .ready(currentState) : .notInstalled
+        let answer = statusOverride ?? (installed ? .ready(currentState) : .notInstalled)
+        await statusGate?.wait()
+        return answer
     }
 
     func install() async throws {
