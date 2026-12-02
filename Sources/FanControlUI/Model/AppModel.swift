@@ -1373,8 +1373,8 @@ public final class AppModel {
             if !skipped.isEmpty {
                 let names = skipped.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
                 show(skipped.count == 1
-                    ? "\(names) is on Auto because its speed range can't be read."
-                    : "\(names) are on Auto because their speed ranges can't be read.", kind: .info)
+                    ? "\(names) was skipped because its speed range can't be read."
+                    : "\(names) were skipped because their speed ranges can't be read.", kind: .info)
             }
         }
     }

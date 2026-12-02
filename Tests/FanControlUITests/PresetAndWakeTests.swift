@@ -430,7 +430,7 @@ final class UnreadableRangeTests: XCTestCase {
                 h.fans.fans[1] = withoutRange(FakeFans.standard[1])
                 await h.poll()
                 h.model.applyPreset(preset)
-                XCTAssertEqual(h.model.message?.text, "Right Fan is on Auto because its speed range can't be read.")
+                XCTAssertEqual(h.model.message?.text, "Right Fan was skipped because its speed range can't be read.")
                 XCTAssertEqual(h.model.message?.kind, .info)
                 await h.settle()
                 XCTAssertEqual(h.control.forced, [0: rpm])
@@ -445,7 +445,7 @@ final class UnreadableRangeTests: XCTestCase {
         h.fans.fans = [FakeFans.standard[0], withoutRange(FakeFans.standard[1]), third]
         await h.start()
         h.model.applyPreset(.fullBlast)
-        XCTAssertEqual(h.model.message?.text, "Right Fan and Rear Fan are on Auto because their speed ranges can't be read.")
+        XCTAssertEqual(h.model.message?.text, "Right Fan and Rear Fan were skipped because their speed ranges can't be read.")
         await h.settle()
     }
 
