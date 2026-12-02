@@ -184,6 +184,22 @@ final class FanControllerTests: XCTestCase {
         XCTAssertEqual(smc.events, ["hold 0 3200", "auto 0"])
     }
 
+    func testTargetReplyNamesTheThermalRevertWhenTheRangeReadFails() throws {
+        let (controller, smc, _) = fixture()
+        _ = try controller.setTarget(0, rpm: 3200)
+        smc.hottest = 103
+        smc.failRange = true
+
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: Int.max)) { error in
+            guard case .failure(.revertNotSeen(let revert)) = TargetReply(error).result else {
+                return XCTFail("Expected the thermal revert, got \(error)")
+            }
+            XCTAssertEqual(revert.cause, .thermal)
+        }
+        smc.failRange = false
+        XCTAssertNoThrow(try controller.setTarget(0, rpm: Int.max), "full speed is still taken in the heat")
+    }
+
     func testRegressionRecoveryAttemptsOmittedFansUntilEachIsConfirmedAuto() throws {
         for countUnreadable in [false, true] {
             let (controller, smc, clock) = fixture()
