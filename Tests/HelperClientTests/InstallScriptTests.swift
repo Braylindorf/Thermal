@@ -159,6 +159,8 @@ final class InstallScriptTests: XCTestCase {
             let result = try mac.install()
             XCTAssertEqual(result.status, 1, "\(outcome), \(state)")
             XCTAssertTrue(result.errors.contains("installation was undone"), result.errors)
+            // Another copy of the app may have taken the one connection the helper serves.
+            XCTAssertTrue(result.errors.contains("quit it there and try again"), result.errors)
             XCTAssertEqual(try mac.files(), before, "\(outcome), \(state)")
             XCTAssertEqual(mac.runningHelper, old.helper, "\(outcome), \(state)")
             XCTAssertEqual(mac.bootstraps, 2, "the new helper, then the old one again")
@@ -320,6 +322,53 @@ final class InstallScriptTests: XCTestCase {
         }
     }
 
+    // MARK: Two at once
+
+    func testASecondSetupIsTurnedAwayWhileOneRuns() throws {
+        let installed = (old.helper, old.plist)
+        for (files, firstRemoves, secondRemoves) in [(nil, false, false), (installed, false, false), (installed, false, true),
+                                                     (installed, true, false), (installed, true, true)]
+            as [((String, String)?, Bool, Bool)] {
+            let mac = try ScriptSandbox(helper: files?.0, plist: files?.1, registered: files != nil)
+            // The second runs from start to end at the first's first change: before the files are
+            // moved, or while the old helper is being stopped.
+            try mac.startAnother(removing: secondRemoves, during: firstRemoves ? "bootout" : "mv")
+            let first = try firstRemoves ? mac.uninstall() : mac.install()
+            let name = "removes: \(firstRemoves), then \(secondRemoves)"
+
+            let second = try XCTUnwrap(mac.otherSetup, name)
+            XCTAssertEqual(second.status, 1, name)
+            XCTAssertEqual(second.errors, "Another setup of the helper is still running. Let it finish, then try again.\n", name)
+            XCTAssertEqual(first.status, 0, "\(name): \(first.errors)")
+            if firstRemoves {
+                XCTAssertEqual(try mac.files(), [:], name)
+                XCTAssertNil(mac.runningHelper, name)
+            } else {
+                try assertNewHelperInstalled(mac)
+            }
+        }
+    }
+
+    func testASetupThatWasKilledDoesNotBlockTheNext() throws {
+        for moment in ["mv", "bootstrap", "probe"] {
+            let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+            try mac.set("signal-during-\(moment)", "KILL")
+            XCTAssertEqual(try mac.install().status, SIGKILL, moment)
+            try mac.forget("signal-during-\(moment)")
+            let next = try mac.install()
+            XCTAssertEqual(next.status, 0, "\(moment): \(next.errors)")
+            XCTAssertEqual(mac.runningHelper, ScriptSandbox.newHelper, moment)
+        }
+    }
+
+    func testOnlyRootCanHoldTheLock() throws {
+        let home = "/var/root"
+        XCTAssertTrue(HelperInstallation.uninstallCommand.contains("\nexec 9< \(home)\n"))
+        try XCTSkipIf(geteuid() == 0)
+        XCTAssertEqual(open(home, O_RDONLY), -1)
+        XCTAssertEqual(errno, EACCES)
+    }
+
     // MARK: Removing
 
     func testRemovalStopsTheHelperAndDeletesBothFiles() throws {
@@ -386,7 +435,7 @@ private final class ScriptSandbox {
     static let newHelper = """
     #!/bin/sh
     cd "${0%/*}/.." || exit 99
-    [ -z "${LEAKED:-}" ] || exit 64
+    [ -z "${LEAKED:-}" ] && [ ! -e /dev/fd/9 ] || exit 64
     tool='PrivilegedHelperTools/\(FanControlIdentifiers.helperLabel)'
     case "$*" in
     --check)
@@ -418,7 +467,7 @@ private final class ScriptSandbox {
     init(helper: String? = nil, plist: String? = nil, registered: Bool = false) throws {
         root = manager.temporaryDirectory.appendingPathComponent("thermal-script-\(UUID().uuidString)")
         source = root.appendingPathComponent("Bundled 'helper'")
-        for directory in ["PrivilegedHelperTools", "LaunchDaemons"] {
+        for directory in ["PrivilegedHelperTools", "LaunchDaemons", "var-root"] {
             try manager.createDirectory(at: root.appendingPathComponent(directory), withIntermediateDirectories: true)
         }
         try Self.newHelper.write(to: source, atomically: true, encoding: .utf8)
@@ -441,13 +490,24 @@ private final class ScriptSandbox {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             for (name, body) in stubs {
-                try write("#!/bin/sh\ncd \"$SANDBOX\" || exit 99\n" + body, to: directory.appendingPathComponent(name), mode: 0o755)
+                try write("#!/bin/sh\ncd \"$SANDBOX\" || exit 99\n" + startOther + body, to: directory.appendingPathComponent(name), mode: 0o755)
             }
         } catch { fatalError("Couldn't write the stand-ins: \(error)") }
         return directory
     }()
 
     static func removeTools() { try? FileManager.default.removeItem(at: tools) }
+
+    /// Lets a second script run from start to end in the middle of the first. It opens files of
+    /// its own, as one that another app started would.
+    private static let startOther = """
+    if [ "$(cat other-during 2>/dev/null)" = "${0##*/}" ] || [ "$(cat other-during 2>/dev/null)" = "${1:-}" ]; then
+      rm other-during
+      /bin/sh other-setup 2> other-errors 9<&-
+      echo $? > other-status
+    fi
+
+    """
 
     // `running` holds the contents of the helper launchd has registered, if any.
     private static let stubs = [
@@ -505,6 +565,7 @@ private final class ScriptSandbox {
     /// matters would still be the real one.
     func relocate(_ script: String) -> String {
         var moved = script.replacingOccurrences(of: "/Library/", with: root.path + "/")
+            .replacingOccurrences(of: "/var/root", with: root.path + "/var-root")
         for (tool, path) in [("launchctl", "/bin/launchctl"), ("mv", "/bin/mv"), ("sleep", "/bin/sleep"),
                              ("chown", "/usr/sbin/chown")] {
             moved = moved.replacingOccurrences(of: path, with: "\(Self.tools.path)/\(tool)")
@@ -517,14 +578,19 @@ private final class ScriptSandbox {
         return moved
     }
 
-    private func run(_ script: String) throws -> (status: Int32, errors: String) {
+    private func relocateSafely(_ script: String) throws -> String {
         let script = relocate(script)
         let withoutSandbox = script.replacingOccurrences(of: root.path, with: "").replacingOccurrences(of: Self.tools.path, with: "")
-        for real in ["/Library", "/bin/launchctl", "/usr/sbin/chown"] {
+        for real in ["/Library", "/var/root", "/bin/launchctl", "/usr/sbin/chown"] {
             guard !withoutSandbox.contains(real) else {
                 throw FanControlError.installFailed("The script would use the real \(real).")
             }
         }
+        return script
+    }
+
+    private func run(_ script: String) throws -> (status: Int32, errors: String) {
+        let script = try relocateSafely(script)
         for count in ["calls", "moves", "checks", "probes", "chowned"] { try? manager.removeItem(at: root.appendingPathComponent(count)) }
         let process = Process()
         let errors = Pipe()
@@ -540,8 +606,23 @@ private final class ScriptSandbox {
     }
 
     func install(sha256: String? = nil) throws -> (status: Int32, errors: String) {
+        try run(installCommand(sha256: sha256))
+    }
+
+    private func installCommand(sha256: String? = nil) -> String {
         let hash = SHA256.hash(data: Data(Self.newHelper.utf8)).map { String(format: "%02x", Int($0)) }.joined()
-        return try run(HelperInstallation.installCommand(sourcePath: source.path, sha256: sha256 ?? hash))
+        return HelperInstallation.installCommand(sourcePath: source.path, sha256: sha256 ?? hash)
+    }
+
+    /// Has another setup run in full the first time the next one uses this tool.
+    func startAnother(removing: Bool, during tool: String) throws {
+        try set("other-setup", relocateSafely(removing ? HelperInstallation.uninstallCommand : installCommand()))
+        try set("other-during", tool)
+    }
+
+    var otherSetup: (status: Int32, errors: String)? {
+        guard let status = state("other-status").flatMap({ Int32($0.trimmingCharacters(in: .newlines)) }) else { return nil }
+        return (status, state("other-errors") ?? "")
     }
 
     func uninstall() throws -> (status: Int32, errors: String) { try run(HelperInstallation.uninstallCommand) }
@@ -578,6 +659,8 @@ private final class ScriptSandbox {
     func set(_ name: String, _ value: String) throws {
         try value.write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)
     }
+
+    func forget(_ name: String) throws { try manager.removeItem(at: root.appendingPathComponent(name)) }
 
     var hasHelperDirectory: Bool {
         manager.fileExists(atPath: root.appendingPathComponent("PrivilegedHelperTools").path)

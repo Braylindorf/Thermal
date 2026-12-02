@@ -81,9 +81,10 @@ enum HelperInstallation {
           exit "$code"
         }
         # Has the new helper speak for itself, from where only root can change it. Nothing the app's
-        # environment holds may reach it, and the alarm outlives the exec to end one that hangs.
+        # environment holds may reach it, nor the lock, which it could keep for longer than this
+        # script runs. The alarm outlives the exec to end one that hangs.
         ask() {
-          /usr/bin/env -i /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 1' "$@" < /dev/null
+          /usr/bin/env -i /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 1' "$@" < /dev/null 9<&-
         }
         # Fills a file that mktemp made with nothing but the bytes it is given. Copying the file
         # itself would bring along its access list, which can let anyone write, and its lock.
@@ -145,7 +146,7 @@ enum HelperInstallation {
         # for the app to connect to.
         answer=$(ask 25 "$helper" --probe) || answer=''
         if [ "$answer" != "$expected_answer" ]; then
-          echo "The new helper did not answer, so the installation was undone." >&2
+          echo "The new helper did not answer, so the installation was undone. If Thermal is also open elsewhere, such as in another account, quit it there and try again." >&2
           exit 1
         fi
         replacing=''
@@ -186,6 +187,13 @@ enum HelperInstallation {
         """
         set -eu
         umask 077
+        # One setup at a time: each undoes its own work, so two would undo each other's. The lock
+        # is on root's home, which only root can open, and goes when this script does.
+        exec 9< /var/root
+        if ! /usr/bin/env -i /usr/bin/perl -MFcntl=:flock -e 'open(L, "<&=9") && flock(L, LOCK_EX | LOCK_NB) or exit 1'; then
+          echo "Another setup of the helper is still running. Let it finish, then try again." >&2
+          exit 1
+        fi
         helper=\(shellQuote(FanControlIdentifiers.helperInstallPath))
         helper_dir=\(shellQuote((FanControlIdentifiers.helperInstallPath as NSString).deletingLastPathComponent))
         plist=\(shellQuote(FanControlIdentifiers.helperPlistPath))
