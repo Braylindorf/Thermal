@@ -11,28 +11,32 @@ OUT_DIR="${PROJECT_ROOT}/build/screenshots"
 [[ -x "${DEMO_BIN}" ]] || "${SCRIPT_DIR}/build-demo.sh"
 mkdir -p -- "${OUT_DIR}"
 
+LOG_FILE=""
+
+# Stops only the demo this script started; `jobs` drops it as soon as it has exited.
+cleanup_capture() {
+    local pid
+    for pid in $(jobs -pr); do
+        kill "${pid}" 2>/dev/null || true
+        wait "${pid}" 2>/dev/null || true
+    done
+    [[ -z "${LOG_FILE}" ]] || rm -f "${LOG_FILE}"
+    LOG_FILE=""
+}
+trap 'trap "" HUP INT PIPE QUIT TERM; cleanup_capture' EXIT
+trap 'exit 1' HUP INT PIPE QUIT TERM
+
 capture() {
     local filename="$1"
     shift
-    local log_file
-    log_file="$(mktemp /tmp/fancontrol-demo.XXXXXX)"
-    local pid=""
+    LOG_FILE="$(mktemp /tmp/fancontrol-demo.XXXXXX)"
 
-    cleanup_run() {
-        if [[ -n "${pid}" ]]; then
-            kill "${pid}" 2>/dev/null || true
-            wait "${pid}" 2>/dev/null || true
-        fi
-        rm -f "${log_file}"
-    }
-
-    env "$@" FANCONTROL_DEMO_OPEN_PANEL=1 FANCONTROL_DEMO_PRINT_FRAME=1 "${DEMO_BIN}" >"${log_file}" 2>/dev/null &
-    pid=$!
+    env "$@" FANCONTROL_DEMO_OPEN_PANEL=1 FANCONTROL_DEMO_PRINT_FRAME=1 "${DEMO_BIN}" >"${LOG_FILE}" 2>/dev/null &
 
     local line=""
     for _ in $(seq 1 40); do
-        if grep -q '^PANEL_CAPTURE ' "${log_file}" 2>/dev/null; then
-            line="$(grep '^PANEL_CAPTURE ' "${log_file}" | tail -n 1)"
+        if grep -q '^PANEL_CAPTURE ' "${LOG_FILE}" 2>/dev/null; then
+            line="$(grep '^PANEL_CAPTURE ' "${LOG_FILE}" | tail -n 1)"
             break
         fi
         sleep 0.15
@@ -40,7 +44,6 @@ capture() {
 
     if [[ -z "${line}" ]]; then
         printf 'error: timed out waiting for %s\n' "${filename}" >&2
-        cleanup_run
         return 1
     fi
 
@@ -49,7 +52,7 @@ capture() {
     sleep 0.25
     /usr/sbin/screencapture -x -R "${rect}" "${OUT_DIR}/${filename}"
     printf 'Captured %s (%s)\n' "${filename}" "${rect}"
-    cleanup_run
+    cleanup_capture
     sleep 0.25
 }
 
