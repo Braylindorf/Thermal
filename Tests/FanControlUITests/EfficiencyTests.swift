@@ -4,7 +4,7 @@ import FanControlCore
 
 /// Runs the main actor's other work until `condition` holds (or `timeout` passes).
 @MainActor
-private func waitUntil(timeout: TimeInterval = 2, until condition: () -> Bool) async {
+func waitUntil(timeout: TimeInterval = 2, until condition: () -> Bool) async {
     let deadline = Date().addingTimeInterval(timeout)
     while !condition() && Date() < deadline { try? await Task.sleep(nanoseconds: 1_000_000) }
 }
@@ -263,6 +263,27 @@ final class SlowHelperTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.39, "refresh() still returns after the helper")
         h.control.stateDelayNanoseconds = 0
         await h.settle()
+    }
+
+    func testOpeningThePanelOwesOnlyOneFullReadDuringASlowHelperReply() async {
+        let h = Harness()
+        await h.start()
+        h.control.stateDelayNanoseconds = 350_000_000
+        h.control.clearCalls()
+        h.temperatures.clearReads()
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { h.control.stateCallCount == 1 }
+
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await waitUntil { h.temperatures.reads.contains(false) }
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(h.temperatures.reads.count, 1)
+        XCTAssertEqual(h.control.stateCallCount, 1)
+        await poll.value
+        h.control.stateDelayNanoseconds = 0
+        await h.settle()
+        XCTAssertEqual(h.temperatures.reads, [false])
     }
 
     func testThePollLoopKeepsReadingWhileTheHelperIsSlow() async {

@@ -87,6 +87,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var _statusOverride: HelperStatus?
     private var _installError: FanControlError?
     private var _targetError: FanControlError?
+    private var _targetErrors: [Int: FanControlError] = [:]
     private var _autoError: FanControlError?
     private var _readbackOffset = 0
     private var _outstandingReads = 0
@@ -109,6 +110,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     var installError: FanControlError? { get { locked { _installError } } set { locked { _installError = newValue } } }
     var targetError: FanControlError? { get { locked { _targetError } } set { locked { _targetError = newValue } } }
 
+    var targetErrors: [Int: FanControlError] { get { locked { _targetErrors } } set { locked { _targetErrors = newValue } } }
     var autoError: FanControlError? { get { locked { _autoError } } set { locked { _autoError = newValue } } }
     /// Added to every held speed `state()` reports: firmware may read back 1 rpm off.
     var readbackOffset: Int { get { locked { _readbackOffset } } set { locked { _readbackOffset = newValue } } }
@@ -170,7 +172,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     func setTarget(fanIndex: Int, rpm: Int) async throws -> Int {
         record(.setTarget(fanIndex, rpm))
         try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
-        if let error = targetError { throw error }
+        if let error = locked({ _targetErrors[fanIndex] ?? _targetError }) { throw error }
         let range = ranges[fanIndex] ?? (0, 10_000)
         // Like the real helper: whole speeds inside the rated range only.
         guard let whole = FanSafetyLimits.wholeRPMRange(min: range.0, max: range.1) else { throw FanControlError.rejected("Bad range") }
@@ -184,6 +186,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     func setAllAuto() async throws {
         record(.setAllAuto)
         try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
+        if let error = autoError { throw error }
         locked { _forced = [:] }
     }
 

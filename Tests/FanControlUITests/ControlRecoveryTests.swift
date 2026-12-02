@@ -613,3 +613,259 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(noHelper.activity.begun, 0)
     }
 }
+
+@MainActor
+final class LaunchAndWakeRecoveryTests: XCTestCase {
+    func testSavedFixedSpeedWaitsForAUsableFanRead() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, intent: [0: .custom(rpm: 3000)])
+        let h = Harness(store: store)
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.start()
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(h.model.mode(for: 0), .custom(rpm: 3000))
+
+        h.fans.error = nil
+        await h.poll()
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [3000])
+    }
+
+    func testSuccessfulEmptyFanReadFinishesStartupAndLetsTheHelperGo() async {
+        let h = Harness()
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.start()
+        XCTAssertFalse(h.model.helperCanSleep)
+
+        h.fans.error = nil
+        h.fans.fans = []
+        await h.poll()
+        XCTAssertTrue(h.model.isFanless)
+        XCTAssertTrue(h.model.helperCanSleep)
+        await waitUntil { h.control.disconnectCount > 0 }
+        XCTAssertGreaterThan(h.control.disconnectCount, 0)
+    }
+
+    func testFixedAndCurveResumeWhenTheHelperReturnsAfterWake() async {
+        let h = await sleepingWithTwoSpeeds()
+        await wakeWithoutHelper(h)
+        await h.poll(2)
+
+        XCTAssertEqual(h.control.forced, [0: 3250, 1: 3225])
+        XCTAssertEqual(h.control.targetCalls.map(\.fan), [0, 1])
+    }
+
+    func testWakeRespectsANewSafetyRevertWhenTheHelperReturns() async {
+        let h = await sleepingWithTwoSpeeds()
+        await wakeWithoutHelper(h)
+        h.control.dropControl(reason: "The SMC reclaimed control.", id: "during-sleep")
+        await h.poll(2)
+
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(h.model.notice, .reverted(reason: "The SMC reclaimed control."))
+    }
+
+    func testSleepDuringStartupLeavesTheSavedFixedSpeedPending() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, intent: [0: .custom(rpm: 3000)])
+        let h = Harness(store: store)
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.start()
+        await h.model.systemWillSleep()
+
+        h.fans.error = nil
+        await h.model.systemDidWake()
+        h.model.stopPolling()
+        await h.settle()
+
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [3000])
+    }
+
+    func testWakeWaitsForAFreshTemperatureBeforeSendingACurveTarget() async {
+        let h = await sleepingWithTwoSpeeds()
+        h.temperatures.readDelay = 0.06
+        h.temperatures.readings = []
+        await h.model.systemDidWake()
+        h.model.stopPolling()
+        await h.settle()
+
+        XCTAssertEqual(h.control.targetCalls.map(\.fan), [0])
+        XCTAssertEqual(h.control.forced, [0: 3250])
+    }
+
+    func testChoosingAutoWhileWakeRecoveryAwaitsAFanReadCancelsIt() async {
+        let h = await sleepingWithTwoSpeeds()
+        await wakeWithoutHelper(h)
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.poll()
+        XCTAssertTrue(h.model.controlAvailable)
+        h.model.applyPreset(.auto)
+        await h.settle()
+        h.fans.error = nil
+        await h.poll(2)
+
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertTrue(h.control.forced.isEmpty)
+    }
+
+    private func sleepingWithTwoSpeeds() async -> Harness {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3250, for: 0, isFinal: true)
+        h.model.setSensorCurve(curve, for: 1, isFinal: true)
+        await h.settle()
+        await h.model.systemWillSleep()
+        h.control.clearCalls()
+        return h
+    }
+
+    private func wakeWithoutHelper(_ h: Harness) async {
+        h.control.installed = false
+        h.control.statusOverride = .unreachable(reason: "Waking up.")
+        await h.model.systemDidWake()
+        h.model.stopPolling()
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        h.control.installed = true
+        h.control.statusOverride = nil
+    }
+}
+
+@MainActor
+final class QueuedRefusalTests: XCTestCase {
+    func testSafetyRevertStopsTheRemainingPresetAndLinkedTargets() async {
+        for linked in [false, true] {
+            let h = await holdingBothFans()
+            h.control.targetErrors = [0: .rejected("The SMC reclaimed control.")]
+            if linked {
+                h.model.settings.linkFans = true
+                h.model.setCustomSpeed(3500, for: 0, isFinal: true)
+            } else {
+                h.model.applyPreset(.silent)
+            }
+            await waitUntil { !h.control.targetCalls.isEmpty }
+            h.control.dropControl(reason: "The SMC reclaimed control.", id: "preflight")
+            await h.settle()
+
+            XCTAssertEqual(h.control.targetCalls.map(\.fan), [0])
+            XCTAssertTrue(h.control.forced.isEmpty)
+            XCTAssertEqual(h.model.notice, .reverted(reason: "The SMC reclaimed control."))
+        }
+    }
+
+    func testARefusedFanDoesNotStopTheOtherFanWhenThereWasNoRevert() async {
+        let h = await holdingBothFans()
+        h.control.targetErrors = [0: .rejected("Unusable range.")]
+        h.model.applyPreset(.silent)
+        await h.settle()
+
+        XCTAssertEqual(h.control.targetCalls.map(\.fan), [0, 1])
+        XCTAssertEqual(h.control.forced, [0: 5779, 1: 1200])
+        XCTAssertNil(h.model.notice)
+    }
+
+    func testNewerFullBlastIsSentEvenIfTheOlderPresetCausedARevert() async {
+        let h = await holdingBothFans()
+        h.model.applyPreset(.silent)
+        await waitUntil { !h.control.targetCalls.isEmpty }
+        h.control.failsafe = true
+        h.control.dropControl(reason: "Thermal safety.", id: "thermal", failsafe: true)
+        h.model.applyPreset(.fullBlast)
+        await h.settle()
+
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [1200, 5779, 6241])
+        XCTAssertEqual(h.control.forced, [0: 5779, 1: 6241])
+    }
+
+    func testRecoveryChecksARevertBeforeRetryingTargetsWhenTheRefusalCheckCannotReachTheHelper() async {
+        let h = await holdingBothFans()
+        h.control.targetErrors = [0: .rejected("The SMC reclaimed control.")]
+        h.model.applyPreset(.silent)
+        await waitUntil { !h.control.targetCalls.isEmpty }
+        h.control.installed = false
+        h.control.statusOverride = .unreachable(reason: "Not answering.")
+        await h.settle()
+        XCTAssertEqual(h.control.targetCalls.map(\.fan), [0])
+
+        h.control.dropControl(reason: "The SMC reclaimed control.", id: "during-outage")
+        h.control.targetErrors = [:]
+        h.control.installed = true
+        h.control.statusOverride = nil
+        await h.poll()
+        XCTAssertEqual(h.control.targetCalls.map(\.fan), [0])
+        XCTAssertEqual(h.model.notice, .reverted(reason: "The SMC reclaimed control."))
+    }
+
+    func testNewerFixedChoiceSurvivesAnOlderPresetRefusal() async {
+        let h = await holdingBothFans()
+        h.control.targetErrors = [0: .rejected("The SMC reclaimed control.")]
+        h.control.stateDelayNanoseconds = 150_000_000
+        h.model.applyPreset(.silent)
+        await waitUntil { !h.control.targetCalls.isEmpty }
+        h.control.dropControl(reason: "The SMC reclaimed control.", id: "preflight")
+        await waitUntil { h.control.stateCallCount == 1 }
+        XCTAssertEqual(h.control.targetCalls.map(\.fan), [0], "pause until the helper answers")
+        h.control.targetErrors = [:]
+        h.model.setCustomSpeed(3600, for: 0, isFinal: true)
+        await h.settle()
+
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [1200, 3600])
+        XCTAssertEqual(h.control.forced, [0: 3600])
+        XCTAssertEqual(h.model.suspendedIntent, [1: .custom(rpm: 1200)])
+    }
+
+    private func holdingBothFans() async -> Harness {
+        let h = Harness()
+        await h.start()
+        h.model.applyPreset(.fullBlast)
+        await h.settle()
+        h.control.clearCalls()
+        h.control.writeDelayNanoseconds = 60_000_000
+        return h
+    }
+}
+
+@MainActor
+final class SleepRecoveryTests: XCTestCase {
+    func testAThrottledTargetDoesNotGetSentOnceSleepStarts() async {
+        let delays = SleepRecorder()
+        let h = Harness {
+            $0.sliderThrottle = 0.2
+            $0.sleeper = { seconds in
+                delays.record(seconds)
+                try? await Task.sleep(for: .seconds(seconds))
+            }
+        }
+        await h.start()
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+        h.control.clearCalls()
+
+        h.model.setCustomSpeed(3300, for: 0, isFinal: false)
+        await waitUntil { delays.intervals.contains { $0 < 0.2 } }
+        await h.model.systemWillSleep()
+        await h.settle()
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(h.control.count(.setAllAuto), 1)
+    }
+
+    func testWakeWaitsForHandBackAndASecondSleepSupersedesIt() async {
+        let h = Harness()
+        await h.start()
+        h.model.applyPreset(.silent)
+        await h.settle()
+        h.control.clearCalls()
+        h.control.writeDelayNanoseconds = 200_000_000
+
+        let firstSleep = Task { await h.model.systemWillSleep() }
+        await waitUntil { h.control.count(.setAllAuto) == 1 }
+        let wake = Task { await h.model.systemDidWake() }
+        try? await Task.sleep(for: .milliseconds(25))
+        XCTAssertTrue(h.model.isAsleep, "wake waits for the previous hand-back")
+        await h.model.systemWillSleep()
+        await firstSleep.value
+        await wake.value
+        XCTAssertTrue(h.model.isAsleep)
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(h.control.count(.setAllAuto), 1)
+        h.model.stopPolling()
+    }
+}
