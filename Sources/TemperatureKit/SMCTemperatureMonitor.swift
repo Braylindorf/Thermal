@@ -143,13 +143,11 @@ public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Send
         return found
     }
 
-    /// `allKeys()` leaves out the keys it couldn't get, which only the SMC's own count reveals.
+    /// An index scan can omit keys, which only the SMC's own count reveals.
     private func listKeysIfIncomplete() {
         guard now() >= nextListing,
-              listLength == 0 || Double(listLength) < reader.readValue("#KEY")?.doubleValue ?? 0 else { return }
-        let keys = reader.allKeys()
-        // Finding none at all is quick, so that is simply repeated with the next look.
-        guard !keys.isEmpty else { return }
+              listLength == 0 || Double(listLength) < reader.readValue("#KEY")?.doubleValue ?? 0,
+              let keys = reader.scanKeys() else { return }
         for key in keys where Self.isTemperatureKeyName(key) && listedKeys.insert(key).inserted {
             awaitedKeys.append(key)
         }

@@ -319,6 +319,17 @@ final class SMCKitTests: XCTestCase {
         }
     }
 
+    func testKeyScanDistinguishesAnUnavailableCountFromFailedIndexReads() {
+        let smc = FakeSMC()
+        let connection = smc.connection()
+        XCTAssertNil(connection.scanKeys())
+        XCTAssertTrue(smc.indexReads.isEmpty)
+
+        smc.values["#KEY"] = SMCValue(key: "#KEY", dataType: "ui32", bytes: [0, 0, 0x07, 0xD0])
+        XCTAssertEqual(connection.scanKeys(), [])
+        XCTAssertEqual(smc.indexReads, Array(0..<2000))
+    }
+
     func testASensorIsReadableAfterOneFalseNotFound() {
         let smc = FakeSMC()
         smc.values = ["TC0P": float("TC0P", 65)]

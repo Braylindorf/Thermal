@@ -41,10 +41,13 @@ private final class FakeSMCReader: SMCReading, @unchecked Sendable {
         keys = newKeys
     }
 
-    func allKeys() -> [String] {
+    func allKeys() -> [String] { scanKeys() ?? [] }
+
+    func scanKeys() -> [String]? {
         lock.lock()
         defer { lock.unlock() }
         _allKeysCallCount += 1
+        if keys.isEmpty && values["#KEY"] == nil { return nil }
         return keys
     }
 
@@ -500,6 +503,22 @@ final class TemperatureKitTests: XCTestCase {
             clock.advance(1)
         }
         XCTAssertEqual(enumeratedAt, [0, 2, 6, 14, 30, 60, 90, 120])
+    }
+
+    func testAnIndexScanWithNoResultsUsesListingBackoff() {
+        let clock = TestClock()
+        let reader = FakeSMCReader(values: [
+            "#KEY": SMCValue(key: "#KEY", dataType: "ui32", bytes: [0, 0, 0x07, 0xD0]),
+        ])
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+        var listedAt: [Int] = []
+        for second in 0...120 {
+            let before = reader.allKeysCallCount
+            XCTAssertEqual(monitor.readTemperatures(), [])
+            if reader.allKeysCallCount > before { listedAt.append(second) }
+            clock.advance(1)
+        }
+        XCTAssertEqual(listedAt, [0, 2, 6, 14, 30, 90])
     }
 
     func testAnEmptyRediscoveryIsRetriedToo() {

@@ -8,6 +8,17 @@ public protocol SMCReading: AnyObject, Sendable {
     func readValue(_ key: String) -> SMCValue?
     /// Every key the SMC exposes. May be slow (hundreds of calls); callers cache it.
     func allKeys() -> [String]
+    /// Keys returned by an index scan. Returns nil if no scan was possible, or an empty
+    /// array if a scan was attempted and returned no keys.
+    func scanKeys() -> [String]?
+}
+
+public extension SMCReading {
+    /// Readers with only `allKeys()` treat an empty list as no scan.
+    func scanKeys() -> [String]? {
+        let keys = allKeys()
+        return keys.isEmpty ? nil : keys
+    }
 }
 
 /// Reads fan state. Implemented by SMCKit (`SMCFanMonitor`).

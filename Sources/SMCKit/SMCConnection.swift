@@ -104,7 +104,11 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
     }
 
     public func allKeys() -> [String] {
-        enumerateKeys(nil, policy: .recheck)?.keys ?? []
+        scanKeys() ?? []
+    }
+
+    public func scanKeys() -> [String]? {
+        enumerateKeys(nil, policy: .recheck)?.keys
     }
 
     private func enumerateKeys(_ retryIndices: [Int]?, policy: MissingKeyPolicy) -> (keys: [String], missing: [Int])? {
