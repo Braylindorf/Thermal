@@ -48,7 +48,7 @@ final class ShownPresets {
         if model.isAsleep || model.isRemovingHelper || isQuitting {
             // Every fan is on its way to Auto. What the user chose can follow, unless the app quits.
             if isQuitting && now.onItsWay ?? .auto != .auto || now.lit ?? .auto != .auto { return "while everything is handed back, \(describe(now))" }
-            return now.lit == .auto && !model.forcedTargets.isEmpty ? "Auto is lit before the fans are back" : nil
+            return now.lit == .auto && !model.forcedTargets.isEmpty ? "Auto is lit before the fans are back" : wrongChip(now.chip)
         }
         return wrongTile(now) ?? wrongChip(now.chip)
     }
@@ -64,7 +64,10 @@ final class ShownPresets {
         }
     }
 
-    private var outstanding: [AppModel.ControlOp] { model.queue + (model.currentOp.map { [$0] } ?? []) }
+    private var outstanding: [AppModel.ControlOp] {
+        let handBack: [AppModel.ControlOp] = model.isAsleep || model.isRemovingHelper || isQuitting ? [.allAuto] : []
+        return model.queue + (model.currentOp.map { [$0] } ?? []) + handBack
+    }
 
     private func speeds(of preset: FanPreset) -> [Int: Int]? {
         guard preset != .auto else { return [:] }
@@ -88,7 +91,7 @@ final class ShownPresets {
             }
         }
         // Without one fan's range the others can still get there, which is all that can come of it.
-        let wanted = Dictionary(uniqueKeysWithValues: modes.compactMap { fan, mode in mode.customRPM.map { (fan.index, $0) } })
+        let wanted = Dictionary(uniqueKeysWithValues: modes.compactMap { fan, mode in mode.customRPM.map { (fan.index, fan.clampedRPM(Double($0)) ?? $0) } })
         let isReached = isDone && model.forcedTargets == wanted
         let isRefused = model.failedFans.contains { model.forcedTargets[$0] == nil || model.forcedTargets[$0] != wanted[$0] }
         // A fan whose curve was set aside in the heat keeps cooling at full speed, though it is on Auto.

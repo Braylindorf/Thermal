@@ -486,7 +486,7 @@ public final class AppModel {
 
     /// The saved preset that is in effect.
     public var activeSavedPresetID: UUID? {
-        guard controlAvailable, let chosen = chosenSavedPreset else { return nil }
+        guard controlAvailable, !controlsUnlistedFan, let chosen = chosenSavedPreset else { return nil }
         return fans.allSatisfy { isInEffect(mode(for: $0.index), for: $0) } ? chosen.id : nil
     }
 
@@ -521,6 +521,14 @@ public final class AppModel {
             return controlAvailable && !isRecovering && held != nil
                 && !newCurves.contains(fan.index) && !requested.contains(.auto)
         }
+    }
+
+    /// True while the helper holds a fan that the last reading left out, or is asked to. A preset is
+    /// for every fan.
+    private var controlsUnlistedFan: Bool {
+        let listed = Set(fans.map(\.index))
+        return controlAvailable && !listed.isSuperset(of: forcedTargets.keys)
+            || !listed.isSuperset(of: requested.keys.compactMap { $0 })
     }
 
     private func requests(for fanIndex: Int) -> Set<Destination> {
@@ -566,8 +574,8 @@ public final class AppModel {
         case .sensorBased(let curve):
             let sensor = curve.sensor.displayName
             if let applied {
-                // Without a reading it no longer sets the speed, which is on its way back to Auto.
-                return curvesWithoutReading.contains(fan.index) ? .holding(rpm: applied) : .curve(sensor: sensor, rpm: applied)
+                // It may not have set this speed yet, or no longer do so.
+                return isInEffect(mode, for: fan) ? .curve(sensor: sensor, rpm: applied) : .holding(rpm: applied)
             }
             if failedFans.contains(fan.index) { return .notApplied }
             return curvesWithoutReading.contains(fan.index) ? .curveWithoutReading : .curveStarting(sensor: sensor)
@@ -621,7 +629,7 @@ public final class AppModel {
     /// The preset that is in effect, whoever asked for those speeds, or nil (custom). A curve is never
     /// one: it only passes through them.
     public var activePreset: FanPreset? {
-        guard !fans.isEmpty, !fans.contains(where: { mode(for: $0.index).isSensorBased }) else { return nil }
+        guard !fans.isEmpty, !controlsUnlistedFan, !fans.contains(where: { mode(for: $0.index).isSensorBased }) else { return nil }
         return FanPreset.allCases.first { preset in
             fans.allSatisfy { fan in
                 // Silent and Full Blast are for every fan, so they can't be in effect without one's range.

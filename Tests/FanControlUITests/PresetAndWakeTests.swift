@@ -274,6 +274,27 @@ final class SavedPresetInEffectTests: XCTestCase {
         }
     }
 
+    func testNothingIsLitWhileTheHelperHoldsAFanMissingFromTheReading() async {
+        let preset = SavedPreset(name: "Fixed", modes: [0: .custom(rpm: 3200)])
+        for (mode, lit) in [(FanMode.auto, FanPreset?.some(.auto)), (.custom(rpm: 3200), nil)] {
+            let h = Harness()
+            await h.start()
+            h.model.settings.savedPresets = [preset]
+            h.model.setMode(mode, for: 0)
+            await h.settle()
+            XCTAssertEqual(h.model.activePreset, lit)
+            XCTAssertEqual(h.model.activeSavedPresetID, lit == nil ? preset.id : nil)
+
+            h.model.setCustomSpeed(3250, for: 1, isFinal: true)
+            await h.settle()
+            h.fans.fans = [FakeFans.standard[0]]
+            await h.poll()
+            XCTAssertNotNil(h.model.forcedTargets[1])
+            XCTAssertNil(h.model.activePreset)
+            XCTAssertNil(h.model.activeSavedPresetID)
+        }
+    }
+
     func testFullBlastIsNotActiveWhileALowerSpeedIsOnItsWay() async {
         let h = Harness()
         await h.start()
