@@ -332,6 +332,7 @@ public final class AppModel {
     /// Fans whose speeds were set aside without being erased from the saved ones.
     @ObservationIgnored private var stillSaved: Set<Int> = []
     @ObservationIgnored private var messageTask: Task<Void, Never>?
+    @ObservationIgnored private var revertMessageID: UUID?
     @ObservationIgnored private var rejectedTargetMessage: (id: UUID, fan: Int, revision: Int)?
 
     // Control queue: every helper write goes through one serial queue so writes never race.
@@ -1150,11 +1151,13 @@ public final class AppModel {
         if revert.duringTargetWrite == true, revert.cause == .hardware {
             // Still explain the failed write if the user has already picked another speed.
             if stopped {
-                dismissMessage()
+                // The notice takes over from a message about an earlier failure.
+                if message?.id == revertMessageID { dismissMessage() }
             } else if case .reverted = notice {
                 notice = report
             } else {
                 show(revert.reason, kind: .error)
+                revertMessageID = message?.id
             }
         }
     }

@@ -107,6 +107,35 @@ final class RevertDeliveryTests: XCTestCase {
         XCTAssertNil(h.model.message)
     }
 
+    func testAHardwareRevertReplacesOnlyAMessageAboutAnEarlierOne() async {
+        let h = Harness()
+        await h.start()
+        h.model.show("Thermal couldn't change the login item.", kind: .error)
+        h.control.dropControl(reason: "Manual control stopped: first.", cause: .hardware, duringTargetWrite: true)
+        h.model.setCustomSpeed(3250, for: 1, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.model.notice, .reverted(reason: "Manual control stopped: first."))
+        XCTAssertEqual(h.model.message?.text, "Thermal couldn't change the login item.")
+
+        // With a newer speed already picked, the failure is told in a message.
+        h.model.dismissNotice()
+        let write = Gate()
+        h.control.writeGate = write
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await waitUntil { write.waiting == 1 }
+        h.model.setCustomSpeed(3500, for: 0, isFinal: true)
+        h.control.dropControl(reason: "Manual control stopped: second.", cause: .hardware, duringTargetWrite: true)
+        write.open()
+        await h.settle()
+        XCTAssertEqual(h.model.message?.text, "Manual control stopped: second.")
+
+        h.control.dropControl(reason: "Manual control stopped: third.", cause: .hardware, duringTargetWrite: true)
+        h.model.setCustomSpeed(3600, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.model.notice, .reverted(reason: "Manual control stopped: third."))
+        XCTAssertNil(h.model.message)
+    }
+
     func testATripDuringTheWriteClearsTheSavedSpeedWithoutAnotherSnapshot() async {
         for quitting in [false, true] {
             let mac = SimulatedMac(seed: 1)
