@@ -93,12 +93,12 @@ final class OverlappingControlTests: XCTestCase {
         write.open()
         await waitUntil { answer.waiting == 1 }
 
-        XCTAssertEqual(h.model.pendingPreset, .fullBlast)
+        XCTAssertEqual(h.model.applyingPreset, .fullBlast)
         XCTAssertEqual(h.control.targetCalls.map(\.rpm), [1200], "targets wait for the refusal check")
         answer.open()
         await h.settle()
         XCTAssertEqual(h.model.activePreset, .fullBlast)
-        XCTAssertNil(h.model.pendingPreset)
+        XCTAssertNil(h.model.applyingPreset)
         XCTAssertNil(h.model.notice)
     }
 

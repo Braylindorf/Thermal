@@ -119,22 +119,22 @@ final class ResponsivenessTests: XCTestCase {
         await h.start()
 
         h.model.applyPreset(.silent)
-        XCTAssertEqual(h.model.pendingPreset, .silent, "the pick shows before any helper reply")
-        XCTAssertEqual(h.model.activePreset, .auto, "nothing is claimed as applied yet")
+        XCTAssertEqual(h.model.applyingPreset, .silent, "the pick shows before any helper reply")
+        XCTAssertNil(h.model.activePreset, "nothing is in effect while speeds are on their way")
         XCTAssertTrue(h.model.isApplying(0))
         XCTAssertTrue(h.model.isApplying(1))
-        XCTAssertEqual(PresetTileState(preset: .silent, active: h.model.activePreset, pending: h.model.pendingPreset), .applying)
-        XCTAssertEqual(PresetTileState(preset: .auto, active: h.model.activePreset, pending: h.model.pendingPreset), .idle)
+        XCTAssertEqual(PresetTileState(preset: .silent, active: h.model.activePreset, pending: h.model.applyingPreset), .applying)
+        XCTAssertEqual(PresetTileState(preset: .auto, active: h.model.activePreset, pending: h.model.applyingPreset), .idle)
 
         // One fan confirmed, one to go: no preset is active, and Silent is still the pending one.
         await wait { h.model.appliedRPM(for: 0) != nil }
         XCTAssertNil(h.model.activePreset)
-        XCTAssertEqual(h.model.pendingPreset, .silent)
+        XCTAssertEqual(h.model.applyingPreset, .silent)
         XCTAssertFalse(h.model.isApplying(0))
         XCTAssertTrue(h.model.isApplying(1))
 
         await h.settle()
-        XCTAssertNil(h.model.pendingPreset)
+        XCTAssertNil(h.model.applyingPreset)
         XCTAssertEqual(h.model.activePreset, .silent)
         XCTAssertFalse(h.model.isApplying(1))
         XCTAssertEqual(PresetTileState(preset: .silent, active: .silent, pending: nil), .active)
@@ -145,16 +145,16 @@ final class ResponsivenessTests: XCTestCase {
         await h.start()
         h.control.targetError = .rejected("The helper said no.")
         h.model.applyPreset(.fullBlast)
-        XCTAssertEqual(h.model.pendingPreset, .fullBlast)
+        XCTAssertEqual(h.model.applyingPreset, .fullBlast)
         await h.settle()
-        XCTAssertNil(h.model.pendingPreset)
+        XCTAssertNil(h.model.applyingPreset)
         XCTAssertNotEqual(h.model.activePreset, .fullBlast, "a refused preset is never shown as applied")
 
         h.control.targetError = nil
         h.control.writeDelayNanoseconds = 20_000_000
         h.model.applyPreset(.silent)
         h.model.setCustomSpeed(3000, for: 0, isFinal: true)
-        XCTAssertNil(h.model.pendingPreset, "a hand-set speed supersedes the preset")
+        XCTAssertNil(h.model.applyingPreset, "a hand-set speed supersedes the preset")
         await h.settle()
         XCTAssertNil(h.model.activePreset)
     }

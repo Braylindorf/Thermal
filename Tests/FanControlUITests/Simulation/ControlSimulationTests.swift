@@ -735,7 +735,7 @@ final class ControlSimulation {
         func expect(_ condition: Bool, _ text: @autoclosure () -> String) {
             if !condition { fail("\(when): \(text())") }
         }
-        expect(model.isIdle && !model.isSending && model.applyingFans.isEmpty && model.pendingPreset == nil, "the app is still busy")
+        expect(model.isIdle && !model.isSending && (0...1).allSatisfy { !model.isApplying($0) }, "the app is still busy")
         expect(model.controlAvailable, "no helper: \(String(describing: model.helperStatus))")
         expect(!model.failsafeActive && !model.failsafeTookControl, "the failsafe is still shown")
         expect(model.forcedTargets == hardware.manual, "the app thinks \(describe(model.forcedTargets)) is held, not \(describe(hardware.manual))")

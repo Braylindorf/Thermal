@@ -86,7 +86,7 @@ final class BannerCopyTests: XCTestCase {
             [.silent, .auto, .fullBlast].map { PresetTileState(preset: $0, active: h.model.activePreset, pending: h.model.applyingPreset) }
         }
         XCTAssertNil(h.model.unavailableReason(for: .fullBlast))
-        XCTAssertEqual(tiles(), [.idle, .active, .idle])
+        XCTAssertEqual(tiles(), [.idle, .applying, .idle])
         h.model.applyPreset(.fullBlast)
         await h.settle()
         await h.poll()

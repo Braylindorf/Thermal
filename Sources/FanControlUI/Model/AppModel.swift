@@ -235,11 +235,11 @@ public final class AppModel {
             updateActivity()
         }
     }
-    /// The preset the user just picked, from the click until the helper has answered for every
-    /// fan. The picker shows it as "applying"; only `activePreset` ever means "applied".
-    public private(set) var pendingPreset: FanPreset?
-    /// Fans with a write queued or on its way to the helper.
-    public private(set) var applyingFans: Set<Int> = []
+    /// Where a request leaves a fan.
+    enum Destination: Hashable { case auto, speed(Int) }
+    /// Where the requests that are queued or with the helper leave each fan, with those for every fan
+    /// under nil. The views hear of the queue through this, so it changes only with what is in it.
+    private(set) var requested: [Int?: Set<Destination>] = [:]
     /// Fans whose last speed the helper turned down. The app sends them nothing more on its own (the
     /// next reading would only send the same request again) until the user changes or re-applies
     /// something for that fan, or there is reason to think the answer is different now: the
@@ -283,7 +283,7 @@ public final class AppModel {
     // MARK: Setup
 
     public private(set) var isInstalling = false
-    public private(set) var isRemovingHelper = false
+    public private(set) var isRemovingHelper = false { didSet { publishRequests() } }
     public private(set) var setupMessage: InlineMessage?
 
     // MARK: Panel
@@ -310,8 +310,18 @@ public final class AppModel {
     /// A write needs a new helper snapshot if the outstanding call might predate it.
     @ObservationIgnored private var helperRefreshOwed = false
     @ObservationIgnored private var followUpRefresh: Task<Void, Never>?
-    @ObservationIgnored private var isQuitting = false { didSet { updateActivity() } }
-    @ObservationIgnored private(set) var isAsleep = false { didSet { updateActivity() } }
+    private var isQuitting = false {
+        didSet {
+            updateActivity()
+            publishRequests()
+        }
+    }
+    @ObservationIgnored private(set) var isAsleep = false {
+        didSet {
+            updateActivity()
+            publishRequests()
+        }
+    }
     /// In-flight reads from a previous power state must not drive writes after the next sleep.
     @ObservationIgnored private var powerGeneration = 0
     @ObservationIgnored private var sleepHandBack: Task<Bool, Never>?
@@ -353,14 +363,19 @@ public final class AppModel {
             case .allAuto: return nil
             }
         }
+
+        var destination: Destination {
+            if case .target(_, let rpm, _) = self { return .speed(rpm) }
+            return .auto
+        }
     }
 
-    @ObservationIgnored private var queue: [ControlOp] = []
+    @ObservationIgnored private(set) var queue: [ControlOp] = [] { didSet { publishRequests() } }
     /// Unsent targets dropped when the helper became unavailable. An older speed may still be held.
     @ObservationIgnored private var targetsToResend: Set<Int> = []
     @ObservationIgnored private var drainTask: Task<Void, Never>?
     /// The write taken off the queue: waiting out the slider throttle, or with the helper.
-    @ObservationIgnored private var currentOp: ControlOp?
+    @ObservationIgnored private(set) var currentOp: ControlOp? { didSet { publishRequests() } }
     /// The write the helper is working on right now.
     @ObservationIgnored private var inFlight: ControlOp?
     @ObservationIgnored private var lastTargetSentAt: [Int: Date] = [:]
@@ -467,11 +482,10 @@ public final class AppModel {
 
     public static let maxSavedPresets = 4
 
-    /// The saved preset that is in effect. One that is still on its way, or that the helper turned
-    /// down for any fan, isn't.
+    /// The saved preset that is in effect.
     public var activeSavedPresetID: UUID? {
-        guard controlAvailable, fans.allSatisfy(isInEffect) else { return nil }
-        return chosenSavedPreset?.id
+        guard controlAvailable, let chosen = chosenSavedPreset else { return nil }
+        return fans.allSatisfy { isInEffect(mode(for: $0.index), for: $0) } ? chosen.id : nil
     }
 
     /// The saved preset with the same choices as the user's current ones, whatever became of them.
@@ -484,30 +498,31 @@ public final class AppModel {
         }
     }
 
-    /// True when the helper does for this fan what the user chose. Once applied, a curve stays in
-    /// effect between two speeds. One with no reading to work a speed out from leaves the fan on Auto.
-    private func isInEffect(_ fan: FanReading) -> Bool {
-        let held = forcedTargets[fan.index]
-        // Not held isn't yet on Auto: the helper may still be returning it, or an older speed be on its way.
-        let isOnAuto = held == nil && !isRecoveringFan(fan) && !isApplying(fan.index)
-        switch mode(for: fan.index) {
-        case .auto: return isOnAuto
+    /// The one rule for what the tiles and chips show as in effect: the helper holds this fan where
+    /// `mode` puts it, isn't still returning fans to Auto, and has nothing else to do for it, queued or
+    /// on its way. A request that changes nothing doesn't count, so picking the same again doesn't blink.
+    private func isInEffect(_ mode: FanMode, for fan: FanReading) -> Bool {
+        let held = forcedTargets[fan.index], requested = requests(for: fan.index)
+        switch mode {
+        case .auto:
+            // With no helper to ask, only the hardware knows.
+            let isHeld = controlAvailable ? held != nil || isRecovering : fan.isForced
+            return !isHeld && requested.isSubset(of: [.auto])
         case .custom(let rpm):
-            guard let held, held == fan.clampedRPM(Double(rpm)) else { return false }
-            return !isAboutToLeave(held, fan.index)
+            guard controlAvailable, !isRecovering, let held, held == fan.clampedRPM(Double(rpm)) else { return false }
+            return requested.isSubset(of: [.speed(held)])
         case .sensorBased:
             guard !failedFans.contains(fan.index) else { return false }
-            return held == nil ? isOnAuto && curvesWithoutReading.contains(fan.index) : !newCurves.contains(fan.index)
+            // Without a reading to work a speed out from, the curve leaves the fan to macOS.
+            if curvesWithoutReading.contains(fan.index) { return isInEffect(.auto, for: fan) }
+            // Once applied, a curve stays in effect from one speed to the next.
+            return controlAvailable && !isRecovering && held != nil
+                && !newCurves.contains(fan.index) && !requested.contains(.auto)
         }
     }
 
-    /// True while a request for anything but the speed it is held at is queued for this fan or with
-    /// the helper. Reads `applyingFans` first, which tells the views when that is over.
-    private func isAboutToLeave(_ held: Int, _ fanIndex: Int) -> Bool {
-        isApplying(fanIndex) && (queue + (currentOp.map { [$0] } ?? [])).contains { op in
-            if case .target(fanIndex, held, _) = op { return false }
-            return op == .allAuto || op.fan == fanIndex
-        }
+    private func requests(for fanIndex: Int) -> Set<Destination> {
+        requested[fanIndex, default: []].union(requested[nil, default: []])
     }
 
     public var canSaveCurrentAsPreset: Bool {
@@ -515,7 +530,7 @@ public final class AppModel {
             && !fans.isEmpty
             && hasCustomIntent
             && activePreset == nil
-            && applyingPreset == nil
+            && chosenPreset == nil
             && chosenSavedPreset == nil
             && settings.savedPresets.count < Self.maxSavedPresets
     }
@@ -527,7 +542,7 @@ public final class AppModel {
 
     /// True while a change for this fan is queued or with the helper, so the speed shown as
     /// held may be about to change.
-    public func isApplying(_ fanIndex: Int) -> Bool { applyingFans.contains(fanIndex) }
+    public func isApplying(_ fanIndex: Int) -> Bool { !requests(for: fanIndex).isEmpty }
 
     /// What this fan's card says about who is driving it.
     func status(for fan: FanReading) -> FanStatus {
@@ -582,8 +597,8 @@ public final class AppModel {
     /// from the helper will ever say it was applied. While an older write can still change that
     /// speed, it waits for the reading that follows the write.
     private func settleNewCurves() {
-        let settled = newCurves.subtracting(applyingFans).subtracting(unansweredFans).subtracting(targetsToResend).filter { index in
-            guard let held = forcedTargets[index],
+        let settled = newCurves.subtracting(unansweredFans).subtracting(targetsToResend).filter { index in
+            guard !isApplying(index), let held = forcedTargets[index],
                   let curve = mode(for: index).sensorCurve,
                   let fan = latestFans.first(where: { $0.index == index }),
                   let reading = temperature(for: curve.sensor, in: latestTemperatures),
@@ -598,31 +613,46 @@ public final class AppModel {
         return !failsafeActive || suspendedIntent.allSatisfy { isFullSpeed($0.value, for: $0.key) }
     }
 
-    /// The preset that matches what the fans are really doing, or nil (custom).
+    /// The preset that is in effect, whoever asked for those speeds, or nil (custom). A curve is never
+    /// one: it only passes through them.
     public var activePreset: FanPreset? {
-        guard !fans.isEmpty else { return nil }
-        if hasSensorBasedIntent { return nil }
-        if !anyFanForced { return .auto }
-        guard controlAvailable, fans.allSatisfy(\.hasValidRange) else { return nil }
-        return [FanPreset.silent, .fullBlast].first { preset in
+        guard !fans.isEmpty, !fans.contains(where: { mode(for: $0.index).isSensorBased }) else { return nil }
+        return FanPreset.allCases.first { preset in
             fans.allSatisfy { fan in
-                guard let held = forcedTargets[fan.index], held == Self.speed(of: preset, for: fan) else { return false }
-                return !isAboutToLeave(held, fan.index)
+                // Silent and Full Blast are for every fan, so they can't be in effect without one's range.
+                (preset == .auto || fan.hasValidRange) && isInEffect(Self.mode(of: preset, for: fan), for: fan)
             }
         }
     }
 
-    /// The preset that is on its way. That takes longer than `pendingPreset` lasts while the helper
-    /// is still returning every fan to Auto: it turns the speeds down, and gets them again after that.
+    /// The preset the user chose that isn't in effect yet and still will be. `activePreset` can be a
+    /// different one meanwhile, never the same.
     var applyingPreset: FanPreset? {
-        if let pendingPreset { return pendingPreset }
-        guard controlAvailable, !fans.isEmpty else { return nil }
-        return [FanPreset.silent, .fullBlast].first { preset in
+        guard controlAvailable, let chosenPreset else { return nil }
+        let late = fans.filter { !isInEffect(mode(for: $0.index), for: $0) }
+        return late.isEmpty || !late.allSatisfy(isUnderWay) ? nil : chosenPreset
+    }
+
+    /// The preset with the same choices as the user's current ones, whatever became of them.
+    private var chosenPreset: FanPreset? {
+        guard !fans.isEmpty else { return nil }
+        // With no speed to set, only Auto can be chosen.
+        let presets = fans.contains(where: \.hasValidRange) ? FanPreset.allCases : [.auto]
+        return presets.first { preset in
             fans.allSatisfy { fan in
-                guard let rpm = Self.speed(of: preset, for: fan), mode(for: fan.index) == .custom(rpm: rpm) else { return false }
-                return forcedTargets[fan.index] == rpm || isApplying(fan.index) || (isRecovering && wantsSpeed(for: fan.index))
+                let mode = mode(for: fan.index), rpm = mode.customRPM.flatMap { fan.clampedRPM(Double($0)) }
+                return (rpm.map { .custom(rpm: $0) } ?? mode) == Self.mode(of: preset, for: fan)
             }
         }
+    }
+
+    /// True while something will still be done about a fan that isn't where the user wants it. That
+    /// includes after the Mac has woken, or when the helper stays after all.
+    private func isUnderWay(_ fan: FanReading) -> Bool {
+        let isMoving = isApplying(fan.index) || isRecovering
+        guard mode(for: fan.index).isCustom else { return isMoving || !coolsFullyWhileSetAside(fan.index) }
+        // Between two requests, the next answer from the helper brings the one that is missing.
+        return !failedFans.contains(fan.index) && !isQuitting && (isMoving || forcedTargets[fan.index] == nil)
     }
 
     /// The reason a preset can't be used right now, or nil if it can.
@@ -1162,11 +1192,9 @@ public final class AppModel {
         }
         helperStatus = status
         helperState = nil
-        pendingPreset = nil
         // Send the newest choice once the helper is back, even if it still holds an older speed.
         for case .target(let fan, _, _) in queue { targetsToResend.insert(fan) }
         queue.removeAll { if case .target = $0 { return true } else { return false } }
-        syncApplyingFans()
         // What an unreachable helper last held is still remembered: if it comes back without it,
         // that is a loss like any other.
         if case .unreachable = status { return }
@@ -1283,9 +1311,6 @@ public final class AppModel {
             return false
         }
         if inFlight == nil, case .target(let fan, _, _) = currentOp, stopped[fan] != nil { currentOp = nil }
-        syncApplyingFans()
-        // Auto is the safe direction and is never cancelled.
-        if intent.isEmpty && pendingPreset != .auto { pendingPreset = nil }
     }
 
     /// Forgets what was set aside for these fans: the user has chosen something else for them.
@@ -1299,7 +1324,7 @@ public final class AppModel {
 
     /// Returns a fan to macOS on the app's own initiative.
     private func handBack(_ index: Int) {
-        guard !applyingFans.contains(index), !failedHandBacks.contains(index) else { return }
+        guard !isApplying(index), !failedHandBacks.contains(index) else { return }
         enqueue(.auto(fan: index))
     }
 
@@ -1313,7 +1338,7 @@ public final class AppModel {
         for fan in latestFans where !failedFans.contains(fan.index) {
             let needsTarget = forcedTargets[fan.index] == nil || targetsToResend.contains(fan.index)
             guard chosen.contains(fan.index)
-                    || (!isRecovering && needsTarget && !applyingFans.contains(fan.index)),
+                    || (!isRecovering && needsTarget && !isApplying(fan.index)),
                   let rpm = mode(for: fan.index).customRPM.flatMap({ fan.clampedRPM(Double($0)) }) else { continue }
             enqueue(.target(fan: fan.index, rpm: rpm, throttled: false))
         }
@@ -1353,7 +1378,7 @@ public final class AppModel {
                   case .sensorBased(let curve) = mode(for: fan.index),
                   let reading = temperature(for: curve.sensor, in: latestTemperatures),
                   let desired = curve.targetRPM(forCelsius: reading.celsius, fan: fan) else { continue }
-            let resending = !isRecovering && targetsToResend.contains(fan.index) && !applyingFans.contains(fan.index)
+            let resending = !isRecovering && targetsToResend.contains(fan.index) && !isApplying(fan.index)
             if edited != nil || resending || curve.shouldUpdate(currentTarget: forcedTargets[fan.index], newTarget: desired, fan: fan) {
                 enqueue(.target(fan: fan.index, rpm: desired, throttled: throttled))
             }
@@ -1371,14 +1396,12 @@ public final class AppModel {
             targetsToResend.remove(fan)
             queue.removeAll { if case .target(fan, _, _) = $0 { return true } else { return false } }
         }
-        syncApplyingFans()
     }
 
     public func applyPreset(_ preset: FanPreset) {
         guard unavailableReason(for: preset) == nil else { return }
         dropSuspended(for: suspendedIntent?.keys.map { $0 } ?? [])
         failedFans = []
-        pendingPreset = isAsleep || isRemovingHelper ? nil : preset
         switch preset {
         case .auto:
             intent = [:]
@@ -1411,6 +1434,11 @@ public final class AppModel {
         }
     }
 
+    /// What a preset sets this fan to. Without a usable rated range, only Auto is possible.
+    private static func mode(of preset: FanPreset, for fan: FanReading) -> FanMode {
+        speed(of: preset, for: fan).map { .custom(rpm: $0) } ?? .auto
+    }
+
     /// The speed a preset sets this fan to: nil for Auto, or without a usable rated range.
     private static func speed(of preset: FanPreset, for fan: FanReading) -> Int? {
         switch preset {
@@ -1430,7 +1458,6 @@ public final class AppModel {
         case .auto:
             let linked = settings.linkFans && fans.count > 1
             dropSuspended(for: linked ? fans.map(\.index) : [fanIndex])
-            pendingPreset = nil
             if linked {
                 intent = [:]
                 persistIntent()
@@ -1473,7 +1500,6 @@ public final class AppModel {
               let fan = fans.first(where: { $0.index == fanIndex }),
               fan.hasValidRange else { return endDrag(isFinal) }
         let curve = SensorCurve(sensor: rawCurve.sensor, minTempC: rawCurve.minTempC, maxTempC: rawCurve.maxTempC)
-        pendingPreset = nil
 
         let targetFans = (settings.linkFans && fans.count > 1)
             ? fans.filter(\.hasValidRange)
@@ -1525,7 +1551,6 @@ public final class AppModel {
               let fan = fans.first(where: { $0.index == fanIndex }),
               let rpm = fan.clampedRPM(Self.snap(requested, for: fan)),
               let lower = fan.ratedLowerRPM, let upper = fan.ratedUpperRPM else { return endDrag(isFinal) }
-        pendingPreset = nil
 
         let fraction = Double(rpm - lower) / Double(max(1, upper - lower))
         let targetFans: [(FanReading, Int)]
@@ -1598,7 +1623,6 @@ public final class AppModel {
         }
         dropSuspended(for: suspendedIntent?.keys.map { $0 } ?? [])
         failedFans = []
-        pendingPreset = nil
         var newIntent: [Int: FanMode] = [:]
         for fan in fans {
             if let desired = preset.modes[fan.index], desired.isCustom { newIntent[fan.index] = desired }
@@ -1627,7 +1651,6 @@ public final class AppModel {
         guard canRestoreSuspended, let saved = suspendedIntent else { return }
         suspendedIntent = nil
         notice = nil
-        pendingPreset = nil
         intent = intent.merging(saved) { chosenSince, _ in chosenSince }
         recordChoice(for: saved.keys)
         persistIntent()
@@ -1674,7 +1697,6 @@ public final class AppModel {
         isRemovingHelper = true
         queue.removeAll()
         targetsToResend = []
-        syncApplyingFans()
         await drainTask?.value
         await helperRefreshTask?.value
         do {
@@ -1724,7 +1746,6 @@ public final class AppModel {
         stopPolling()
         queue.removeAll()
         targetsToResend = []
-        syncApplyingFans()
         if let sleepHandBack { return sleepHandBack }
 
         let activeWrite = inFlight == nil ? nil : drainTask
@@ -1785,7 +1806,6 @@ public final class AppModel {
         stopPolling()
         queue.removeAll()
         targetsToResend = []
-        syncApplyingFans()
         await drainTask?.value
         if controlAvailable {
             try? await services.control.setAllAuto()
@@ -1805,7 +1825,6 @@ public final class AppModel {
         }
         if case .target(let fan, _, _) = op { targetsToResend.remove(fan) }
         queue.append(op)
-        syncApplyingFans()
         if drainTask == nil {
             isSending = true
             drainTask = Task { [weak self] in await self?.drain() }
@@ -1814,9 +1833,11 @@ public final class AppModel {
 
     private func drain() async {
         while !queue.isEmpty {
-            let op = queue.removeFirst()
+            let op = queue[0]
             let power = powerGeneration
+            // Before it leaves the queue, so that it never seems to be gone.
             currentOp = op
+            queue.removeFirst()
             if case .target(let fan, _, true) = op, let last = lastTargetSentAt[fan] {
                 let wait = config.sliderThrottle - config.now().timeIntervalSince(last)
                 if wait > 0 {
@@ -1858,13 +1879,10 @@ public final class AppModel {
                 }
             }
             currentOp = nil
-            syncApplyingFans()
         }
         currentOp = nil
-        syncApplyingFans()
         drainTask = nil
         isSending = false
-        pendingPreset = nil
         // Confirm what the helper holds and pick up the new speeds right away instead of at
         // the next poll. That never repeats a failed write (see `failedFans`, `countLoss` and
         // `failedHandBacks`), so one that keeps failing can't turn into a tight retry loop.
@@ -1872,17 +1890,13 @@ public final class AppModel {
         requestRefresh()
     }
 
-    /// Publishes which fans have a write queued or with the helper.
-    private func syncApplyingFans() {
-        var pending = Set<Int>()
-        for op in queue + (currentOp.map { [$0] } ?? []) {
-            if let fan = op.fan {
-                pending.insert(fan)
-            } else {
-                pending.formUnion(fans.map(\.index))
-            }
-        }
-        if pending != applyingFans { applyingFans = pending }
+    /// Follows every change to the queue, the write taken off it and what hands every fan back.
+    private func publishRequests() {
+        var requests: [Int?: Set<Destination>] = [:]
+        for op in queue + (currentOp.map { [$0] } ?? []) { requests[op.fan, default: []].insert(op.destination) }
+        // Outside the queue, the helper is asked for every fan back before any of these.
+        if isAsleep || isQuitting || isRemovingHelper { requests[nil, default: []].insert(.auto) }
+        if requests != requested { requested = requests }
     }
 
     private func execute(_ op: ControlOp, choicesBefore revision: Int) async -> Bool {
@@ -1907,7 +1921,6 @@ public final class AppModel {
             }
             return true
         } catch {
-            if choiceRevision == revision { pendingPreset = nil }
             switch op {
             case .target(let fan, _, _):
                 switch error {

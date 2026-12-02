@@ -156,7 +156,7 @@ enum PresetTileState: Equatable {
     /// go, so exactly one tile is ever emphasised. Only a confirmed preset is drawn as active.
     init(preset: FanPreset, active: FanPreset?, pending: FanPreset?) {
         if let pending {
-            self = pending != preset ? .idle : (active == preset ? .active : .applying)
+            self = pending == preset ? .applying : .idle
         } else {
             self = active == preset ? .active : .idle
         }

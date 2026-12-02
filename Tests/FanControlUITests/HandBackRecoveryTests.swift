@@ -147,7 +147,7 @@ final class HandBackRecoveryTests: XCTestCase {
         h.model.stopPolling()
         await h.settle()
 
-        XCTAssertNil(h.model.pendingPreset)
+        XCTAssertNil(h.model.applyingPreset)
         XCTAssertEqual(h.model.activePreset, .auto)
         XCTAssertTrue(PreferencesCoder(store: h.store).loadIntent().isEmpty)
     }
