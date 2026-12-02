@@ -9,7 +9,8 @@ final class IdleControlTests: XCTestCase {
         let ran = await MainThreadJobs.run(delaying: { _ in false }) {
             let previous = SimulatedControl(mac: mac)
             Task { _ = try? await previous.setTarget(fanIndex: 0, rpm: 3200, lastSeenRevertID: nil) }
-            await mac.time.advance(2) {}
+            // Long enough for launchd to start the next helper at once.
+            await mac.time.advance(11) {}
             XCTAssertEqual(mac.hardware.manual, [0: 3200])
             mac.crashHelper()
             mac.hardware.faults.refusesAuto = true
@@ -78,7 +79,7 @@ final class IdleControlTests: XCTestCase {
             let previousHelper = mac.helper
             model.setPanelOpen(false)
             XCTAssertEqual(model.pollInterval, model.config.idleInterval)
-            await mac.time.advance(5) {}
+            await mac.time.advance(11) {}
             XCTAssertFalse(previousHelper?.isRunning ?? true, "the idle helper should exit after the refusal")
 
             // The new helper would accept the speed. Opening the panel only asks for readings.

@@ -1493,8 +1493,9 @@ public final class AppModel {
         defer { isInstalling = false }
         do {
             try await services.control.install()
+            let (generation, revision) = (controlGeneration, choiceRevision)
             let status = await services.control.status()
-            apply(status, generationAtStart: controlGeneration, choicesBefore: choiceRevision)
+            apply(status, generationAtStart: generation, choicesBefore: revision)
             if !controlAvailable {
                 setupMessage = InlineMessage(text: "Setup finished, but the helper isn't answering yet. Try again in a moment.", kind: .error)
             }
@@ -1530,9 +1531,10 @@ public final class AppModel {
         persistIntent()
         suspendedIntent = nil
         notice = nil
+        let (generation, revision) = (controlGeneration, choiceRevision)
         let status = await services.control.status()
         isRemovingHelper = false
-        apply(status, generationAtStart: controlGeneration, choicesBefore: choiceRevision)
+        apply(status, generationAtStart: generation, choicesBefore: revision)
         show("Helper removed. Fans are managed by macOS.", kind: .info)
     }
 
