@@ -240,39 +240,43 @@ final class SlowHelperTests: XCTestCase {
         h.model.stopPolling()
         await h.settle()
         h.control.clearCalls()
-        h.control.stateDelayNanoseconds = 400_000_000
+        let answer = Gate()
+        h.control.stateGate = answer
         h.temperatures.set("Tp02", 90)
 
-        let started = Date()
         let poll = Task { await h.model.refresh() }
-        await waitUntil { h.model.hottest?.celsius == 90 }
-        XCTAssertEqual(h.model.hottest?.celsius, 90)
-        XCTAssertLessThan(Date().timeIntervalSince(started), 0.3, "published before the helper answered")
+        await waitUntil { h.model.hottest?.celsius == 90 && answer.waiting == 1 }
+        XCTAssertEqual(h.model.hottest?.celsius, 90, "published before the helper answered")
         XCTAssertEqual(h.control.stateCallCount, 1)
 
         // Another poll while the helper is still busy: new readings again, and no second call.
         h.temperatures.set("Tp02", 95)
-        let second = Task { await h.model.refresh() }
+        var secondHasReturned = false
+        let second = Task {
+            await h.model.refresh()
+            secondHasReturned = true
+        }
         await waitUntil { h.model.hottest?.celsius == 95 }
         XCTAssertEqual(h.model.hottest?.celsius, 95)
-        XCTAssertLessThan(Date().timeIntervalSince(started), 0.35)
+        XCTAssertEqual(answer.waiting, 1)
         XCTAssertEqual(h.control.stateCallCount, 1, "the overlapping poll shares the helper call")
+        XCTAssertFalse(secondHasReturned, "refresh() still returns after the helper")
 
+        answer.open()
         await poll.value
         await second.value
-        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.39, "refresh() still returns after the helper")
-        h.control.stateDelayNanoseconds = 0
         await h.settle()
     }
 
     func testOpeningThePanelOwesOnlyOneFullReadDuringASlowHelperReply() async {
         let h = Harness()
         await h.start()
-        h.control.stateDelayNanoseconds = 350_000_000
+        let answer = Gate()
+        h.control.stateGate = answer
         h.control.clearCalls()
         h.temperatures.clearReads()
         let poll = Task { await h.model.refresh() }
-        await waitUntil { h.control.stateCallCount == 1 }
+        await waitUntil { answer.waiting == 1 }
 
         h.model.setPanelOpen(true)
         h.model.stopPolling()
@@ -280,8 +284,8 @@ final class SlowHelperTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(h.temperatures.reads.count, 1)
         XCTAssertEqual(h.control.stateCallCount, 1)
+        answer.open()
         await poll.value
-        h.control.stateDelayNanoseconds = 0
         await h.settle()
         XCTAssertEqual(h.temperatures.reads, [false])
     }
@@ -292,15 +296,16 @@ final class SlowHelperTests: XCTestCase {
             config.sleeper = { seconds in try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
         }
         await h.start()
-        h.control.stateDelayNanoseconds = 500_000_000
+        let answer = Gate()
+        h.control.stateGate = answer
         h.control.clearCalls()
         h.temperatures.clearReads()
         h.model.setPanelOpen(true) // starts the loop
-        await waitUntil { h.temperatures.reads.count >= 5 }
+        await waitUntil { h.temperatures.reads.count >= 5 && answer.waiting == 1 }
         h.model.stopPolling()
         XCTAssertGreaterThanOrEqual(h.temperatures.reads.count, 5, "the loop kept reading")
         XCTAssertEqual(h.control.stateCallCount, 1, "one helper call at a time, none queued behind it")
-        h.control.stateDelayNanoseconds = 0
+        answer.open()
         await h.settle()
     }
 }
