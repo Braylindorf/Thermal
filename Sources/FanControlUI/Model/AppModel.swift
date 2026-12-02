@@ -477,15 +477,21 @@ public final class AppModel {
             return fans.contains(where: \.isForced) ? nil : .auto
         }
         guard fans.allSatisfy(\.hasValidRange), forcedTargets.count == fans.count else { return nil }
-        func matches(_ bound: (FanReading) -> Double) -> Bool {
-            fans.allSatisfy { fan in
-                guard let applied = forcedTargets[fan.index], let expected = fan.clampedRPM(bound(fan)) else { return false }
-                return abs(applied - expected) <= 1
+        // How far the fans are from a preset in all, or nil if any is more than a readback's 1 rpm off.
+        func distance(_ bound: (FanReading) -> Double) -> Int? {
+            var total = 0
+            for fan in fans {
+                guard let applied = forcedTargets[fan.index], let expected = fan.clampedRPM(bound(fan)),
+                      abs(applied - expected) <= 1 else { return nil }
+                total += abs(applied - expected)
             }
+            return total
         }
-        if matches({ $0.minRPM }) { return .silent }
-        if matches({ $0.maxRPM }) { return .fullBlast }
-        return nil
+        // In a range a rpm or two wide both can match, and the nearer one is meant.
+        switch (distance { $0.minRPM }, distance { $0.maxRPM }) {
+        case (nil, nil): return nil
+        case (let low, let high): return low ?? .max <= high ?? .max ? .silent : .fullBlast
+        }
     }
 
     /// The reason a preset can't be used right now, or nil if it can.
@@ -1397,8 +1403,10 @@ public final class AppModel {
 
     static func snap(_ value: Double, for fan: FanReading) -> Double {
         guard value.isFinite else { return value }
-        if value >= fan.maxRPM - 12.5 { return fan.maxRPM }
-        if value <= fan.minRPM + 12.5 { return fan.minRPM }
+        // Never past the middle, or one end of a very narrow range would swallow the other.
+        let reach = min(12.5, (fan.maxRPM - fan.minRPM) / 2)
+        if value >= fan.maxRPM - reach { return fan.maxRPM }
+        if value <= fan.minRPM + reach { return fan.minRPM }
         return (value / 25).rounded() * 25
     }
 

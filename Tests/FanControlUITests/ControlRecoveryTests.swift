@@ -382,6 +382,26 @@ final class CurveEndpointTests: XCTestCase {
         }
     }
 
+    func testBothEndsOfARangeNarrowerThanTheSnappingCanBeChosen() async {
+        for (low, high) in [(1199.75, 1201.25), (1200, 1202), (1200, 1210)] {
+            let h = Harness()
+            h.fans.fans = [FanReading(index: 0, name: "Fan", currentRPM: 1200, minRPM: low, maxRPM: high, targetRPM: nil, isForced: false)]
+            h.control.ranges[0] = (low, high)
+            await h.start()
+            let top = Int(high)
+            for (rpm, preset) in [(1200, FanPreset.silent), (top, .fullBlast)] {
+                h.model.setCustomSpeed(Double(rpm), for: 0, isFinal: true)
+                await h.settle()
+                XCTAssertEqual(h.control.forced[0], rpm)
+                XCTAssertEqual(h.model.activePreset, preset)
+                h.model.applyPreset(preset)
+                await h.settle()
+                XCTAssertEqual(h.control.forced[0], rpm)
+                XCTAssertEqual(h.model.activePreset, preset)
+            }
+        }
+    }
+
     func testLinkedFansReachTheirEndsTogetherWithFractionalLimits() async {
         let h = Harness()
         h.fans.fans = [
