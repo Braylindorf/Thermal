@@ -10,9 +10,9 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
         case missing
     }
 
-    /// Keys whose absence the helper treats as "nothing to recover". One false "not found"
-    /// must not settle that, so their absence is never remembered.
-    private static let recoveryKeys: Set<String> = ["FNum", "Ftst"]
+    /// Keys whose absence means "no fans", "nothing to recover" or "no sensors". One false
+    /// "not found" must not settle that, so their absence is never remembered.
+    private static let pivotalKeys: Set<String> = ["FNum", "Ftst", "#KEY"]
 
     private let connection: io_connect_t
     private let exchange: Exchange
@@ -55,15 +55,15 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
         try lock.withLock {
             guard let code = Self.fourCC(key),
                   case let .available(size, dataType) =
-                    try keyInfo(code, key, recheckingMissing: Self.recoveryKeys.contains(key)) else { return nil }
+                    try keyInfo(code, key, recheckingMissing: Self.pivotalKeys.contains(key)) else { return nil }
             do {
                 let value = try request(.read, key: code, size: size)
                 return SMCValue(key: key, dataType: dataType,
                                 bytes: Array(value[Offset.bytes..<(Offset.bytes + Int(size))]))
-            // Only missing metadata can establish that a recovery key is absent. If a known
+            // Only missing metadata can establish that a pivotal key is absent. If a known
             // one fails to read, the helper must treat its value as unknown.
-            } catch SMCIOError.firmware(0x84) where !Self.recoveryKeys.contains(key),
-                    SMCIOError.transport(kIOReturnNotFound) where !Self.recoveryKeys.contains(key) {
+            } catch SMCIOError.firmware(0x84) where !Self.pivotalKeys.contains(key),
+                    SMCIOError.transport(kIOReturnNotFound) where !Self.pivotalKeys.contains(key) {
                 return nil
             }
         }

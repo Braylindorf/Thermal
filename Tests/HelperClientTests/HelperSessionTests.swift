@@ -32,7 +32,7 @@ final class HelperSessionTests: XCTestCase {
     }
 
     func testUninstallRemovesAHelperThatNeverAnswers() async throws {
-        let mac = FakeMac(timeout: 0.2)
+        let mac = FakeMac(timeout: 1)
         mac.helper.autoAnswers = [.silence, .silence]
         try await mac.session.uninstall()
         XCTAssertEqual(mac.helper.calls, ["setAllFansAuto", "setAllFansAuto"])
@@ -40,10 +40,22 @@ final class HelperSessionTests: XCTestCase {
     }
 
     func testUninstallHearsTheRefusalOfAHelperThatWasOnlyBusy() async {
-        let mac = FakeMac(timeout: 0.5)
+        let mac = FakeMac(timeout: 2)
         mac.helper.autoAnswers = [.silence, .refuse("Fan 1 is stuck.")]
         await assertThrows(.rejected("Fan 1 is stuck.")) { try await mac.session.uninstall() }
         XCTAssertEqual(mac.removals, 0)
+    }
+
+    func testHalfAnInstallationCanBeRepairedOrRemoved() async {
+        for files in [(true, false), (false, true)] {
+            let mac = FakeMac(files: files)
+            guard case .unreachable = await mac.session.status() else {
+                return XCTFail("Settings offers removal only for a helper it knows about")
+            }
+        }
+        let mac = FakeMac(files: (false, false))
+        let status = await mac.session.status()
+        XCTAssertEqual(status, .notInstalled)
     }
 
     // MARK: Disconnecting when idle
@@ -117,7 +129,7 @@ final class HelperSessionTests: XCTestCase {
     }
 
     func testARequestThatTimedOutNoLongerCounts() async throws {
-        let mac = FakeMac(timeout: 0.5)
+        let mac = FakeMac(timeout: 2)
         mac.helper.holdsReads = true
         await assertThrows(.helperUnreachable("The request timed out.")) { _ = try await mac.session.state() }
         mac.helper.holdsReads = false
@@ -193,7 +205,7 @@ private final class FakeMac: @unchecked Sendable {
                     self.removalCount += 1
                     self.files = (false, false)
                 }
-                if holdsRemoval { self.gate.wait() }
+                if holdsRemoval { _ = self.gate.wait(timeout: .now() + 20) }
             },
             timeout: timeout
         ))

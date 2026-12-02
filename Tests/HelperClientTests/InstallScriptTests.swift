@@ -58,7 +58,18 @@ final class InstallScriptTests: XCTestCase {
             XCTAssertTrue(result.errors.contains("Bootstrap failed"), result.errors)
             XCTAssertEqual(try mac.files(), before)
             XCTAssertEqual(mac.runningHelper, old.helper)
+            XCTAssertEqual(mac.bootouts, registersAnyway ? 2 : 1)
         }
+    }
+
+    func testRollbackDoesNotStartAHelperThatWasNotLoadedBefore() throws {
+        let mac = try ScriptSandbox(helper: old.helper, plist: old.plist)
+        let before = try mac.files()
+        try mac.set("failing-bootstraps", "1")
+        XCTAssertNotEqual(try mac.install().status, 0)
+        XCTAssertEqual(try mac.files(), before)
+        XCTAssertNil(mac.runningHelper)
+        XCTAssertEqual(mac.bootstraps, 1)
     }
 
     func testPreviousHelperIsRestoredEvenIfItWontRestart() throws {
@@ -191,6 +202,22 @@ final class InstallScriptTests: XCTestCase {
         XCTAssertNil(mac.runningHelper)
     }
 
+    func testAFailedQueryIsNotTakenForAStoppedHelper() throws {
+        // A passing glitch: the helper is still stopped before its files go.
+        var mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        try mac.set("failing-prints", "1")
+        XCTAssertEqual(try mac.uninstall().status, 0)
+        XCTAssertNil(mac.runningHelper)
+
+        // launchd never answers: removal can't claim the helper is gone.
+        mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
+        try mac.set("failing-prints", "1000")
+        let result = try mac.uninstall()
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertTrue(result.errors.contains("Restart your Mac"), result.errors)
+        XCTAssertEqual(try mac.files(), [:])
+    }
+
     func testRemovalDeletesTheFilesOfAHelperThatWontStopAndSaysSo() throws {
         let mac = try ScriptSandbox(helper: old.helper, plist: old.plist, registered: true)
         try mac.set("checks-until-stopped", "1000")
@@ -246,6 +273,11 @@ private final class ScriptSandbox {
         service='system/\(FanControlIdentifiers.helperLabel)'
         case "$1" in
         print)
+          left=$(cat failing-prints 2>/dev/null || echo 0)
+          if [ "$left" -gt 0 ]; then
+            echo $((left - 1)) > failing-prints
+            exit 5
+          fi
           [ "$2" = "$service" ] && [ -e running ] || exit 113
           if [ -e stopping ]; then
             left=$(($(cat checks-until-stopped) - 1))
@@ -266,7 +298,7 @@ private final class ScriptSandbox {
           left=$(cat failing-bootstraps 2>/dev/null || echo 0)
           if [ "$left" -gt 0 ]; then
             echo $((left - 1)) > failing-bootstraps
-            [ ! -e registers-anyway ] || cp PrivilegedHelperTools/* running
+            [ ! -e registers-anyway ] || cp 'PrivilegedHelperTools/\(FanControlIdentifiers.helperLabel)' running
             echo 'Bootstrap failed: 5: Input/output error' >&2
             exit 5
           fi
@@ -351,6 +383,7 @@ private final class ScriptSandbox {
     var runningHelper: String? { state("running") }
     var launchctlCalls: [String] { (state("calls") ?? "").split(separator: "\n").map(String.init) }
     var bootstraps: Int { launchctlCalls.filter { $0.hasPrefix("bootstrap") }.count }
+    var bootouts: Int { launchctlCalls.filter { $0.hasPrefix("bootout") }.count }
 
     func set(_ name: String, _ value: String) throws {
         try value.write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)

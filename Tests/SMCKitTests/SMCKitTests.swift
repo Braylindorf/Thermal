@@ -306,6 +306,19 @@ final class SMCKitTests: XCTestCase {
         XCTAssertEqual(smc.indexReads, [3])
     }
 
+    func testKeysAreListedAfterOneFalseNotFound() {
+        for answer in [(KERN_SUCCESS, UInt8(0x84)), (kIOReturnNotFound, 0)] {
+            let smc = FakeSMC()
+            smc.values = ["#KEY": byte("#KEY", 2), "TC0P": float("TC0P", 65)]
+            smc.keyTable = ["#KEY", "TC0P"]
+            let connection = smc.connection()
+            smc.keyInfoResponse = answer
+            XCTAssertEqual(connection.allKeys(), [])
+            smc.keyInfoResponse = (KERN_SUCCESS, 0)
+            XCTAssertEqual(connection.allKeys(), ["#KEY", "TC0P"])
+        }
+    }
+
     func testHardwareFanIDNamingAndFallback() throws {
         let smc = FakeSMC()
         smc.addFan(0, modeKey: "F0Md", mode: 0)

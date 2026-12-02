@@ -63,7 +63,12 @@ actor HelperSession {
     }
 
     func status() async -> HelperStatus {
-        guard installed else { return .notInstalled }
+        let files = installedFiles
+        guard files.helper || files.plist else { return .notInstalled }
+        // Reported as a broken helper, so that the app offers both reinstalling and removing it.
+        guard files.helper && files.plist else {
+            return .unreachable(reason: "One of its two files is missing.")
+        }
         do {
             return HelperStatusMapping.classify(try await fetchState())
         } catch {

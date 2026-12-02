@@ -41,6 +41,7 @@ enum HelperInstallation {
         plist_stage=''
         helper_backup=''
         plist_backup=''
+        was_loaded=''
         replacing=''
         put_back() {
           if [ -z "$1" ]; then
@@ -65,7 +66,7 @@ enum HelperInstallation {
             put_back "$plist_backup" "$plist" || plist_backup=''
             if [ -z "$stopped" ]; then
               echo "The running helper did not stop. Restart your Mac, then try again." >&2
-            elif [ -n "$helper_backup" ] && [ -n "$plist_backup" ]; then
+            elif [ -n "$was_loaded" ] && [ -n "$helper_backup" ] && [ -n "$plist_backup" ]; then
               /bin/launchctl bootstrap system "$plist" ||
                 echo "The previous helper was put back, but could not be started." >&2
             fi
@@ -106,6 +107,7 @@ enum HelperInstallation {
           plist_backup=$(/usr/bin/mktemp "${plist}.XXXXXXXX")
           /bin/cp -p "$plist" "$plist_backup"
         fi
+        service_absent || was_loaded=1
         replacing=1
         stop_service
         /bin/mv -fh "$helper_stage" "$helper"
@@ -122,7 +124,7 @@ enum HelperInstallation {
         stop_service || stopped=''
         /bin/rm -f "$helper" "$plist"
         if [ -z "$stopped" ]; then
-          echo "The helper's files were removed, but it is still running. Restart your Mac to stop it." >&2
+          echo "The helper's files were removed, but it may still be running. Restart your Mac to stop it." >&2
           exit 1
         fi
         """
@@ -151,13 +153,23 @@ enum HelperInstallation {
         helper_dir=\(shellQuote((FanControlIdentifiers.helperInstallPath as NSString).deletingLastPathComponent))
         plist=\(shellQuote(FanControlIdentifiers.helperPlistPath))
         service=\(shellQuote("system/" + FanControlIdentifiers.helperLabel))
+        # Only launchd saying it has no such service counts: any other failure to answer says
+        # nothing about whether the helper is still there.
+        service_absent() {
+          answer=$(/bin/launchctl print "$service" 2>&1) && return 1 || code=$?
+          [ "$code" -ne 113 ] || return 0
+          case "$answer" in
+            *'Could not find service'*) return 0 ;;
+          esac
+          return 1
+        }
         # Bootout can report a failure while the helper is still handing its fans back, so
         # wait for the service to go. launchd kills a helper that takes over 20 seconds.
         stop_service() {
-          /bin/launchctl print "$service" >/dev/null 2>&1 || return 0
+          service_absent && return 0
           /bin/launchctl bootout "$service" || :
           tries=0
-          while /bin/launchctl print "$service" >/dev/null 2>&1; do
+          until service_absent; do
             [ "$tries" -lt 25 ] || return 1
             tries=$((tries + 1))
             /bin/sleep 1
