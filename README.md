@@ -43,7 +43,8 @@ Requires macOS 14+ (native Liquid Glass UI on macOS 26+) on Apple Silicon.
 
 ### Option 2: Build from Source (No Gatekeeper warning)
 
-Requires Xcode (or Swift 6 toolchain):
+Building from source requires Xcode 16 or later. Native Liquid Glass requires
+building with Xcode 26 or later and running on macOS 26 or later.
 
 ```sh
 scripts/build-app.sh      # builds build/Thermal.app (ad-hoc signed)

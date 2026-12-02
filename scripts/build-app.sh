@@ -96,7 +96,10 @@ COMPOSER_SRC="${PROJECT_ROOT}/Support/AppIcon.icon"
 
 [[ -f "${INFO_PLIST_SRC}" ]] || die "missing ${INFO_PLIST_SRC}"
 [[ -f "${ICON_SRC}" ]] || die "missing ${ICON_SRC} (run scripts/make-icon.swift to generate it)"
-[[ -f "${COMPOSER_SRC}/icon.json" ]] || die "missing ${COMPOSER_SRC} (run scripts/make-icon.swift to generate it)"
+
+SDK_VERSION="$(xcrun --show-sdk-version)"
+[[ "${SDK_VERSION}" =~ ^[0-9]+(\.[0-9]+)*$ ]] || die "could not determine active macOS SDK version"
+SDK_MAJOR="${SDK_VERSION%%.*}"
 
 plutil -lint "${INFO_PLIST_SRC}" >/dev/null || die "invalid plist: ${INFO_PLIST_SRC}"
 
@@ -146,33 +149,37 @@ cp -p "${APP_BINARY}" "${STAGING_BUNDLE}/Contents/MacOS/${APP_EXECUTABLE}"
 cp -p "${HELPER_BINARY}" "${STAGING_BUNDLE}/Contents/MacOS/${HELPER_EXECUTABLE}"
 chmod 755 "${STAGING_BUNDLE}/Contents/MacOS/${APP_EXECUTABLE}" "${STAGING_BUNDLE}/Contents/MacOS/${HELPER_EXECUTABLE}"
 
-cp -p "${INFO_PLIST_SRC}" "${STAGING_BUNDLE}/Contents/Info.plist"
+STAGED_INFO_PLIST="${STAGING_BUNDLE}/Contents/Info.plist"
+cp -p "${INFO_PLIST_SRC}" "${STAGED_INFO_PLIST}"
 
 MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${INFO_PLIST_SRC}")"
-ICON_PLIST="${STAGING_BUNDLE}/Contents/icon-partial.plist"
-xcrun actool --compile "${STAGING_BUNDLE}/Contents/Resources" \
-    --platform macosx --minimum-deployment-target "${MIN_OS}" --app-icon AppIcon \
-    --output-partial-info-plist "${ICON_PLIST}" --output-format human-readable-text \
-    "${COMPOSER_SRC}"
-[[ -s "${STAGING_BUNDLE}/Contents/Resources/Assets.car" ]] || die "actool did not produce Assets.car"
-for icon_key in CFBundleIconName CFBundleIconFile; do
-    compiled_value="$(/usr/libexec/PlistBuddy -c "Print :${icon_key}" "${ICON_PLIST}")"
-    bundle_value="$(/usr/libexec/PlistBuddy -c "Print :${icon_key}" "${INFO_PLIST_SRC}")"
-    [[ "${compiled_value}" == "${bundle_value}" ]] || die "actool and Info.plist disagree on ${icon_key}"
-done
-rm "${ICON_PLIST}"
+if (( SDK_MAJOR >= 26 )); then
+    [[ -f "${COMPOSER_SRC}/icon.json" ]] || die "missing ${COMPOSER_SRC} (run scripts/make-icon.swift to generate it)"
+    ICON_PLIST="${STAGING_BUNDLE}/Contents/icon-partial.plist"
+    xcrun actool --compile "${STAGING_BUNDLE}/Contents/Resources" \
+        --platform macosx --minimum-deployment-target "${MIN_OS}" --app-icon AppIcon \
+        --output-partial-info-plist "${ICON_PLIST}" --output-format human-readable-text \
+        "${COMPOSER_SRC}"
+    [[ -s "${STAGING_BUNDLE}/Contents/Resources/Assets.car" ]] || die "actool did not produce Assets.car"
+    for icon_key in CFBundleIconName CFBundleIconFile; do
+        compiled_value="$(/usr/libexec/PlistBuddy -c "Print :${icon_key}" "${ICON_PLIST}")"
+        bundle_value="$(/usr/libexec/PlistBuddy -c "Print :${icon_key}" "${STAGED_INFO_PLIST}")"
+        [[ "${compiled_value}" == "${bundle_value}" ]] || die "actool and Info.plist disagree on ${icon_key}"
+    done
+    rm "${ICON_PLIST}"
+else
+    printf 'Using the standalone app icon (SDK %s).\n' "${SDK_VERSION}"
+    plutil -remove CFBundleIconName "${STAGED_INFO_PLIST}"
+fi
 
 # Preserve the hand-rendered small sizes in the standalone pre-Liquid Glass icon.
 cp -p "${ICON_SRC}" "${STAGING_BUNDLE}/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "${STAGING_BUNDLE}/Contents/PkgInfo"
 
-plutil -lint "${STAGING_BUNDLE}/Contents/Info.plist" >/dev/null || die "bundled Info.plist failed plutil -lint"
+plutil -lint "${STAGED_INFO_PLIST}" >/dev/null || die "bundled Info.plist failed plutil -lint"
 
 # Stamp the active macOS SDK version on the staged binaries so macOS 26+ enables
 # native Liquid Glass controls (SwiftPM otherwise leaves LC_BUILD_VERSION.sdk at minos).
-SDK_VERSION="$(xcrun --show-sdk-version)"
-[[ -n "${SDK_VERSION}" ]] || die "could not determine active macOS SDK version"
-
 # Preserve debug symbols alongside the app and discard local symbols before signing.
 for executable in "${APP_EXECUTABLE}" "${HELPER_EXECUTABLE}"; do
     staged_binary="${STAGING_BUNDLE}/Contents/MacOS/${executable}"
