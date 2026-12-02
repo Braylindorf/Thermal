@@ -1227,7 +1227,8 @@ public final class AppModel {
             enqueue(.target(fan: fan.index, rpm: rpm, throttled: false))
         }
         // A reading on its way is newer than the last one, and curves follow it as soon as it is in.
-        if !isRefreshing { followSensorCurves() }
+        // During a recovery they don't, so what was just chosen is tried with the last one.
+        if !isRefreshing || (isRecovering && !chosen.isEmpty) { followSensorCurves(chosen: chosen) }
     }
 
     /// Returns the fans on Auto that the helper still holds. Also one at an old speed that its curve
@@ -1248,15 +1249,15 @@ public final class AppModel {
     }
 
     /// Sets the fans on a curve by the newest temperatures. Every one gets an update when
-    /// hysteresis allows; with `edited`, just those fans, whatever the change.
-    private func followSensorCurves(edited: Set<Int>? = nil, throttled: Bool = false) {
+    /// hysteresis allows, though during a recovery only those just `chosen`; with `edited`, just
+    /// those fans, whatever the change.
+    private func followSensorCurves(chosen: Set<Int> = [], edited: Set<Int>? = nil, throttled: Bool = false) {
         guard hasSensorBasedIntent, controlAvailable, !failsafeActive, !isAsleep, !isQuitting, !isRemovingHelper else { return }
         // Hand a fan back to macOS rather than hold a stale speed blind, whatever became of its last
         // update. The curve stays the user's choice, so one that wasn't refused takes over again with
         // the next readings.
         for index in forcedTargets.keys.sorted() where lacksReadings(index) { handBack(index) }
-        if edited == nil, isRecovering { return }
-        for fan in latestFans {
+        for fan in latestFans where edited != nil || !isRecovering || chosen.contains(fan.index) {
             guard edited?.contains(fan.index) ?? !failedFans.union(unansweredFans).contains(fan.index),
                   case .sensorBased(let curve) = mode(for: fan.index),
                   let reading = temperature(for: curve.sensor, in: latestTemperatures),

@@ -27,17 +27,70 @@ final class PendingRecoveryTests: XCTestCase {
 
     func testASpeedPickedDuringTheRecoveryIsTriedOnceAndThenWaits() async {
         for choice in choices {
-            await recovering { mac, model, asked in
-                model.setPanelOpen(true)
-                await mac.time.advance(1) {}
-                XCTAssertEqual(model.helperState?.automaticRecoveryPending, true)
-                model.setMode(choice, for: 0)
-                await mac.time.advance(10) {}
-                XCTAssertEqual(asked().count, 1, "\(choice)")
-                XCTAssertNil(model.message, "nothing went wrong that the user could do anything about")
+            for isPreset in [false, true] {
+                await recovering { mac, model, asked in
+                    model.setPanelOpen(true)
+                    await mac.time.advance(1) {}
+                    XCTAssertEqual(model.helperState?.automaticRecoveryPending, true)
+                    if isPreset {
+                        model.applySavedPreset(SavedPreset(name: "Saved", modes: [0: choice]))
+                    } else {
+                        model.setMode(choice, for: 0)
+                    }
+                    await mac.time.advance(10) {}
+                    XCTAssertEqual(asked().count, 1, "\(choice), preset: \(isPreset)")
+                    XCTAssertNil(model.message, "nothing went wrong that the user could do anything about")
 
-                await self.finishRecovery(mac, model, choice)
+                    await self.finishRecovery(mac, model, choice)
+                }
             }
+        }
+    }
+
+    /// The other fan's curve was chosen earlier, so the app waits with it.
+    func testARestoredCurveIsTriedOnceDuringTheRecoveryEvenInTheMiddleOfAReading() async {
+        for isReading in [false, true] {
+            let h = Harness()
+            await h.start()
+            h.model.setMode(curve, for: 0)
+            h.model.setMode(curve, for: 1)
+            await h.settle()
+            h.control.dropControl(reason: "The SMC reclaimed control.")
+            await h.poll()
+            h.model.setMode(curve, for: 1)
+            await h.settle()
+            XCTAssertEqual(h.model.suspendedIntent, [0: curve])
+            h.control.recovering = true
+            h.control.forced = [:]
+            h.control.clearCalls()
+            await h.poll(2)
+            XCTAssertTrue(h.control.targetCalls.isEmpty)
+
+            let read = HardwareReadGate()
+            var poll: Task<Void, Never>?
+            if isReading {
+                h.temperatures.readGate = read
+                poll = Task { await h.model.refresh() }
+                await waitUntil { read.waiting }
+            }
+            h.model.restoreSuspendedSettings()
+            await waitUntil { !h.control.targetCalls.isEmpty }
+            XCTAssertEqual(h.control.targetCalls.map(\.fan), [0], "in the middle of a reading: \(isReading)")
+            h.temperatures.readGate = nil
+            read.open()
+            await poll?.value
+            await h.settle()
+            await h.poll(2)
+            XCTAssertEqual(h.control.targetCalls.map(\.fan), [0])
+            XCTAssertNil(h.model.message)
+
+            h.control.recovering = false
+            h.control.clearCalls()
+            await h.poll()
+            XCTAssertEqual(h.control.forced, [0: 3025, 1: 3225])
+            XCTAssertEqual(h.control.targetCalls.map(\.fan).sorted(), [0, 1], "each sent once")
+            await h.poll()
+            XCTAssertEqual(h.control.targetCalls.count, 2)
         }
     }
 
