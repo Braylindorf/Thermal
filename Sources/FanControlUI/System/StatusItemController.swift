@@ -26,7 +26,7 @@ final class StatusItemController: NSObject {
     /// How much room the readout's text gets: steady through ordinary changes, wider while
     /// a reading needs it, and back to normal once it no longer does.
     private var readoutSlot = ReadoutSlot()
-    private var pendingShrink: DispatchWorkItem?
+    private var pendingShrink: Task<Void, Never>?
 
     init(model: AppModel) {
         self.model = model
@@ -94,9 +94,12 @@ final class StatusItemController: NSObject {
         pendingShrink?.cancel()
         pendingShrink = nil
         if let wait = readoutSlot.timeUntilShrink(now: .now) {
-            let work = DispatchWorkItem { [weak self] in self?.renderLabel(force: true) }
-            pendingShrink = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + wait + 0.1, execute: work)
+            pendingShrink = Task { [weak self] in
+                // The hold runs on while the Mac sleeps, so the wait for its end has to as well.
+                try? await Task.sleep(for: .seconds(wait + 0.1), clock: .continuous)
+                guard !Task.isCancelled else { return }
+                self?.renderLabel(force: true)
+            }
         }
     }
 
