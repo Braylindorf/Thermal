@@ -435,6 +435,8 @@ public final class AppModel {
         let applied = appliedRPM(for: fan.index)
         switch mode {
         case .auto:
+            // A hand-back that failed: the fan stays held until one succeeds.
+            if controlAvailable, let applied { return .holding(rpm: applied) }
             return fan.currentRPM < 100 ? .resting : .automatic
         case .custom:
             return applied.map { .holding(rpm: $0) } ?? .notApplied

@@ -260,10 +260,13 @@ final class FailedWriteTests: XCTestCase {
         let before = h.autoCalls
         for _ in 0..<4 { await h.model.refresh(); await h.settle() }
         XCTAssertGreaterThan(h.autoCalls, before, "a fan the user wants back is never given up on")
+        XCTAssertEqual(h.model.mode(for: 0), .auto)
+        XCTAssertEqual(h.status(), .holding(rpm: 3000), "the card says who has the fan, not who should")
         XCTAssertLessThanOrEqual(h.autoCalls, before + 4)
         h.control.autoError = nil
         await h.poll(2)
         XCTAssertNil(h.control.forced[0])
+        XCTAssertEqual(h.status(), .automatic)
     }
 }
 
