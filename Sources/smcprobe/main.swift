@@ -34,23 +34,22 @@ func printHardwareReport(_ connection: SMCConnection) {
     print("")
 
     print("## Fans")
-    do {
-        if let fnum = try connection.readRegister("FNum") {
-            print("- \(describe(fnum))")
-        } else {
-            print("- FNum absent")
+    /// A register that can't be read is not one the Mac lacks: which it is decides how fans are unlocked.
+    func register(_ key: String, indent: String = "", showsAbsent: Bool = true) {
+        do {
+            if let value = try connection.readRegister(key) {
+                print("\(indent)- \(describe(value))")
+            } else if showsAbsent {
+                print("\(indent)- \(key) absent")
+            }
+        } catch {
+            print("\(indent)- \(key) unreadable: \(error.localizedDescription)")
         }
-    } catch {
-        print("- FNum unreadable: \(error.localizedDescription)")
     }
-    if let ftst = connection.readValue("Ftst") {
-        print("- \(describe(ftst))")
-    } else {
-        print("- Ftst absent")
-    }
-    if let fs = connection.readValue("FS! ") {
-        print("- \(describe(fs))")
-    }
+
+    register("FNum")
+    register("Ftst")
+    register("FS! ", showsAbsent: false)
 
     do {
         let fans = try SMCFanMonitor(reader: connection).readFans()
@@ -60,14 +59,8 @@ func printHardwareReport(_ connection: SMCConnection) {
             for fan in fans {
                 let target = fan.targetRPM.map { String(format: "%.1f", $0) } ?? "—"
                 print("- Fan \(fan.index) (\(fan.name)): actual=\(String(format: "%.1f", fan.currentRPM)) min=\(String(format: "%.1f", fan.minRPM)) max=\(String(format: "%.1f", fan.maxRPM)) target=\(target) forced=\(fan.isForced)")
-                for suffix in ["ID", "Md", "md", "Tg"] {
-                    let key = "F\(fan.index)\(suffix)"
-                    if let val = connection.readValue(key) {
-                        print("  - \(describe(val))")
-                    }
-                }
-                if let lower = connection.readValue("f\(fan.index)md") {
-                    print("  - \(describe(lower))")
+                for key in ["F\(fan.index)ID", "F\(fan.index)Md", "F\(fan.index)md", "F\(fan.index)Tg", "f\(fan.index)md"] {
+                    register(key, indent: "  ", showsAbsent: false)
                 }
             }
         }
