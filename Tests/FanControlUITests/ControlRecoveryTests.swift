@@ -6,22 +6,6 @@ private let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 90
 
 @MainActor
 private extension Harness {
-    /// Ordinary polls, each followed by whatever it set off.
-    func poll(_ times: Int = 1) async {
-        for _ in 0..<times {
-            await model.refresh()
-            await settle()
-        }
-    }
-
-    /// Like `settle()`, but gives up, so a retry loop fails its test instead of hanging it.
-    func settleBriefly(_ seconds: TimeInterval = 0.4) async {
-        let deadline = Date().addingTimeInterval(seconds)
-        while (model.isSending || Date() < deadline - seconds + 0.1) && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 2_000_000)
-        }
-    }
-
     var autoCalls: Int { control.calls.filter { $0 == .setAllAuto || $0 == .setAuto(0) || $0 == .setAuto(1) }.count }
     func status(_ index: Int = 0) -> FanStatus { model.status(for: model.fans[index]) }
 }
@@ -34,7 +18,7 @@ final class FailedWriteTests: XCTestCase {
         await h.start()
         h.control.targetError = .rejected("The helper said no.")
         h.model.setSensorCurve(curve, for: 0, isFinal: true)
-        await h.settleBriefly()
+        await h.settle()
         XCTAssertEqual(h.control.targetCalls.count, 1, "the reading that follows the failure doesn't send it again")
         XCTAssertEqual(h.model.message?.text, "The helper said no.")
         guard h.control.targetCalls.count == 1 else { h.control.targetError = nil; return await h.settle() }
@@ -79,7 +63,7 @@ final class FailedWriteTests: XCTestCase {
             await h.start()
             h.control.targetError = .rejected("No.")
             h.model.setSensorCurve(curve, for: 0, isFinal: true)
-            await h.settleBriefly()
+            await h.settle()
             h.control.targetError = nil
             await h.settle()
             h.control.clearCalls()
@@ -96,7 +80,7 @@ final class FailedWriteTests: XCTestCase {
         await h.start()
         h.control.targetError = .rejected("No.")
         h.model.setSensorCurve(curve, for: 0, isFinal: true)
-        await h.settleBriefly()
+        await h.settle()
         h.control.targetError = nil
         let readings = h.temperatures.readings
         h.temperatures.readings = []
@@ -116,7 +100,7 @@ final class FailedWriteTests: XCTestCase {
         await h.start()
         h.control.targetError = .rejected("No.")
         h.model.setSensorCurve(curve, for: 0, isFinal: true)
-        await h.settleBriefly()
+        await h.settle()
         h.control.targetError = nil
         await h.settle()
         h.control.clearCalls()
@@ -141,7 +125,7 @@ final class FailedWriteTests: XCTestCase {
         h.control.targetError = .rejected("No.")
         h.temperatures.set("Tp02", 85)
         await h.model.refresh()
-        await h.settleBriefly()
+        await h.settle()
         XCTAssertEqual(h.control.targetCalls.count, 1)
         guard h.control.targetCalls.count == 1 else { h.control.targetError = nil; return await h.settle() }
         await h.poll(3)
@@ -180,7 +164,7 @@ final class FailedWriteTests: XCTestCase {
         h.control.installed = false
         h.control.statusOverride = .unreachable(reason: "Gone.")
         h.model.setSensorCurve(curve, for: 0, isFinal: true)
-        await h.settleBriefly()
+        await h.settle()
         await h.poll(3)
         XCTAssertEqual(h.control.targetCalls.count, 1)
 
@@ -197,17 +181,17 @@ final class FailedWriteTests: XCTestCase {
         await h.start()
         h.control.targetError = .helperUnreachable("Crashed.")
         h.model.setSensorCurve(curve, for: 0, isFinal: true)
-        await h.settleBriefly()
+        await h.settle()
         for _ in 0..<8 {
             // Gone for one poll, back for the next, gone again on the write.
             h.control.installed = false
             h.control.statusOverride = .unreachable(reason: "Crashed.")
             await h.model.refresh()
-            await h.settleBriefly(0.15)
+            await h.settle()
             h.control.installed = true
             h.control.statusOverride = nil
             await h.model.refresh()
-            await h.settleBriefly(0.15)
+            await h.settle()
         }
         XCTAssertLessThanOrEqual(h.control.targetCalls.count, 1 + h.model.config.maxReapplies)
         XCTAssertEqual(h.model.notice, .stoppedReapplying)
@@ -224,14 +208,14 @@ final class FailedWriteTests: XCTestCase {
         await h.start()
         h.control.targetError = .rejected("No.")
         h.model.setSensorCurve(curve, for: 0, isFinal: true)
-        await h.settleBriefly()
+        await h.settle()
         await h.model.systemWillSleep()
         h.control.clearCalls()
         // Slow enough that the curve's write has failed by the time waking re-applies speeds.
         h.control.stateDelayNanoseconds = 60_000_000
         await h.model.systemDidWake()
         h.model.stopPolling()
-        await h.settleBriefly()
+        await h.settle()
         h.control.stateDelayNanoseconds = 0
         XCTAssertEqual(h.control.targetCalls.count, 1, "still refused: once, not a loop")
         await h.poll(2)
@@ -250,11 +234,9 @@ final class FailedWriteTests: XCTestCase {
         seed(store, settings: AppSettings(restoreOnLaunch: true), intent: [0: .sensorBased(curve)])
         let h = Harness(store: store)
         h.control.targetError = .rejected("No.")
-        let launch = Task { await h.start() }
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        await h.start()
         XCTAssertEqual(h.control.targetCalls.count, 1)
         h.control.targetError = nil
-        await launch.value
         await h.poll(2)
         XCTAssertEqual(h.control.targetCalls.count, 1)
 
@@ -271,12 +253,12 @@ final class FailedWriteTests: XCTestCase {
         h.control.clearCalls()
         h.control.autoError = .rejected("Couldn't confirm automatic control.")
         h.model.setMode(.auto, for: 0)
-        await h.settleBriefly()
+        await h.settle()
         XCTAssertLessThanOrEqual(h.autoCalls, 2)
         guard h.autoCalls <= 2 else { h.control.autoError = nil; return await h.settle() }
 
         let before = h.autoCalls
-        for _ in 0..<4 { await h.model.refresh(); await h.settleBriefly(0.15) }
+        for _ in 0..<4 { await h.model.refresh(); await h.settle() }
         XCTAssertGreaterThan(h.autoCalls, before, "a fan the user wants back is never given up on")
         XCTAssertLessThanOrEqual(h.autoCalls, before + 4)
         h.control.autoError = nil
@@ -297,7 +279,7 @@ final class CurveEndpointTests: XCTestCase {
             h.temperatures.set("Tp01", 25)
             await h.start()
             h.model.setSensorCurve(curve, for: 0, isFinal: true)
-            await h.settleBriefly()
+            await h.settle()
             XCTAssertEqual(h.control.targetCalls.count, 1)
             guard h.control.targetCalls.count == 1 else { return h.model.applyPreset(.auto) }
             await h.poll(3)
@@ -312,8 +294,8 @@ final class CurveEndpointTests: XCTestCase {
             h.temperatures.set("Tp02", 95)
             await h.start()
             h.model.setSensorCurve(curve, for: 0, isFinal: true)
-            await h.settleBriefly()
-            for _ in 0..<4 { await h.model.refresh(); await h.settleBriefly(0.12) }
+            await h.settle()
+            for _ in 0..<4 { await h.model.refresh(); await h.settle() }
             XCTAssertEqual(h.control.targetCalls.count, 1, "the helper accepts 1 rpm as the same speed, so the curve does too")
         }
     }
@@ -447,7 +429,8 @@ final class MissingReadingsTests: XCTestCase {
         // Icon only and the panel closed: nothing has read a temperature yet.
         h.temperatures.readDelay = 0.4
         h.model.setSensorCurve(curve, for: 0, isFinal: true)
-        try? await Task.sleep(nanoseconds: 40_000_000)
+        await waitUntil { h.temperatures.readsStarted == 1 }
+        XCTAssertTrue(h.temperatures.reads.isEmpty)
         XCTAssertEqual(h.control.forced[0], 3000)
         XCTAssertNotEqual(h.status(), .curveWithoutReading)
         await h.settle()
@@ -474,7 +457,7 @@ final class MissingReadingsTests: XCTestCase {
         h.control.autoError = .rejected("No.")
         h.temperatures.readings = []
         await h.model.refresh()
-        await h.settleBriefly()
+        await h.settle()
         XCTAssertLessThanOrEqual(h.autoCalls, 2)
         XCTAssertGreaterThanOrEqual(h.autoCalls, 1)
         h.control.autoError = nil
@@ -492,20 +475,20 @@ final class IdleDisconnectTests: XCTestCase {
         h.model.stopPolling()
         await h.settle()
 
-        h.control.stateDelayNanoseconds = 400_000_000
+        let answer = Gate()
+        h.control.stateGate = answer
         h.control.clearCalls()
         let poll = Task { await h.model.refresh() }
-        let deadline = Date().addingTimeInterval(1)
-        while h.control.stateCallCount == 0 && Date() < deadline { try? await Task.sleep(nanoseconds: 1_000_000) }
+        await waitUntil { answer.waiting == 1 }
         h.model.setPanelOpen(false)
-        try? await Task.sleep(nanoseconds: 30_000_000)
-        XCTAssertEqual(h.control.disconnectCount, 0, "the helper is still answering")
+        XCTAssertFalse(h.model.helperCanSleep, "the helper is still answering")
+        XCTAssertEqual(h.control.disconnectCount, 0)
 
+        answer.open()
         await poll.value
-        await h.settle()
-        try? await Task.sleep(nanoseconds: 20_000_000)
-        XCTAssertEqual(h.control.cutOffReads, 0)
+        await waitUntil { h.control.disconnectCount > 0 }
         XCTAssertGreaterThan(h.control.disconnectCount, 0, "and is let go once it has")
+        XCTAssertEqual(h.control.cutOffReads, 0)
         XCTAssertEqual(h.control.count(.status), 0)
     }
 
@@ -517,18 +500,18 @@ final class IdleDisconnectTests: XCTestCase {
             config.sleeper = { seconds in try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
         }
         await h.start()
-        h.control.stateDelayNanoseconds = 400_000_000
+        let answer = Gate()
+        h.control.stateGate = answer
         h.model.setPanelOpen(true)
-        let deadline = Date().addingTimeInterval(1)
-        while h.model.temperatures.isEmpty && Date() < deadline { try? await Task.sleep(nanoseconds: 1_000_000) }
+        await waitUntil { !h.model.temperatures.isEmpty && answer.waiting == 1 }
         h.model.stopPolling()
         h.control.clearCalls()
         h.model.setPanelOpen(false)
         XCTAssertFalse(h.model.helperCanSleep)
-        await h.settle()
-        try? await Task.sleep(nanoseconds: 20_000_000)
-        XCTAssertEqual(h.control.cutOffReads, 0)
+        answer.open()
+        await waitUntil { h.control.disconnectCount > 0 }
         XCTAssertGreaterThan(h.control.disconnectCount, 0)
+        XCTAssertEqual(h.control.cutOffReads, 0)
     }
 }
 
@@ -830,22 +813,19 @@ final class QueuedRefusalTests: XCTestCase {
 @MainActor
 final class SleepRecoveryTests: XCTestCase {
     func testAThrottledTargetDoesNotGetSentOnceSleepStarts() async {
-        let delays = SleepRecorder()
-        let h = Harness {
-            $0.sliderThrottle = 0.2
-            $0.sleeper = { seconds in
-                delays.record(seconds)
-                try? await Task.sleep(for: .seconds(seconds))
-            }
-        }
+        let turn = Gate()
+        let h = Harness { $0.holdThrottledSpeeds(at: turn) }
         await h.start()
         h.model.setCustomSpeed(3000, for: 0, isFinal: true)
         await h.settle()
         h.control.clearCalls()
 
         h.model.setCustomSpeed(3300, for: 0, isFinal: false)
-        await waitUntil { delays.intervals.contains { $0 < 0.2 } }
-        await h.model.systemWillSleep()
+        await waitUntil { turn.waiting == 1 }
+        let sleep = Task { await h.model.systemWillSleep() }
+        await waitUntil { h.model.isAsleep }
+        turn.open()
+        await sleep.value
         await h.settle()
         XCTAssertTrue(h.control.targetCalls.isEmpty)
         XCTAssertEqual(h.control.count(.setAllAuto), 1)
@@ -857,14 +837,21 @@ final class SleepRecoveryTests: XCTestCase {
         h.model.applyPreset(.silent)
         await h.settle()
         h.control.clearCalls()
-        h.control.writeDelayNanoseconds = 200_000_000
+        let handBack = Gate()
+        h.control.writeGate = handBack
 
         let firstSleep = Task { await h.model.systemWillSleep() }
-        await waitUntil { h.control.count(.setAllAuto) == 1 }
-        let wake = Task { await h.model.systemDidWake() }
-        try? await Task.sleep(for: .milliseconds(25))
+        await waitUntil { handBack.waiting == 1 }
+        var isWaking = false
+        let wake = Task {
+            isWaking = true
+            await h.model.systemDidWake()
+        }
+        await waitUntil { isWaking } // and so as far as it gets while the hand-back runs
         XCTAssertTrue(h.model.isAsleep, "wake waits for the previous hand-back")
-        await h.model.systemWillSleep()
+        let secondSleep = h.model.beginSystemSleep()
+        handBack.open()
+        _ = await secondSleep.value
         await firstSleep.value
         await wake.value
         XCTAssertTrue(h.model.isAsleep)

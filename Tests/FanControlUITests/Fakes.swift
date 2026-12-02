@@ -1,4 +1,4 @@
-import Foundation
+import XCTest
 import FanControlCore
 @testable import FanControlUI
 
@@ -38,14 +38,17 @@ final class FakeTemperatures: TemperatureMonitoring, @unchecked Sendable {
     ]
     /// One entry per read: true for a well-known-only read.
     private var _reads: [Bool] = []
+    private var _readsStarted = 0
     private var _readDelay: TimeInterval = 0
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
     var readings: [TemperatureReading] { get { locked { _readings } } set { locked { _readings = newValue } } }
     var reads: [Bool] { locked { _reads } }
+    /// Reads begun, finished or not.
+    var readsStarted: Int { locked { _readsStarted } }
     var readDelay: TimeInterval { get { locked { _readDelay } } set { locked { _readDelay = newValue } } }
-    func clearReads() { locked { _reads = [] } }
+    func clearReads() { locked { _reads = []; _readsStarted = 0 } }
 
     /// Sets one sensor's value.
     func set(_ id: String, _ celsius: Double) {
@@ -60,7 +63,10 @@ final class FakeTemperatures: TemperatureMonitoring, @unchecked Sendable {
 
     /// Like `SMCTemperatureMonitor`: the well-known subset, or everything if none is well known.
     func readTemperatures(wellKnownOnly: Bool) -> [TemperatureReading] {
-        let delay = readDelay
+        let delay = locked {
+            _readsStarted += 1
+            return _readDelay
+        }
         if delay > 0 { Thread.sleep(forTimeInterval: delay) }
         return locked {
             _reads.append(wellKnownOnly)
@@ -68,6 +74,35 @@ final class FakeTemperatures: TemperatureMonitoring, @unchecked Sendable {
             let known = _readings.filter(\.isWellKnown)
             return known.isEmpty ? _readings : known
         }
+    }
+}
+
+/// Holds whoever waits at it until it is opened, so a test decides when an answer arrives.
+final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+
+    /// How many are held right now.
+    var waiting: Int { lock.withLock { waiters.count } }
+
+    func wait() async {
+        await withCheckedContinuation { waiter in
+            let held = lock.withLock {
+                if !isOpen { waiters.append(waiter) }
+                return !isOpen
+            }
+            if !held { waiter.resume() }
+        }
+    }
+
+    func open() {
+        let held = lock.withLock {
+            isOpen = true
+            defer { waiters = [] }
+            return waiters
+        }
+        held.forEach { $0.resume() }
     }
 }
 
@@ -88,7 +123,10 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var _installError: FanControlError?
     private var _targetError: FanControlError?
     private var _targetErrors: [Int: FanControlError] = [:]
+    private var _nextTargetError: FanControlError?
     private var _autoError: FanControlError?
+    private var _stateGate: Gate?
+    private var _writeGate: Gate?
     private var _readbackOffset = 0
     private var _outstandingReads = 0
     private var _cutOffReads = 0
@@ -111,7 +149,13 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     var targetError: FanControlError? { get { locked { _targetError } } set { locked { _targetError = newValue } } }
 
     var targetErrors: [Int: FanControlError] { get { locked { _targetErrors } } set { locked { _targetErrors = newValue } } }
+    /// Fails the next speed only.
+    var nextTargetError: FanControlError? { get { locked { _nextTargetError } } set { locked { _nextTargetError = newValue } } }
     var autoError: FanControlError? { get { locked { _autoError } } set { locked { _autoError = newValue } } }
+    /// Holds each state read's answer, already made up, on its way back to the app.
+    var stateGate: Gate? { get { locked { _stateGate } } set { locked { _stateGate = newValue } } }
+    /// Holds each write before the helper acts on it.
+    var writeGate: Gate? { get { locked { _writeGate } } set { locked { _writeGate = newValue } } }
     /// Added to every held speed `state()` reports: firmware may read back 1 rpm off.
     var readbackOffset: Int { get { locked { _readbackOffset } } set { locked { _readbackOffset = newValue } } }
     /// State reads that were still waiting for an answer when the app let the helper go.
@@ -159,11 +203,14 @@ final class FakeControl: FanControlService, @unchecked Sendable {
         defer { locked { _outstandingReads -= 1 } }
         if stateDelayNanoseconds > 0 { try? await Task.sleep(nanoseconds: stateDelayNanoseconds) }
         guard installed else { throw FanControlError.helperNotInstalled }
-        return currentState
+        let answer = currentState
+        await stateGate?.wait()
+        return answer
     }
 
     func setAuto(fanIndex: Int) async throws {
         record(.setAuto(fanIndex))
+        await writeGate?.wait()
         try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
         if let error = autoError { throw error }
         locked { _forced[fanIndex] = nil }
@@ -171,8 +218,13 @@ final class FakeControl: FanControlService, @unchecked Sendable {
 
     func setTarget(fanIndex: Int, rpm: Int) async throws -> Int {
         record(.setTarget(fanIndex, rpm))
+        await writeGate?.wait()
         try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
-        if let error = locked({ _targetErrors[fanIndex] ?? _targetError }) { throw error }
+        let error = locked {
+            defer { _nextTargetError = nil }
+            return _nextTargetError ?? _targetErrors[fanIndex] ?? _targetError
+        }
+        if let error { throw error }
         let range = ranges[fanIndex] ?? (0, 10_000)
         // Like the real helper: whole speeds inside the rated range only.
         guard let whole = FanSafetyLimits.wholeRPMRange(min: range.0, max: range.1) else { throw FanControlError.rejected("Bad range") }
@@ -185,6 +237,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
 
     func setAllAuto() async throws {
         record(.setAllAuto)
+        await writeGate?.wait()
         try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
         if let error = autoError { throw error }
         locked { _forced = [:] }
@@ -246,6 +299,17 @@ final class ActivityRecorder {
 
 // MARK: - Helpers
 
+extension ModelConfiguration {
+    /// Keeps each throttled speed waiting its turn until the gate opens.
+    mutating func holdThrottledSpeeds(at gate: Gate) {
+        sliderThrottle = 30
+        sleeper = { seconds in
+            // The poll loop sleeps for less and messages stay for longer.
+            if (10...30).contains(seconds) { await gate.wait() } else { try? await Task.sleep(for: .seconds(seconds)) }
+        }
+    }
+}
+
 @MainActor
 struct Harness {
     let fans = FakeFans()
@@ -278,11 +342,22 @@ struct Harness {
     func start() async {
         await model.start()
         model.stopPolling()
-        await model.waitUntilIdle()
+        await settle()
     }
 
-    func settle() async {
-        await model.waitUntilIdle()
+    /// Waits until the model has nothing left to do, however long that takes to come. A model
+    /// that never gets there, such as one sending the same write over and over, fails the test.
+    func settle(file: StaticString = #filePath, line: UInt = #line) async {
+        await waitUntil(timeout: 5) { model.isIdle }
+        XCTAssertTrue(model.isIdle, "the model never stopped working", file: file, line: line)
+    }
+
+    /// Ordinary polls, each followed by whatever it set off.
+    func poll(_ times: Int = 1) async {
+        for _ in 0..<times {
+            await model.refresh()
+            await settle()
+        }
     }
 }
 

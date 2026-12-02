@@ -430,15 +430,18 @@ final class SafetyHandlingTests: XCTestCase {
         // The helper takes control back. The poll that first sees it is still waiting on the
         // helper when a write for the other fan starts, so its snapshot can't be trusted.
         h.control.dropControl(reason: "The app stopped checking in for 30 seconds.")
-        h.control.stateDelayNanoseconds = 80_000_000
-        h.control.writeDelayNanoseconds = 200_000_000
+        let answer = Gate(), write = Gate()
+        h.control.stateGate = answer
+        h.control.writeGate = write
         let overlappingPoll = Task { await h.model.refresh() }
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        await waitUntil { answer.waiting == 1 }
         h.control.clearCalls()
         h.model.setCustomSpeed(2500, for: 1, isFinal: true)
+        await waitUntil { write.waiting == 1 }
+        answer.open()
         await overlappingPoll.value
         XCTAssertTrue(h.model.isSending, "the poll came back while the write was in flight")
-        h.control.stateDelayNanoseconds = 0
+        write.open()
         await h.settle()
         await h.model.refresh()
         await h.settle()
@@ -451,17 +454,19 @@ final class SafetyHandlingTests: XCTestCase {
     }
 
     func testASpeedWaitingItsTurnIsNotSentOnceTheFailsafeTakesOver() async {
-        let h = Harness { $0.sliderThrottle = 0.15 }
+        let turn = Gate()
+        let h = Harness { $0.holdThrottledSpeeds(at: turn) }
         await h.start()
         h.model.setCustomSpeed(3000, for: 0, isFinal: true)
         await h.settle()
 
         // A drag update is waiting out the throttle when the failsafe is noticed.
         h.model.setCustomSpeed(3500, for: 0, isFinal: false)
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        await waitUntil { turn.waiting == 1 }
         h.control.clearCalls()
         h.control.dropControl(reason: "Your Mac reached 102 °C.", failsafe: true)
         await h.model.refresh()
+        turn.open()
         await h.settle()
 
         XCTAssertTrue(h.control.targetCalls.isEmpty, "the stale speed is dropped, not sent to be refused")
@@ -876,7 +881,7 @@ final class MenuBarItemTests: XCTestCase {
         let panel = GlassPanel(rootView: TestPanelResizingContent(state: state))
         let anchor = NSRect(x: 200, y: 945, width: 65, height: 37)
         panel.show(below: anchor, on: nil)
-        try? await Task.sleep(for: .milliseconds(50))
+        await waitUntil { abs(panel.currentSurfaceHeight - 300) <= 1 }
 
         let room = GlassPanel.shadowRoom
         let expectedGlassTop = anchor.minY - GlassPanel.gap
@@ -896,14 +901,14 @@ final class MenuBarItemTests: XCTestCase {
 
         // Grow (e.g., expanding All Sensors): OS window frame never moves, glass grows downward from pinned top.
         state.height = 550
-        try? await Task.sleep(for: .milliseconds(80))
+        await waitUntil { abs(panel.currentSurfaceHeight - 550) <= 1 }
         XCTAssertEqual(panel.frame, initialWindowFrame, "OS window frame must remain fixed during content growth")
         XCTAssertEqual(panel.glassScreenFrame.maxY, expectedGlassTop, accuracy: 0.5)
         XCTAssertEqual(panel.currentSurfaceHeight, 550, accuracy: 1.0)
 
         // Shrink (e.g., collapsing All Sensors): OS window frame never moves, glass shrinks upward cleanly.
         state.height = 300
-        try? await Task.sleep(for: .milliseconds(80))
+        await waitUntil { abs(panel.currentSurfaceHeight - 300) <= 1 }
         XCTAssertEqual(panel.frame, initialWindowFrame, "OS window frame must remain fixed during content shrink")
         XCTAssertEqual(panel.glassScreenFrame.maxY, expectedGlassTop, accuracy: 0.5)
         XCTAssertEqual(panel.currentSurfaceHeight, 300, accuracy: 1.0)
@@ -918,15 +923,14 @@ final class MenuBarItemTests: XCTestCase {
         // Available height below anchor: 600 - gap(5) - screenMargin(8) = 587
         let anchor = NSRect(x: 200, y: 600, width: 65, height: 37)
         panel.show(below: anchor, on: nil)
-        try? await Task.sleep(for: .milliseconds(80))
-
         let expectedMax = anchor.minY - GlassPanel.gap - GlassPanel.screenMargin
+        await waitUntil { abs(panel.currentSurfaceHeight - expectedMax) <= 1 }
         XCTAssertLessThanOrEqual(panel.currentSurfaceHeight, expectedMax + 1.0)
         XCTAssertGreaterThan(panel.currentSurfaceHeight, expectedMax - 2.0)
 
         // Shrinking back under max height restores exact natural height.
         state.height = 280
-        try? await Task.sleep(for: .milliseconds(80))
+        await waitUntil { abs(panel.currentSurfaceHeight - 280) <= 1 }
         XCTAssertEqual(panel.currentSurfaceHeight, 280, accuracy: 1.0)
 
         panel.orderOut(nil)

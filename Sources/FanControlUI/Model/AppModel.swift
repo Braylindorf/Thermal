@@ -1647,8 +1647,11 @@ public final class AppModel {
         return true
     }
 
-    /// Waits until every queued write has been sent and the reading that follows it is in.
-    /// Used by tests.
+    /// True once every queued write has been sent and the reading that follows it is in. With
+    /// polling stopped, nothing more happens until something calls the model. Used by tests.
+    var isIdle: Bool { drainTask == nil && followUpRefresh == nil && helperRefreshTask == nil }
+
+    /// Waits until the model is idle. Used by tests.
     public func waitUntilIdle() async {
         while let task = drainTask ?? followUpRefresh ?? helperRefreshTask { await task.value }
     }

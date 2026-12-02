@@ -74,7 +74,7 @@ final class TemperatureReadPathTests: XCTestCase {
         h.temperatures.readDelay = 0.05
 
         let poll = Task { await h.model.refresh() }
-        try? await Task.sleep(nanoseconds: 10_000_000) // the well-known read is under way
+        await waitUntil { h.temperatures.readsStarted == 1 } // the well-known read is under way
         h.model.setPanelOpen(true)
         h.model.stopPolling()
 
@@ -313,20 +313,6 @@ final class QuitSequenceTests: XCTestCase {
         func record() {
             count += 1
             if at == nil { at = Date() }
-        }
-    }
-
-    @MainActor private final class Gate {
-        private var continuation: CheckedContinuation<Void, Never>?
-        private var isOpen = false
-        func wait() async {
-            if isOpen { return }
-            await withCheckedContinuation { continuation = $0 }
-        }
-        func open() {
-            isOpen = true
-            continuation?.resume()
-            continuation = nil
         }
     }
 
