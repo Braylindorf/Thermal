@@ -176,6 +176,53 @@ final class FailedWriteTests: XCTestCase {
         XCTAssertNil(h.model.notice)
     }
 
+    func testASpeedLostWithTheConnectionIsSentAgainWhenTheHelperAnswersAtOnce() async {
+        let h = Harness()
+        await h.start()
+        h.model.settings.readout = .temperature
+        await h.settle()
+        h.control.nextTargetError = .rejected("No.")
+        h.model.setSensorCurve(curve, for: 1, isFinal: true)
+        await h.settle()
+        h.control.clearCalls()
+
+        h.control.nextTargetError = .helperUnreachable("The connection was lost.")
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertTrue(h.model.controlAvailable, "the helper was never seen to be away")
+        XCTAssertEqual(h.control.forced, [0: 3000])
+        XCTAssertEqual(h.control.targetCalls.map(\.fan), [0, 0], "the curve it did refuse stays off")
+        XCTAssertNil(h.model.notice)
+    }
+
+    func testASpeedWhoseConnectionIsLostEveryTimeIsGivenUpOn() async {
+        let h = Harness()
+        await h.start()
+        h.control.targetError = .helperUnreachable("The connection was lost.")
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+        await h.poll(3)
+        XCTAssertEqual(h.control.targetCalls.count, 1 + h.model.config.maxReapplies)
+        XCTAssertEqual(h.model.notice, .stoppedReapplying)
+        XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 3000)])
+    }
+
+    func testAHelperRestartDuringAFailedFanReadStillBringsTheSpeedBack() async {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+        h.control.clearCalls()
+
+        h.control.dropControl(reason: nil)
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.poll(2)
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        h.fans.error = nil
+        await h.poll()
+        XCTAssertEqual(h.control.forced, [0: 3000])
+    }
+
     func testAHelperThatKeepsDyingOnTheWriteIsNotRetriedForever() async {
         let h = Harness()
         await h.start()

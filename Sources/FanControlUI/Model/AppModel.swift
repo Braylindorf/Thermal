@@ -288,7 +288,8 @@ public final class AppModel {
     @ObservationIgnored private var reconciledGeneration: Int?
     /// The curves haven't been followed with the newest temperatures yet.
     @ObservationIgnored private var curvesAreDue = false
-    /// The failed fans whose write may fare better now: the helper has been away since.
+    /// The failed fans whose write may fare better now: nobody answered it, or the helper has
+    /// been away since.
     @ObservationIgnored private var fansToRetry: Set<Int> = []
     /// Fans whose hand-back to macOS just failed: the reading that follows leaves them to the
     /// next poll, so a hand-back that keeps failing is retried at that pace and not in a loop.
@@ -1656,6 +1657,12 @@ public final class AppModel {
                 // A newer choice made meanwhile hasn't been tried yet, so it hasn't failed.
                 if intent[fan]?.isCustom == true, (latestChoiceByFan[fan] ?? 0) <= revision {
                     failedFans.insert(fan)
+                    // Lost on the way is not refused. The helper may already be back.
+                    if case FanControlError.helperUnreachable = error {
+                        fansToRetry.insert(fan)
+                    } else {
+                        fansToRetry.remove(fan)
+                    }
                 }
             case .auto(let fan): failedHandBacks.insert(fan)
             case .allAuto: failedHandBacks.formUnion(forcedTargets.keys)
