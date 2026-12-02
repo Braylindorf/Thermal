@@ -1539,6 +1539,8 @@ public final class AppModel {
         defer { isInstalling = false }
         do {
             try await services.control.install()
+            // The new helper may accept what the last one turned down.
+            failedFans = []
             let (generation, revision) = (controlGeneration, choiceRevision)
             let status = await services.control.status()
             apply(status, generationAtStart: generation, choicesBefore: revision)

@@ -140,6 +140,34 @@ final class IdleControlTests: XCTestCase {
         XCTAssertEqual(h.control.forced[0], 3450)
     }
 
+    func testRepairingTheHelperAfterAnIdleDisconnectRetriesARefusedSpeed() async {
+        let h = Harness()
+        await h.start()
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        h.control.nextTargetError = .rejected("The range is unreadable.")
+        h.model.setCustomSpeed(3450, for: 0, isFinal: true)
+        await h.settle()
+        h.control.clearCalls()
+        h.model.setPanelOpen(false)
+        await waitUntil { h.control.disconnectCount > 0 }
+
+        h.control.statusOverride = .unreachable(reason: "The helper is broken.")
+        h.control.nextStateError = .helperUnreachable("The helper is broken.")
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertFalse(h.model.controlAvailable)
+        XCTAssertEqual(h.control.forced, [:])
+
+        h.control.statusOverride = nil
+        await h.model.enableFanControl()
+        await h.settle()
+        XCTAssertTrue(h.model.controlAvailable)
+        XCTAssertEqual(h.control.forced, [0: 3450])
+    }
+
     private func makeModel(_ mac: SimulatedMac, _ control: SimulatedControl) -> AppModel {
         var config = ModelConfiguration()
         config.beginActivity = { {} }
