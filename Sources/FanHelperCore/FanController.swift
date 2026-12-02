@@ -155,6 +155,7 @@ package final class FanController {
         // Track the attempted fan even if the transport fails after applying
         // a write. An incomplete recovery can then report its actual readback.
         enum HoldStopped: Error { case clientEndedRequest, tooHot(String) }
+        let unconfirmedFan = targets[index] == nil ? index : nil
         targetConfirmation = nil
         targets[index] = applied
         do {
@@ -169,10 +170,15 @@ package final class FanController {
             disconnected()
             throw FanControlError.requestEnded
         } catch HoldStopped.tooHot(let reason) {
-            automaticRevert(.thermal, reason)
+            if let revert = automaticRevert(.thermal, reason, duringTargetWrite: true, unconfirmedFan: unconfirmedFan) {
+                throw FanControlError.revertNotSeen(revert)
+            }
             throw FanControlError.rejected(reason)
         } catch {
-            automaticRevert(.hardware, "Manual control stopped: \(error.localizedDescription)")
+            if let revert = automaticRevert(.hardware, "Manual control stopped: \(error.localizedDescription)",
+                                            duringTargetWrite: true, unconfirmedFan: unconfirmedFan) {
+                throw FanControlError.revertNotSeen(revert)
+            }
             throw error
         }
     }
@@ -325,18 +331,22 @@ package final class FanController {
     }
 
     /// The helper's own decision, which the client has to act on before it may set another speed.
-    private func automaticRevert(_ cause: AutomaticRevert.Cause, _ reason: String) {
+    @discardableResult
+    private func automaticRevert(_ cause: AutomaticRevert.Cause, _ reason: String,
+                                 duringTargetWrite: Bool? = nil, unconfirmedFan: Int? = nil) -> AutomaticRevert? {
         // A pending cleanup is already handing these fans back. Another reason for it would make
         // an ordinary disconnect look like a safety event to the next client.
-        guard !cleanupPending else { return }
-        if returnToMacOS(reason) { lastRevert = AutomaticRevert(cause: cause, reason: reason) }
+        guard !cleanupPending, returnToMacOS(reason, unconfirmedFan: unconfirmedFan) else { return nil }
+        let revert = AutomaticRevert(cause: cause, reason: reason, duringTargetWrite: duringTargetWrite)
+        lastRevert = revert
+        return revert
     }
 
     /// True unless every fan was on Auto already.
     @discardableResult
-    private func returnToMacOS(_ reason: String) -> Bool {
+    private func returnToMacOS(_ reason: String, unconfirmedFan: Int? = nil) -> Bool {
         do {
-            guard try restoreAutomatic() else { return false }
+            guard try restoreAutomatic(unconfirmedFan: unconfirmedFan) else { return false }
         } catch {
             logger.error("Automatic fan recovery pending: \(error.localizedDescription, privacy: .public)")
         }
@@ -364,13 +374,15 @@ package final class FanController {
     }
 
     @discardableResult
-    private func restoreAutomatic(excludingHeldFans: Bool = false) throws -> Bool {
+    private func restoreAutomatic(excludingHeldFans: Bool = false, unconfirmedFan: Int? = nil) throws -> Bool {
         let held = excludingHeldFans ? Set(targets.keys) : []
         if held.isEmpty {
             targetConfirmation = nil
             cleanupPending = true
         }
-        var changed = held.isEmpty && !targets.isEmpty
+        // A first attempt may have failed before touching the hardware. Still check that
+        // fan for cleanup, but only report a revert if there was something to hand back.
+        var changed = held.isEmpty && targets.keys.contains { $0 != unconfirmedFan }
         var firstError: Error?
         var indices = Set(targets.keys)
         do {

@@ -4,6 +4,23 @@ import FanControlCore
 
 @MainActor
 final class PowerSnapshotTests: XCTestCase {
+    func testFirstReadyStatusArrivingDuringSleepDoesNotEnableControls() async {
+        let h = Harness()
+        let answer = Gate()
+        h.control.statusGate = answer
+        let launch = Task { await h.model.start() }
+        await waitUntil { answer.waiting == 1 }
+        await h.model.systemWillSleep()
+        answer.open()
+        await launch.value
+
+        XCTAssertFalse(h.model.controlAvailable)
+        await h.model.systemDidWake()
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertTrue(h.model.controlAvailable)
+    }
+
     func testFanReadStartedBeforeSleepCannotPublishItsResult() async {
         let h = Harness()
         await h.start()

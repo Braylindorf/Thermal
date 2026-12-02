@@ -9,6 +9,9 @@ struct NoticeBanner: View {
     var content: (symbol: String, title: String, body: String, tint: Color) {
         let resume = model.resumeTemperatureText
         switch notice {
+        case .thermalReverted:
+            return ("thermometer.sun.fill", "Thermal safety took over",
+                    "The helper handed fan control back to macOS to protect your Mac.", .orange)
         case .failsafe(let hottest):
             let reading = hottest.map { "Your Mac is at \(Format.temperature($0, unit: model.settings.unit))." }
                 ?? "Temperatures can't be read right now."

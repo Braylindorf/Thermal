@@ -4,6 +4,25 @@ import FanControlCore
 
 @MainActor
 final class RevertDeliveryTests: XCTestCase {
+    func testAThermalRefusalWaitsForTheSnapshotToSayWhetherTheMacHasCooled() async {
+        let h = Harness()
+        await h.start()
+        let snapshot = Gate()
+        h.control.stateGate = snapshot
+        h.control.dropControl(reason: "Thermal trip", cause: .thermal)
+        h.model.setCustomSpeed(3250, for: 0, isFinal: true)
+        await waitUntil { snapshot.waiting == 1 }
+        let pending = h.model.notice.map { NoticeBanner(model: h.model, notice: $0).content.title }
+        XCTAssertEqual(pending, "Thermal safety took over")
+        XCTAssertNil(h.model.message)
+
+        snapshot.open()
+        await h.settle()
+        let settled = h.model.notice.map { NoticeBanner(model: h.model, notice: $0).content.title }
+        XCTAssertEqual(settled, "Your Mac has cooled down")
+        XCTAssertTrue(h.model.canRestoreSuspended)
+    }
+
     func testARefusalEndsTheChoiceEvenIfTheHelperCrashes() async {
         let h = Harness()
         await h.start()
@@ -26,6 +45,75 @@ final class RevertDeliveryTests: XCTestCase {
         XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 3250)])
         XCTAssertTrue(h.model.canRestoreSuspended)
         XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [:])
+        XCTAssertEqual(h.model.notice, .thermalReverted, "a restarted helper can't confirm the Mac cooled")
+    }
+
+    func testRepeatedHardwareRevertsTryOnlyTheSpeedsTheUserChose() async {
+        let h = Harness()
+        await h.start()
+        let write = Gate(), settlement = Gate()
+        h.control.writeGate = write
+        h.control.stateGate = settlement
+        h.model.setCustomSpeed(3250, for: 0, isFinal: true)
+        await waitUntil { write.waiting == 1 }
+        h.model.setCustomSpeed(3500, for: 0, isFinal: true)
+
+        let firstReason = "Manual control stopped: target write failed."
+        h.control.dropControl(reason: firstReason, cause: .hardware, duringTargetWrite: true)
+        let nextWrite = Gate()
+        h.control.writeGate = nextWrite
+        write.open()
+        await waitUntil { settlement.waiting == 1 }
+        XCTAssertNil(h.model.notice)
+        XCTAssertEqual(h.model.message?.text, firstReason)
+        XCTAssertEqual(PreferencesCoder(store: h.store).loadIntent(), [0: .custom(rpm: 3500)])
+
+        settlement.open()
+        await waitUntil { nextWrite.waiting == 1 }
+        let nextReason = "Manual control stopped: target could not be confirmed."
+        h.control.dropControl(reason: nextReason, cause: .hardware, duringTargetWrite: true)
+        nextWrite.open()
+        await h.settle()
+        await h.poll(2)
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [3250, 3500])
+        XCTAssertEqual(h.model.notice, .reverted(reason: nextReason))
+        XCTAssertNil(h.model.message)
+        XCTAssertTrue(PreferencesCoder(store: h.store).loadIntent().isEmpty)
+    }
+
+    func testATripDuringTheWriteClearsTheSavedSpeedWithoutAnotherSnapshot() async {
+        for quitting in [false, true] {
+            let mac = SimulatedMac(seed: 1)
+            let store = InMemoryPreferenceStore()
+            seed(store, settings: AppSettings(restoreOnLaunch: true))
+            let control = SimulatedControl(mac: mac)
+            var config = ModelConfiguration()
+            config.beginActivity = { {} }
+            let model = AppModel(services: AppServices(fans: mac.hardware, temperatures: mac.hardware, control: control),
+                                 store: store, loginItem: FakeLoginItem(), configuration: config)
+            let ran = await MainThreadJobs.run(delaying: { _ in false }) {
+                Task { await model.start() }
+                await mac.time.advance(3) {}
+                model.stopPolling()
+                model.setCustomSpeed(3000, for: 0, isFinal: true)
+                await mac.time.advance(3) {}
+                XCTAssertEqual(mac.hardware.manual, [0: 3000])
+
+                mac.hardware.duringHold = { mac.hardware.celsius["Tp01"] = 104 }
+                mac.hardware.faults.eventsDuringHolds = 1
+                model.setCustomSpeed(3250, for: 0, isFinal: true)
+                if quitting { Task { await model.prepareForQuit() } }
+                else { Task { await model.systemWillSleep() } }
+                await mac.time.advance(8) {}
+                XCTAssertEqual(mac.helper?.reverts.last?.cause, .thermal)
+                XCTAssertTrue(mac.hardware.manual.isEmpty)
+                XCTAssertEqual(model.notice, .thermalReverted)
+                XCTAssertNil(model.message)
+                XCTAssertTrue(PreferencesCoder(store: store).loadIntent().isEmpty)
+                control.die()
+            }
+            XCTAssertTrue(ran)
+        }
     }
 
     func testASpeedTheHeatTurnsDownIsOfferedAgainWhateverHappenedEarlier() async {
@@ -217,6 +305,7 @@ final class RevertDeliveryTests: XCTestCase {
         await h.model.refresh()
         XCTAssertEqual(h.model.helperState?.lastAutomaticRevert?.id, "thermal")
         XCTAssertTrue(h.model.latestFans.isEmpty)
+        XCTAssertFalse(h.model.isApplying(0), "the set-aside speed is no longer waiting to apply")
 
         h.control.dropControl(reason: nil)
         throttle.open()

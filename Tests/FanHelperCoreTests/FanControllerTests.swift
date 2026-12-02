@@ -434,6 +434,53 @@ final class FanControllerTests: XCTestCase {
         XCTAssertEqual(try controller.setTarget(0, rpm: 3400), 3400)
     }
 
+    func testSpeedFailureReplyNamesTheHardwareRevertAndItsReason() throws {
+        let (controller, smc, _) = fixture()
+        smc.afterHold = { _, _ in throw FanControlError.rejected("Target write failed.") }
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3400)) { error in
+            guard case .failure(.revertNotSeen(let revert)) = TargetReply(error).result else {
+                return XCTFail("Expected the write's revert, got \(error)")
+            }
+            XCTAssertEqual(revert, controller.lastRevert)
+            XCTAssertEqual(revert.cause, .hardware)
+            XCTAssertEqual(revert.duringTargetWrite, true)
+            XCTAssertTrue(revert.reason.contains("Target write failed."))
+        }
+        XCTAssertTrue(smc.targets.isEmpty)
+        XCTAssertFalse(smc.unlocked)
+    }
+
+    func testSpeedFailureReplyNamesTheThermalRevert() throws {
+        let (controller, smc, clock) = fixture()
+        smc.afterHold = { _, checkSafety in
+            clock.now += 2
+            smc.hottest = 104
+            try checkSafety()
+        }
+        defer { smc.afterHold = nil }
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3400)) { error in
+            guard case .failure(.revertNotSeen(let revert)) = TargetReply(error).result else {
+                return XCTFail("Expected the write's revert, got \(error)")
+            }
+            XCTAssertEqual(revert, controller.lastRevert)
+            XCTAssertEqual(revert.cause, .thermal)
+        }
+        XCTAssertTrue(smc.targets.isEmpty)
+        XCTAssertFalse(smc.unlocked)
+    }
+
+    func testSpeedFailureBeforeAWriteStaysAnOrdinaryRefusal() {
+        let (controller, smc, _) = fixture()
+        smc.beforeHold = { throw FanControlError.rejected("Target register is missing.") }
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 3400)) { error in
+            guard case .failure(.rejected("Target register is missing.")) = TargetReply(error).result else {
+                return XCTFail("Expected an ordinary refusal, got \(error)")
+            }
+        }
+        XCTAssertNil(controller.state().lastAutomaticRevert)
+        XCTAssertTrue(smc.events.isEmpty)
+    }
+
     func testFailedTransitionRecoversAllAndRetriesIncompleteCleanup() throws {
         let (controller, smc, _) = fixture()
         _ = try controller.setTarget(1, rpm: 3500)
@@ -547,6 +594,7 @@ final class FakeHardware: FanHardware {
     var manualTargetReads: [Int] = []
     /// One entry per temperature scan: whether it could count a miss.
     var scans: [Bool] = []
+    var beforeHold: (() throws -> Void)?
     var afterHold: ((Int, () throws -> Void) throws -> Void)?
 
     func count() throws -> Int {
@@ -565,6 +613,7 @@ final class FakeHardware: FanHardware {
     }
 
     func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws {
+        try beforeHold?()
         try checkSafety()
         targets[index] = rpm
         events.append("hold \(index) \(rpm)")

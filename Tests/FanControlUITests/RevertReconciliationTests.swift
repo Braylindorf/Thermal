@@ -127,6 +127,21 @@ final class RevertReconciliationTests: XCTestCase {
         XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 5779), 1: .custom(rpm: 6241)])
     }
 
+    func testTheFirstSnapshotOfAThermalRevertDoesNotCountLostFullSpeedAsABenignLoss() async {
+        let h = Harness { $0.maxReapplies = 0 }
+        await h.start()
+        h.model.setCustomSpeed(5779, for: 0, isFinal: true)
+        h.model.setCustomSpeed(3000, for: 1, isFinal: true)
+        await h.settle()
+
+        h.control.dropControl(reason: "Too hot.", cause: .thermal, failsafe: true)
+        await h.poll()
+
+        XCTAssertEqual(h.control.forced, [0: 5779])
+        XCTAssertEqual(h.model.suspendedIntent, [1: .custom(rpm: 3000)])
+        XCTAssertEqual(h.model.notice, .failsafe(hottestCelsius: 70))
+    }
+
     /// A thermal revert takes every fan, the one already at full speed included.
     func testTheLastFanPutToFullSpeedThroughAThermalRevertBringsTheOthersBackToFull() async {
         let h = Harness()

@@ -105,12 +105,15 @@ public struct AutomaticRevert: Sendable, Equatable, Codable {
     public let cause: Cause
     /// The same in words, for the user.
     public let reason: String
+    /// Present when this revert followed a failure to set a speed during the hold itself.
+    public let duringTargetWrite: Bool?
 
-    public init(id: String = UUID().uuidString, cause: Cause, reason: String) {
+    public init(id: String = UUID().uuidString, cause: Cause, reason: String, duringTargetWrite: Bool? = nil) {
         self.id = id
         self.uptime = DispatchTime.now().uptimeNanoseconds
         self.cause = cause
         self.reason = reason
+        self.duringTargetWrite = duringTargetWrite
     }
 
     /// Whether the helper turns down a speed from an app that last acted on the revert `seenID`.

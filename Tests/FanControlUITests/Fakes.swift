@@ -293,11 +293,14 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     /// The helper reverts behind the app's back, or restarts if there is no reason. It is the
     /// same revert as before when the ID is.
     func dropControl(reason: String?, id: String = UUID().uuidString,
-                     cause: AutomaticRevert.Cause? = nil, failsafe: Bool = false) {
+                     cause: AutomaticRevert.Cause? = nil, failsafe: Bool = false, duringTargetWrite: Bool? = nil) {
         locked {
             _forced = [:]
             if _revert?.id != id || reason == nil {
-                _revert = reason.map { AutomaticRevert(id: id, cause: cause ?? (failsafe ? .thermal : .hardware), reason: $0) }
+                _revert = reason.map {
+                    AutomaticRevert(id: id, cause: cause ?? (failsafe ? .thermal : .hardware),
+                                    reason: $0, duringTargetWrite: duringTargetWrite)
+                }
             }
             _failsafe = failsafe
         }

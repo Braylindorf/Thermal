@@ -35,11 +35,13 @@ public enum FanPreset: String, CaseIterable, Identifiable, Sendable {
 
 /// A calm, persistent notice about the helper taking control back.
 public enum ControlNotice: Equatable, Sendable {
+    /// The helper reported a thermal hand-back before confirming the current temperature state.
+    case thermalReverted
     /// The helper's thermal failsafe is active right now.
     case failsafe(hottestCelsius: Double?)
     /// The failsafe has cleared; the user's earlier settings can be restored.
     case cooled
-    /// The helper returned fans to macOS on its own (watchdog, failsafe that already cleared...).
+    /// The helper returned fans to macOS on its own (watchdog, hardware error).
     case reverted(reason: String)
     /// Control kept getting lost, so the app stopped re-applying the user's settings.
     case stoppedReapplying
@@ -1093,7 +1095,7 @@ public final class AppModel {
     private func handle(_ state: HelperState, generationAtStart: Int, choicesBefore revision: Int) {
         // A delayed answer about an older revert cannot undo the one already acted on.
         if let revert = state.lastAutomaticRevert, let seen = lastSeenRevert, revert.uptime < seen.uptime { return }
-        actOnRevert(state.lastAutomaticRevert, choicesBefore: revision, cooled: !state.thermalFailsafeActive)
+        actOnRevert(state.lastAutomaticRevert, choicesBefore: revision)
         guard !isAsleep, !isQuitting, !isRemovingHelper else { return }
         let targetsAreCurrent = inFlight == nil && generationAtStart == controlGeneration
         // In the heat the helper takes nothing but full speed, even when it had nothing to revert. An
@@ -1102,9 +1104,7 @@ public final class AppModel {
             stopChoices(through: revision, keepingFullSpeed: true, notice: .failsafe(hottestCelsius: state.hottestCelsius))
         }
         // A snapshot that overlaps a write may predate it. Only its targets need checking again.
-        var report = state
-        if !targetsAreCurrent { report.forcedTargets = forcedTargets }
-        helperState = report
+        helperState = state
         updateFailsafeNotice(state)
         guard targetsAreCurrent else { return }
         let revertID = state.lastAutomaticRevert?.id
@@ -1121,29 +1121,43 @@ public final class AppModel {
 
     /// The first answer in a session establishes a baseline. After that, the first answer that
     /// tells of each revert ends the choices in force when that request went out.
-    private func actOnRevert(_ revert: AutomaticRevert?, choicesBefore revision: Int, cooled: Bool = false) {
+    private func actOnRevert(_ revert: AutomaticRevert?, choicesBefore revision: Int) {
         defer { hasHeardFromHelper = true }
         guard let revert, lastSeenRevert.map({ revert.uptime > $0.uptime }) ?? true else { return }
         lastSeenRevert = revert
         guard hasHeardFromHelper else { return }
         let thermal = revert.cause == .thermal
-        stopChoices(through: revision, keepingFullSpeed: thermal,
-                    notice: thermal && cooled ? .cooled : .reverted(reason: revert.reason))
+        let report: ControlNotice = thermal ? .thermalReverted : .reverted(reason: revert.reason)
+        let stopped = stopChoices(through: revision, keepingFullSpeed: thermal, notice: report)
+        if revert.duringTargetWrite == true, revert.cause == .hardware {
+            // Still explain the failed write if the user has already picked another speed.
+            if stopped {
+                dismissMessage()
+            } else {
+                show(revert.reason, kind: .error)
+            }
+        }
     }
 
-    private func stopChoices(through revision: Int, keepingFullSpeed: Bool, notice: ControlNotice) {
+    @discardableResult
+    private func stopChoices(through revision: Int, keepingFullSpeed: Bool, notice: ControlNotice) -> Bool {
         let stopped = intent.filter { index, mode in
             latestChoiceByFan[index, default: 0] <= revision && !(keepingFullSpeed && isFullSpeed(mode, for: index))
         }
-        guard !stopped.isEmpty else { return }
+        guard !stopped.isEmpty else { return false }
         setAside(stopped)
         persistIntent()
         self.notice = notice
+        return true
     }
 
     private func updateFailsafeNotice(_ state: HelperState) {
         if !state.thermalFailsafeActive {
             if case .failsafe = notice { notice = suspendedIntent != nil ? .cooled : nil }
+            // A restarted helper may have forgotten the trip even if the Mac is still warm.
+            if case .thermalReverted = notice, state.lastAutomaticRevert?.id == lastSeenRevert?.id {
+                notice = suspendedIntent != nil ? .cooled : nil
+            }
         } else if suspendedIntent == nil && hasCustomIntent {
             // Full speed is untouched by the failsafe, so nothing was taken away.
             if case .failsafe = notice { notice = nil }
@@ -1740,7 +1754,6 @@ public final class AppModel {
             case .target(let fan, let rpm, _):
                 lastTargetSentAt[fan] = config.now()
                 let applied = try await services.control.setTarget(fanIndex: fan, rpm: rpm, lastSeenRevertID: seenID)
-                hasHeardFromHelper = true
                 forcedTargets[fan] = applied
                 if latestChoiceByFan[fan, default: 0] <= revision, newCurves.contains(fan) { newCurves.remove(fan) }
                 failedFans.remove(fan)
