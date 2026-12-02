@@ -56,6 +56,14 @@ private final class FakeSMCReader: SMCReading, @unchecked Sendable {
     }
 }
 
+private final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seconds: TimeInterval = 1_000
+
+    @Sendable func read() -> TimeInterval { lock.withLock { seconds } }
+    func advance(_ interval: TimeInterval) { lock.withLock { seconds += interval } }
+}
+
 private func fltValue(_ key: String, _ celsius: Float) -> SMCValue {
     let bits = celsius.bitPattern
     let bytes: [UInt8] = [
@@ -445,13 +453,66 @@ final class TemperatureKitTests: XCTestCase {
 
     // MARK: Empty SMC
 
-    func testEmptySMCReturnsEmptyAndCachesEmptyDiscovery() {
-        let reader = FakeSMCReader(keys: [], values: [:])
-        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro)
+    func testDiscoveryRecoversWithinSecondsAfterAnEmptyStart() {
+        for wellKnownOnly in [false, true] {
+            let clock = TestClock()
+            let reader = FakeSMCReader()
+            let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+            XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: wellKnownOnly), [])
 
+            reader.setKeys(["Tp01", "TZZZ"])
+            reader.setValue(fltValue("Tp01", 60.0), for: "Tp01")
+            reader.setValue(fltValue("TZZZ", 40.0), for: "TZZZ")
+            clock.advance(2)
+            let expected = wellKnownOnly ? ["Tp01"] : ["Tp01", "TZZZ"]
+            XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: wellKnownOnly).map(\.id), expected)
+
+            // Once something is found, it is cached as usual.
+            clock.advance(600)
+            XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: wellKnownOnly).map(\.id), expected)
+            XCTAssertEqual(reader.allKeysCallCount, 2)
+        }
+    }
+
+    func testDiscoveryRetriesWhenKeysWereListedButNoneWasReadable() {
+        let clock = TestClock()
+        let reader = FakeSMCReader(keys: ["Tp01", "Tg05"], values: ["Tp01": fltValue("Tp01", 0.0)])
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
         XCTAssertEqual(monitor.readTemperatures(), [])
-        XCTAssertEqual(monitor.readTemperatures(), [])
-        XCTAssertEqual(reader.allKeysCallCount, 1)
+
+        reader.setValue(fltValue("Tp01", 60.0), for: "Tp01")
+        reader.setValue(fltValue("Tg05", 50.0), for: "Tg05")
+        clock.advance(2)
+        XCTAssertEqual(monitor.readTemperatures().map(\.id), ["Tp01", "Tg05"])
+    }
+
+    func testAnSMCThatNeverAnswersIsEnumeratedLessAndLessOften() {
+        let clock = TestClock()
+        let reader = FakeSMCReader()
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+
+        // One poll a second, full and well-known-only in turn, as the panel opens and closes.
+        var enumeratedAt: [Int] = []
+        for second in 0...120 {
+            let before = reader.allKeysCallCount
+            XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: second.isMultiple(of: 2)), [])
+            if reader.allKeysCallCount > before { enumeratedAt.append(second) }
+            clock.advance(1)
+        }
+        XCTAssertEqual(enumeratedAt, [0, 2, 6, 14, 30, 60, 90, 120])
+    }
+
+    func testAnEmptyRediscoveryIsRetriedToo() {
+        let clock = TestClock()
+        let reader = FakeSMCReader(keys: ["Tp01"], values: ["Tp01": fltValue("Tp01", 60.0)])
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+        XCTAssertEqual(monitor.readTemperatures().map(\.id), ["Tp01"])
+
+        reader.setKeys([])
+        monitor.rediscover()
+        reader.setKeys(["Tp01"])
+        clock.advance(2)
+        XCTAssertEqual(monitor.readTemperatures().map(\.id), ["Tp01"])
     }
 
     // MARK: Thread Safety
@@ -481,5 +542,19 @@ final class TemperatureKitTests: XCTestCase {
         group.wait()
 
         XCTAssertEqual(reader.allKeysCallCount, 1)
+    }
+
+    func testConcurrentReadsOfASilentSMCEnumerateOncePerRetry() {
+        let clock = TestClock()
+        let reader = FakeSMCReader()
+        let monitor = SMCTemperatureMonitor(reader: reader, platform: .m1Pro, now: clock.read)
+
+        for attempt in 1...2 {
+            DispatchQueue.concurrentPerform(iterations: 32) { index in
+                XCTAssertEqual(monitor.readTemperatures(wellKnownOnly: index.isMultiple(of: 2)), [])
+            }
+            XCTAssertEqual(reader.allKeysCallCount, attempt)
+            clock.advance(2)
+        }
     }
 }

@@ -5,7 +5,8 @@ import Foundation
 ///
 /// Key enumeration (`allKeys()`) is performed once and cached as a pre-sorted
 /// list of valid temperature sensors so steady-state polling (`readTemperatures()`)
-/// only reads known-valid sensor keys with minimal allocations.
+/// only reads known-valid sensor keys with minimal allocations. Until a discovery
+/// finds something, polls retry it, at growing intervals.
 public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Sendable {
     /// Minimum plausible reading in Celsius (filters 0.0 and negative sentinel values).
     public static let minPlausibleCelsius: Double = FanSafetyLimits.minPlausibleCelsius
@@ -34,17 +35,31 @@ public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Send
 
     private let reader: any SMCReading
     private let platform: HardwarePlatform
+    /// Monotonic seconds, replaceable in tests.
+    private let now: @Sendable () -> TimeInterval
     private let lock = NSLock()
-    /// `nil` until initial discovery runs; non-nil (possibly empty) thereafter.
+    /// `nil` until a discovery finds at least one sensor; never empty.
     private var cachedSensors: SensorSet?
+    /// An SMC that isn't answering yet (at login, say) usually does within seconds, but one
+    /// that never will shouldn't cost hundreds of calls on every poll.
+    private var retryDelay = firstRetryDelay
+    private var nextDiscovery = -TimeInterval.infinity
+
+    private static let firstRetryDelay: TimeInterval = 2
+    private static let longestRetryDelay: TimeInterval = 30
 
     public convenience init(reader: any SMCReading) {
         self.init(reader: reader, platform: .current)
     }
 
-    public init(reader: any SMCReading, platform: HardwarePlatform) {
+    public convenience init(reader: any SMCReading, platform: HardwarePlatform) {
+        self.init(reader: reader, platform: platform, now: { ProcessInfo.processInfo.systemUptime })
+    }
+
+    init(reader: any SMCReading, platform: HardwarePlatform, now: @escaping @Sendable () -> TimeInterval) {
         self.reader = reader
         self.platform = platform
+        self.now = now
     }
 
     /// Reads current temperatures in a stable order: `SensorGroup.allCases` order,
@@ -79,8 +94,7 @@ public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Send
     public func rediscover() {
         lock.lock()
         defer { lock.unlock() }
-        let (sensors, _) = performDiscoveryUnlocked()
-        cachedSensors = SensorSet(sensors)
+        _ = discoverUnlocked()
     }
 
     // MARK: - Discovery & Filtering
@@ -97,10 +111,23 @@ public final class SMCTemperatureMonitor: TemperatureMonitoring, @unchecked Send
             lock.unlock()
             return poll(sensors: existing.all)
         }
-        let (sensors, initialReadings) = performDiscoveryUnlocked()
-        cachedSensors = SensorSet(sensors)
+        let initialReadings = now() >= nextDiscovery ? discoverUnlocked() : []
         lock.unlock()
         return initialReadings
+    }
+
+    /// Discovers and caches what was found, or schedules a retry when that is nothing.
+    private func discoverUnlocked() -> [TemperatureReading] {
+        let (sensors, readings) = performDiscoveryUnlocked()
+        if sensors.isEmpty {
+            cachedSensors = nil
+            nextDiscovery = now() + retryDelay
+            retryDelay = min(retryDelay * 2, Self.longestRetryDelay)
+        } else {
+            cachedSensors = SensorSet(sensors)
+            retryDelay = Self.firstRetryDelay
+        }
+        return readings
     }
 
     private func poll(sensors: [DiscoveredSensor]) -> [TemperatureReading] {
