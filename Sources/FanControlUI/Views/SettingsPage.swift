@@ -164,7 +164,7 @@ struct SettingsPage: View {
                         .foregroundStyle(.supporting)
                     Spacer()
                     Picker("Menu bar sensor", selection: $model.settings.menuBarSensor) {
-                        ForEach(MenuBarTemperatureSource.choices, id: \.self) { choice in
+                        ForEach(model.menuBarSensorChoices, id: \.self) { choice in
                             Text(choice.title).tag(choice)
                         }
                     }
@@ -178,18 +178,7 @@ struct SettingsPage: View {
         }
     }
 
-    var menuBarPreviewText: String? {
-        var parts: [String] = []
-        if model.settings.readout.showsTemperature {
-            let celsius = model.menuBarTemperatureReading()?.celsius ?? model.hottest?.celsius ?? 58
-            parts.append(Format.temperatureShort(celsius, unit: model.settings.unit))
-        }
-        if !model.isFanless && model.settings.readout.showsFanSpeed {
-            let rpm = model.fans.isEmpty ? 1800 : Format.peakRPM(in: model.fans)
-            parts.append(rpm.map(Format.rpmCompact) ?? "—")
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " ")
-    }
+    var menuBarPreviewText: String? { model.menuBarPreviewText }
 
     private var menuBarPreviewPill: some View {
         HStack(spacing: 4) {

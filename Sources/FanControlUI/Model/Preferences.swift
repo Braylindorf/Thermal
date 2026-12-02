@@ -76,10 +76,10 @@ struct CurveSensorChoices: Equatable {
 
     init(readings: [TemperatureReading], selected: CurveSensor) {
         // With nothing read yet there is no telling which groups this Mac has.
-        let present = Set(readings.map(\.group))
-        groups = CurveSensor.defaultGroupChoices.filter { choice in
-            guard case .group(let group) = choice, !present.isEmpty else { return true }
-            return present.contains(group) || choice == selected
+        groups = Self.availableGroups(CurveSensor.defaultGroupChoices, readings: readings.isEmpty ? nil : readings,
+                                      selected: selected) { choice in
+            if case .group(let group) = choice { return group }
+            return nil
         }
         sensors = readings.filter(\.isWellKnown).map { .sensor(id: $0.id, name: $0.name) }
 
@@ -90,9 +90,20 @@ struct CurveSensorChoices: Equatable {
             } else {
                 sensors.append(selected)
             }
-        } else if !groups.contains(selected) {
-            groups.append(selected)
         }
+    }
+
+    static func availableGroups<Choice: Equatable>(
+        _ choices: [Choice], readings: [TemperatureReading]?, selected: Choice,
+        groupFor: (Choice) -> SensorGroup?
+    ) -> [Choice] {
+        let present = readings.map { Set($0.map(\.group)) }
+        var available = choices.filter { choice in
+            guard let present, let group = groupFor(choice) else { return true }
+            return present.contains(group) || choice == selected
+        }
+        if groupFor(selected) != nil && !available.contains(selected) { available.append(selected) }
+        return available
     }
 }
 
@@ -116,6 +127,13 @@ public struct SensorCurve: Codable, Equatable, Sendable {
         let clampedMax = min(max(maxTempC, clampedMin + Self.minimumSpanC), Self.maxAllowedTempC)
         self.minTempC = clampedMin.rounded()
         self.maxTempC = clampedMax.rounded()
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(sensor: try c.decode(CurveSensor.self, forKey: .sensor),
+                  minTempC: try c.decode(Double.self, forKey: .minTempC),
+                  maxTempC: try c.decode(Double.self, forKey: .maxTempC))
     }
 
     /// Moves the start of the ramp, pushing full speed up when the two would get too close.
@@ -255,7 +273,7 @@ public enum MenuBarReadout: String, Codable, CaseIterable, Sendable {
     public var title: String {
         switch self {
         case .iconOnly: return "Icon only"
-        case .temperature: return "Hottest temperature"
+        case .temperature: return "Temperature"
         case .fanSpeed: return "Fan speed"
         case .both: return "Temperature and fan speed"
         }
@@ -302,7 +320,17 @@ public struct AppSettings: Codable, Equatable, Sendable {
         unit = (try? c.decodeIfPresent(TemperatureUnit.self, forKey: .unit)) ?? d.unit
         showAllSensors = (try? c.decodeIfPresent(Bool.self, forKey: .showAllSensors)) ?? d.showAllSensors
         linkFans = (try? c.decodeIfPresent(Bool.self, forKey: .linkFans)) ?? d.linkFans
-        savedPresets = (try? c.decodeIfPresent([SavedPreset].self, forKey: .savedPresets)) ?? d.savedPresets
+        let presets = try? c.decode([PreferenceEntry<SavedPreset>].self, forKey: .savedPresets)
+        savedPresets = presets?.compactMap(\.value) ?? d.savedPresets
+    }
+}
+
+/// A damaged entry should leave the rest of its collection readable.
+private struct PreferenceEntry<Value: Decodable>: Decodable {
+    let value: Value?
+
+    init(from decoder: Decoder) {
+        value = try? Value(from: decoder)
     }
 }
 
@@ -325,10 +353,10 @@ struct PreferencesCoder {
 
     func loadIntent() -> [Int: FanMode] {
         guard let data = store.data(forKey: Self.intentKey),
-              let raw = try? JSONDecoder().decode([String: FanMode].self, from: data) else { return [:] }
+              let raw = try? JSONDecoder().decode([String: PreferenceEntry<FanMode>].self, from: data) else { return [:] }
         var result: [Int: FanMode] = [:]
-        for (key, mode) in raw {
-            if let index = Int(key) { result[index] = mode }
+        for (key, entry) in raw {
+            if let index = Int(key), let mode = entry.value { result[index] = mode }
         }
         return result
     }

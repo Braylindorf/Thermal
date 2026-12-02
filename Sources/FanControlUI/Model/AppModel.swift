@@ -579,7 +579,18 @@ public final class AppModel {
         case .hottest:
             return Self.hottest(in: pool)
         case .group(let group):
-            return temperature(for: .group(group), in: pool) ?? Self.hottest(in: pool)
+            return temperature(for: .group(group), in: pool) ?? (hasReadTemperatures ? nil : Self.hottest(in: pool))
+        }
+    }
+
+    var menuBarSensorChoices: [MenuBarTemperatureSource] {
+        let fullReadings = temperatures
+        let readings = latestTemperaturesAreComplete ? fullReadings : latestTemperatures
+        return CurveSensorChoices.availableGroups(MenuBarTemperatureSource.choices,
+                                                  readings: hasReadTemperatures ? readings : nil,
+                                                  selected: settings.menuBarSensor) { choice in
+            if case .group(let group) = choice { return group }
+            return nil
         }
     }
 
@@ -607,18 +618,22 @@ public final class AppModel {
     public var hiddenSensorCount: Int { temperatures.filter { !$0.isWellKnown }.count }
 
     /// Short text shown next to the menu bar icon, or nil for icon only.
-    public var menuBarText: String? {
+    public var menuBarText: String? { menuBarStatus.text }
+
+    var menuBarPreviewText: String? {
         var parts: [String] = []
-        if settings.readout.showsTemperature, let shown = shownTemperature, shown.unit == settings.unit {
-            parts.append("\(shown.degrees)°")
+        // Use examples until the first reads, then show exactly what the item shows.
+        if settings.readout.showsTemperature, !hasReadTemperatures, shownTemperature == nil {
+            parts.append(Format.temperatureShort(58, unit: settings.unit))
         }
-        if settings.readout.showsFanSpeed, !latestFans.isEmpty {
-            parts.append(Format.peakRPM(in: latestFans).map(Format.rpmCompact) ?? "—")
+        if let text = menuBarText { parts.append(text) }
+        if settings.readout.showsFanSpeed, !hasLoadedFans, fanReadError == nil {
+            parts.append(Format.rpmCompact(1800))
         }
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
-    /// The hottest temperature as the menu bar shows it, in whole degrees of the user's unit.
+    /// The selected temperature as the menu bar shows it, in whole degrees of the user's unit.
     /// It moves only once the reading is a full degree away from what's shown, so a sensor
     /// jittering around a rounding boundary (67.4, 68.6, 67.9...) doesn't change the text on
     /// every poll. Each change makes AppKit redraw and re-snapshot the status item, which was
@@ -633,24 +648,46 @@ public final class AppModel {
 
     private func updateShownTemperature() {
         guard hasReadTemperatures else { return }
-        guard let hot = menuBarTemperatureReading(in: latestTemperatures) else {
+        guard let reading = menuBarTemperatureReading() else {
             shownTemperature = nil
             return
         }
         let unit = settings.unit
         let previous = shownTemperature?.unit == unit ? shownTemperature?.degrees : nil
-        shownTemperature = Self.steadyDegrees(Format.convert(hot.celsius, to: unit), previous: previous)
+        shownTemperature = Self.steadyDegrees(Format.convert(reading.celsius, to: unit), previous: previous)
             .map { (unit, $0) }
     }
 
     private func updateMenuBarStatus() {
         updateShownTemperature()
         let manual = isFanless ? false : (controlAvailable ? !forcedTargets.isEmpty : latestFans.contains { $0.isForced })
+        var parts: [String] = []
         var spoken = [isFanless ? "Passively cooled Mac" : (manual ? "Fans under manual control" : "Fans on automatic")]
-        if let shown = shownTemperature {
-            spoken.append("hottest \(shown.degrees) degrees \(shown.unit == .celsius ? "Celsius" : "Fahrenheit")")
+        if settings.readout.showsTemperature {
+            let source = settings.menuBarSensor
+            if let shown = shownTemperature, shown.unit == settings.unit {
+                parts.append("\(shown.degrees)°")
+                let name = source == .hottest ? "hottest" : "\(source.title) temperature"
+                let unit = shown.unit == .celsius ? "Celsius" : "Fahrenheit"
+                spoken.append("\(name) \(shown.degrees) degrees \(unit)")
+            } else if hasReadTemperatures {
+                parts.append("—")
+                spoken.append("\(source.title) temperature unavailable")
+            }
         }
-        let status = MenuBarStatus(manual: manual, text: menuBarText, spoken: spoken.joined(separator: ", "))
+        if settings.readout.showsFanSpeed, !latestFans.isEmpty {
+            if let speed = Format.peakRPM(in: latestFans).map(Format.rpmCompact) {
+                parts.append(speed)
+                // Speak the displayed precision so hidden RPM changes don't update the item.
+                let rpm = speed.hasSuffix("k") ? "\(speed.dropLast()) thousand" : speed
+                spoken.append("fan speed \(rpm) RPM")
+            } else {
+                parts.append("—")
+                spoken.append("fan speed unavailable")
+            }
+        }
+        let text = parts.isEmpty ? nil : parts.joined(separator: " ")
+        let status = MenuBarStatus(manual: manual, text: text, spoken: spoken.joined(separator: ", "))
         if status != menuBarStatus { menuBarStatus = status }
     }
 

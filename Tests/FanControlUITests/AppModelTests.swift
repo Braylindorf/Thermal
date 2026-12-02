@@ -1111,7 +1111,7 @@ final class Phase3FeatureTests: XCTestCase {
         XCTAssertTrue(h.model.settings.savedPresets.isEmpty)
     }
 
-    func testMenuBarSensorSelectionUsesChosenGroupWithFallback() async {
+    func testMenuBarSensorSelectionUsesChosenGroup() async {
         let h = Harness()
         await h.start()
         h.model.settings.unit = .celsius
@@ -1123,9 +1123,9 @@ final class Phase3FeatureTests: XCTestCase {
         await h.settle()
         XCTAssertEqual(h.model.menuBarText, "31°", "switches immediately to Battery (31 C)")
 
-        // Choosing a group with no sensors falls back gracefully to hottest.
+        // A group with no sensors still owns the temperature slot.
         h.model.settings.menuBarSensor = .group(.memory)
         await h.settle()
-        XCTAssertEqual(h.model.menuBarText, "66°")
+        XCTAssertEqual(h.model.menuBarText, "—")
     }
 }

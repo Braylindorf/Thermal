@@ -145,6 +145,6 @@ final class PowerSnapshotTests: XCTestCase {
         await wake.value
         h.model.stopPolling()
         await h.settle()
-        XCTAssertNil(h.model.menuBarStatus.text)
+        XCTAssertEqual(h.model.menuBarStatus.text, "—")
     }
 }
