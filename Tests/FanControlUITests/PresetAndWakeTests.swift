@@ -206,6 +206,81 @@ final class SavedPresetInEffectTests: XCTestCase {
         }
     }
 
+    /// The preset wants 3,225 RPM, which the 3,200 held would do for if it stayed.
+    func testACurveDoesNotSettleOnASpeedThatAnOlderWriteIsAboutToReplace() async {
+        // What the older write comes to, and what the curve sends after it.
+        let writes: [(rpm: Int, isRefused: Bool, sent: [Int])] = [(4000, false, [4000, 3225]), (3250, false, [3250]), (4000, true, [4000])]
+        for (rpm, isRefused, sent) in writes {
+            let preset = cpuPreset(55, 80)
+            let h = await holding3200(saved: preset)
+            h.model.setPanelOpen(true)
+            h.model.stopPolling()
+            await h.settle()
+            let read = HardwareReadGate(), old = Gate(), new = Gate()
+            h.temperatures.set("TB1T", 33)
+            h.temperatures.readGate = read
+            h.control.writeGate = old
+            let poll = Task { await h.model.refresh() }
+            await waitUntil { read.waiting }
+            h.model.setCustomSpeed(Double(rpm), for: 0, isFinal: true)
+            await waitUntil { old.waiting == 1 }
+            h.model.applySavedPreset(preset)
+            h.temperatures.readGate = nil
+            read.open()
+            await waitUntil { h.model.temperatures.contains { $0.celsius == 33 } }
+            XCTAssertEqual(h.model.forcedTargets, [0: 3200])
+            XCTAssertEqual(h.model.newCurves, [0], "\(rpm) is still on its way")
+            XCTAssertNil(h.model.activeSavedPresetID)
+
+            h.control.writeGate = new
+            if isRefused { h.control.nextTargetError = .rejected("No.") }
+            old.open()
+            if sent.count > 1 {
+                await waitUntil { new.waiting == 1 }
+                XCTAssertEqual(h.model.forcedTargets, [0: rpm])
+                XCTAssertNil(h.model.activeSavedPresetID)
+            }
+            new.open()
+            await poll.value
+            await h.settle()
+            XCTAssertEqual(h.control.targetCalls.map(\.rpm), sent)
+            XCTAssertEqual(h.model.newCurves, [])
+            XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        }
+    }
+
+    /// The helper has set it, but its answer never came.
+    func testACurveDoesNotSettleWhileItIsOpenWhatAnOlderWriteCameTo() async {
+        let preset = cpuPreset(55, 80)
+        let h = await holding3200(saved: preset)
+        let old = Gate(), new = Gate()
+        h.control.writeGate = old
+        h.model.setCustomSpeed(4000, for: 0, isFinal: true)
+        await waitUntil { old.waiting == 1 }
+        h.model.applySavedPreset(preset)
+        h.control.forced = [0: 4000]
+        h.control.nextTargetError = .helperUnreachable("The request timed out.")
+        h.control.nextStateError = .helperUnreachable("The request timed out.")
+        h.control.statusOverride = .unreachable(reason: "The request timed out.")
+        old.open()
+        await h.settle()
+        await h.poll()
+        XCTAssertFalse(h.model.controlAvailable)
+        XCTAssertEqual(h.model.forcedTargets, [0: 3200])
+
+        h.control.statusOverride = nil
+        h.control.writeGate = new
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { new.waiting == 1 }
+        XCTAssertEqual(h.model.forcedTargets, [0: 4000])
+        XCTAssertNil(h.model.activeSavedPresetID)
+        new.open()
+        await poll.value
+        await h.settle()
+        XCTAssertEqual(h.control.forced, [0: 3225])
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+    }
+
     /// The readings can say Auto before the helper has confirmed it.
     func testTheHelperIsKeptUntilItHasConfirmedItsRecovery() async {
         let h = Harness()

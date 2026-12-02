@@ -543,9 +543,10 @@ public final class AppModel {
     }
 
     /// A new curve that is content with the speed already held has nothing to send, so no answer
-    /// from the helper will ever say it was applied.
+    /// from the helper will ever say it was applied. While an older write can still change that
+    /// speed, it waits for the reading that follows the write.
     private func settleNewCurves() {
-        let settled = newCurves.filter { index in
+        let settled = newCurves.subtracting(applyingFans).subtracting(unansweredFans).filter { index in
             guard let held = forcedTargets[index],
                   let curve = mode(for: index).sensorCurve,
                   let fan = latestFans.first(where: { $0.index == index }),
