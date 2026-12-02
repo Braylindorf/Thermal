@@ -95,7 +95,8 @@ public struct HelperState: Sendable, Equatable, Codable {
     public var forcedTargets: [Int: Int]
     /// True while the helper refuses manual control because the machine is too hot.
     public var thermalFailsafeActive: Bool
-    /// Hottest temperature the helper saw on its last check, if it has one.
+    /// Hottest temperature the helper last saw, if it has one. During a cooldown this can be the last
+    /// reading of a hot sensor that has stopped answering.
     public var hottestCelsius: Double?
     /// Why the helper last returned fans to automatic on its own (failsafe, watchdog), if it did.
     public var lastAutomaticRevertReason: String?
