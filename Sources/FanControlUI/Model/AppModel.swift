@@ -609,9 +609,9 @@ public final class AppModel {
     @ObservationIgnored private var shownTemperature: (unit: TemperatureUnit, degrees: Int)?
 
     /// Whole degrees to show for `value`, keeping `previous` while `value` stays within a degree of it.
-    static func steadyDegrees(_ value: Double, previous: Int?) -> Int {
+    static func steadyDegrees(_ value: Double, previous: Int?) -> Int? {
         if let previous, abs(value - Double(previous)) < 1 { return previous }
-        return Int(value.rounded())
+        return Int(exactly: value.rounded())
     }
 
     private func updateShownTemperature() {
@@ -621,7 +621,8 @@ public final class AppModel {
         }
         let unit = settings.unit
         let previous = shownTemperature?.unit == unit ? shownTemperature?.degrees : nil
-        shownTemperature = (unit, Self.steadyDegrees(Format.convert(hot.celsius, to: unit), previous: previous))
+        shownTemperature = Self.steadyDegrees(Format.convert(hot.celsius, to: unit), previous: previous)
+            .map { (unit, $0) }
     }
 
     private func updateMenuBarStatus() {
@@ -1134,7 +1135,8 @@ public final class AppModel {
     public func beginCustom(for fanIndex: Int) {
         guard let fan = fans.first(where: { $0.index == fanIndex }), canUseCustom(fan) else { return }
         let measured = latestFans.first(where: { $0.index == fanIndex })?.currentRPM ?? fan.currentRPM
-        let start = forcedTargets[fanIndex].map(Double.init) ?? measured
+        let start = forcedTargets[fanIndex].map(Double.init)
+            ?? (Format.isPlausibleRPM(measured) ? measured : fan.minRPM)
         setCustomSpeed(start, for: fanIndex, isFinal: true)
     }
 

@@ -232,8 +232,9 @@ struct RangeBar: View {
     @Environment(\.colorSchemeContrast) private var contrast
 
     private var fraction: Double {
-        guard fan.hasValidRange else { return 0 }
-        return min(1, max(0, (fan.currentRPM - fan.minRPM) / (fan.maxRPM - fan.minRPM)))
+        guard fan.hasValidRange, Format.isPlausibleRPM(fan.currentRPM) else { return 0 }
+        let measured = min(fan.maxRPM, max(fan.minRPM, fan.currentRPM))
+        return (measured - fan.minRPM) / (fan.maxRPM - fan.minRPM)
     }
 
     var body: some View {
