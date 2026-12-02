@@ -141,6 +141,43 @@ final class SavedPresetInEffectTests: XCTestCase {
         curve.open()
         await h.settle()
     }
+
+    /// Auto isn't in effect for a fan the helper is still trying to return to macOS.
+    func testAPresetIsNotActiveWhileAFanItLeavesOnAutoIsBeingRecovered() async {
+        let modes: [Int: FanMode] = [0: .auto, 1: .custom(rpm: 3000)]
+        let preset = SavedPreset(name: "Right", modes: modes)
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(savedPresets: [preset]), intent: [1: .custom(rpm: 3000)])
+        let h = Harness(store: store)
+        h.control.forced = [1: 3000]
+        h.control.statusOverride = .ready(recovering(forced: [1: 3000]))
+        h.fans.fans[0] = FanReading(index: 0, name: "Left Fan", currentRPM: 1500, minRPM: 1200, maxRPM: 5779,
+                                    targetRPM: nil, isForced: true)
+        await h.start()
+        XCTAssertEqual(h.model.forcedTargets, [1: 3000])
+        XCTAssertNil(h.model.activeSavedPresetID)
+
+        await h.poll() // the helper has confirmed Auto
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+    }
+
+    /// The readings can say Auto before the helper has confirmed it.
+    func testTheHelperIsKeptUntilItHasConfirmedItsRecovery() async {
+        let h = Harness()
+        h.control.statusOverride = .ready(recovering(forced: [:]))
+        await h.start()
+        XCTAssertFalse(h.model.latestFans.contains(where: \.isForced))
+        XCTAssertFalse(h.model.helperCanSleep)
+        XCTAssertEqual(h.control.disconnectCount, 0)
+
+        await h.poll()
+        XCTAssertTrue(h.model.helperCanSleep)
+    }
+
+    private func recovering(forced: [Int: Int]) -> HelperState {
+        HelperState(helperVersion: "1.0.0", protocolVersion: 1, forcedTargets: forced, thermalFailsafeActive: false,
+                    hottestCelsius: 70, automaticRecoveryPending: true)
+    }
 }
 
 @MainActor
