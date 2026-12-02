@@ -45,7 +45,8 @@ final class ControlSimulationTests: XCTestCase {
         // Runs that never get into trouble prove nothing.
         guard completed >= usual else { return }
         for needed in ["accepted speed", "thermal revert", "quiet revert", "hardware revert", "revert not seen", "restore", "helper crash", "sleep", "relaunch", "curve without inputs",
-                       "wait for launchd", "no range for the app", "refusal", "recovery pending", "temperature shown", "no temperature shown", "fan speed shown"] {
+                       "wait for launchd", "no range for the app", "refusal", "recovery pending", "temperature shown", "no temperature shown", "fan speed shown",
+                       "preset lit", "preset applying", "preset picked again", "chip lit"] {
             XCTAssertGreaterThan(covered[needed] ?? 0, 0, "\(needed) never happened")
         }
     }
@@ -226,14 +227,16 @@ final class ControlSimulation {
     private(set) var covered: [String: Int] = [:]
 
     /// One launch of the app.
-    private final class Launch {
+    @MainActor private final class Launch {
         let model: AppModel
         let control: SimulatedControl
         let store: SimulatedStore
         let activity: ActivityRecorder
+        let presets: ShownPresets
         var knownFanRanges: Set<Int> = []
         init(model: AppModel, control: SimulatedControl, store: SimulatedStore, activity: ActivityRecorder) {
             (self.model, self.control, self.store, self.activity) = (model, control, store, activity)
+            presets = ShownPresets(model)
         }
     }
 
@@ -256,6 +259,8 @@ final class ControlSimulation {
     /// Since when the app has hidden manual control, or claimed it, while nothing kept it from knowing better.
     private var hiddenSince: TimeInterval?
     private var claimedSince: TimeInterval?
+    /// Since when a preset has been lit for other speeds than the fans are held at, likewise.
+    private var litWronglySince: TimeInterval?
 
     private let printsLog: Bool
 
@@ -397,9 +402,9 @@ final class ControlSimulation {
     private func use() async {
         let fan = Int.random(in: 0...1, using: &random)
         switch Int.random(in: 0..<16, using: &random) {
-        case 0, 1: act("preset Full Blast", .everyFan(evenInHeat: true)) { $0.applyPreset(.fullBlast) }
-        case 2: act("preset Silent", .everyFan(evenInHeat: false)) { $0.applyPreset(.silent) }
-        case 3: act("preset Auto", .everyFan(evenInHeat: true)) { $0.applyPreset(.auto) }
+        case 0, 1: pickPreset(.fullBlast, .everyFan(evenInHeat: true))
+        case 2: pickPreset(.silent, .everyFan(evenInHeat: false))
+        case 3: pickPreset(.auto, .everyFan(evenInHeat: true))
         case 4, 5, 6:
             let mode = randomMode(fan)
             act("fan \(fan) to \(describe(mode))", .fan(fan, isFinal: true)) { $0.setMode(mode, for: fan) }
@@ -428,7 +433,11 @@ final class ControlSimulation {
             if chance(0.15) {
                 act("delete preset") { $0.deleteSavedPreset(id: preset.id) }
             } else {
-                act("use saved preset", .preset(preset.modes)) { $0.applySavedPreset(preset) }
+                act("use saved preset", .preset(preset.modes)) { model in
+                    let wasLit = model.activeSavedPresetID == preset.id
+                    model.applySavedPreset(preset)
+                    if wasLit, model.activeSavedPresetID != preset.id { fail("the chip in effect went dark when picked again") }
+                }
             }
         case 13: act("panel \(app?.model.isPanelOpen == true ? "closed" : "open")") { $0.setPanelOpen(!$0.isPanelOpen) }
         case 14:
@@ -443,6 +452,21 @@ final class ControlSimulation {
             } else if chance(0.3) {
                 act("dismiss") { $0.dismissNotice() }
             }
+        }
+    }
+
+    /// The tile shows the pick at once. One in effect already stays lit.
+    private func pickPreset(_ preset: FanPreset, _ reach: Reach) {
+        act("preset \(preset.title)", reach) { model in
+            guard model.unavailableReason(for: preset) == nil, !model.fans.isEmpty else { return model.applyPreset(preset) }
+            let before = app!.presets.shown.tiles[preset]
+            model.applyPreset(preset)
+            let after = app!.presets.shown.tiles[preset]
+            // With one fan's range missing, the others can be there already, and that is all there is to it.
+            let canBeComplete = preset == .auto || model.fans.allSatisfy(\.hasValidRange)
+            if !canBeComplete, after == .idle, model.message != nil { return count("preset for fewer fans") }
+            if before == .active ? after != .active : after == .idle { fail("picking \(preset.title) turned its tile from \(before!) to \(after!)") }
+            if before == .active { count("preset picked again") }
         }
     }
 
@@ -574,7 +598,7 @@ final class ControlSimulation {
         if chance(0.1) { model.settings.restoreOnLaunch.toggle() }
         count("relaunch")
         app = Launch(model: model, control: control, store: store, activity: activity)
-        (lastMenuBar, hiddenSince, claimedSince) = (nil, nil, nil)
+        (lastMenuBar, hiddenSince, claimedSince, litWronglySince) = (nil, nil, nil, nil)
         note("launch with \(describe(model.intent)), restoring: \(model.settings.restoreOnLaunch)")
         if !model.settings.restoreOnLaunch {
             Task { await model.start() }
@@ -591,6 +615,7 @@ final class ControlSimulation {
         guard let app else { return }
         note("quit")
         look()
+        app.presets.isQuitting = true
         Task { await app.model.prepareForQuit() }
         // The app delegate gives this a few seconds.
         await advance(pick([0.5, 3]))
@@ -643,6 +668,45 @@ final class ControlSimulation {
         remember()
         checkCurvesHaveInputs()
         checkMenuBar()
+        checkPresets()
+    }
+
+    /// What is lit is in effect, going by what the app knows at every moment, and going by the
+    /// hardware within a round of requests.
+    private func checkPresets() {
+        guard let app else { return }
+        if let problem = app.presets.problem() { fail(problem) }
+        let shown = app.presets.shown
+        if shown.lit != nil { count("preset lit") }
+        if shown.onItsWay != nil { count("preset applying") }
+        if shown.chip != nil { count("chip lit") }
+
+        var isWrong = false
+        if let lit = shown.lit {
+            isWrong = hardware.manual != (lit == .auto ? [:] : Dictionary(uniqueKeysWithValues: (0...1).map {
+                ($0, lit == .silent ? Int(hardware.fans[$0].range.min.rounded(.up)) : hardware.top($0))
+            }))
+        }
+        if shown.chip != nil {
+            for fan in 0...1 {
+                switch model.mode(for: fan) {
+                case .auto: isWrong = isWrong || hardware.manual[fan] != nil
+                case .custom(let rpm): isWrong = isWrong || hardware.manual[fan] != rpm
+                case .sensorBased: isWrong = isWrong || (hardware.manual[fan] == nil) != model.curvesWithoutReading.contains(fan)
+                }
+            }
+        }
+        litWronglySince = canKnow && isWrong ? litWronglySince ?? time.awake : nil
+        if let litWronglySince, time.awake - litWronglySince > Self.answerTime {
+            fail("\(shown) while \(describe(hardware.manual)) is held, for \(time.awake - litWronglySince) s")
+        }
+    }
+
+    /// Nothing keeps the app from learning what the hardware does.
+    private var canKnow: Bool {
+        let faults = hardware.faults
+        return !isAsleep && !time.appIsStopped && model.controlAvailable && !faults.fanReadsFail && !faults.fanReadsAreEmpty
+            && faults.lostReplies == 0 && faults.slowReplies == 0 && faults.busyThreads == 0
     }
 
     /// The menu bar item and the cards say who has the fans. They may be behind by a round of requests.
@@ -655,9 +719,6 @@ final class ControlSimulation {
         }
         lastMenuBar = (status, settings)
 
-        let faults = hardware.faults
-        let canKnow = !isAsleep && !time.appIsStopped && model.controlAvailable && !faults.fanReadsFail && !faults.fanReadsAreEmpty
-            && faults.lostReplies == 0 && faults.slowReplies == 0 && faults.busyThreads == 0
         let isHidden = canKnow && !hardware.manual.isEmpty && !status.manual
         hiddenSince = isHidden ? hiddenSince ?? time.awake : nil
         if let hiddenSince, time.awake - hiddenSince > Self.answerTime {
@@ -767,6 +828,8 @@ final class ControlSimulation {
             expect(app?.control.lastRefusal[fan] ?? -1 > app?.control.choices[fan]?.moment ?? 0, "fan \(fan) was given up on though the helper never turned it down for good")
         }
         checkReadout(when)
+        let tiles = app!.presets.shown
+        expect(tiles.onItsWay == nil, "\(tiles.onItsWay!) still shows as applying")
         let chosen = model.settings.savedPresets.first { preset in (0...1).allSatisfy { model.mode(for: $0) == preset.modes[$0] ?? .auto } }
         if model.failedFans.isEmpty {
             expect(model.activeSavedPresetID == chosen?.id, "the active saved preset isn't the one in effect")
