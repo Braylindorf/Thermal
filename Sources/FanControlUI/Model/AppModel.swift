@@ -1128,6 +1128,16 @@ public final class AppModel {
         }
     }
 
+    /// Changes a fan's curve starting from the one in force now; with no change, commits it.
+    /// A slider's callbacks can follow each other before its card is redrawn, so the curve the
+    /// card was drawn with may already be out of date. Does nothing once the fan has left its
+    /// curve, as it can in the middle of a drag.
+    func editSensorCurve(for fanIndex: Int, isFinal: Bool, _ change: (inout SensorCurve) -> Void = { _ in }) {
+        guard var curve = mode(for: fanIndex).sensorCurve else { return }
+        change(&curve)
+        setSensorCurve(curve, for: fanIndex, isFinal: isFinal)
+    }
+
     /// The UI boundary for speeds: snaps to a 25 rpm grid, then clamps to exactly the rated range.
     /// While dragging, pass `isFinal: false` (throttled); on release, `isFinal: true` (always sent).
     public func setCustomSpeed(_ requested: Double, for fanIndex: Int, isFinal: Bool) {
@@ -1167,6 +1177,13 @@ public final class AppModel {
         for (targetFan, targetRPM) in targetFans {
             enqueue(.target(fan: targetFan.index, rpm: targetRPM, throttled: !isFinal))
         }
+    }
+
+    /// Changes a fan's fixed speed starting from the one in force now; with no change, commits
+    /// it. Like `editSensorCurve`, it does nothing once the fan has left its fixed speed.
+    func editCustomSpeed(for fanIndex: Int, isFinal: Bool, _ change: (Double) -> Double = { $0 }) {
+        guard let rpm = mode(for: fanIndex).customRPM else { return }
+        setCustomSpeed(change(Double(rpm)), for: fanIndex, isFinal: isFinal)
     }
 
     // MARK: - Saved Presets

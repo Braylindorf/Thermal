@@ -65,7 +65,7 @@ private struct LinkFansPill: View {
             }
         } label: {
             HStack(spacing: 7) {
-                Image(systemName: linked ? "link" : "link")
+                Image(systemName: "link")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(linked ? Color.white : Color.secondary)
                 Text(linked ? "Fans linked" : "Link all fans")
@@ -220,6 +220,12 @@ struct FanCard: View {
     }
 }
 
+private extension FanReading {
+    /// The ends of the rated range as the card shows them: the speeds that can really be set.
+    var lowestRPM: Double { ratedLowerRPM.map(Double.init) ?? minRPM }
+    var highestRPM: Double { ratedUpperRPM.map(Double.init) ?? maxRPM }
+}
+
 /// Where the measured speed sits in the fan's rated range.
 struct RangeBar: View {
     let fan: FanReading
@@ -244,9 +250,9 @@ struct RangeBar: View {
             .frame(height: 6)
             .frame(height: Theme.speedBandHeight)
             HStack {
-                Text("Min \(Format.rpm(fan.minRPM))")
+                Text("Min \(Format.rpm(fan.lowestRPM))")
                 Spacer()
-                Text("Max \(Format.rpm(fan.maxRPM))")
+                Text("Max \(Format.rpm(fan.highestRPM))")
             }
             .font(.caption)
             .foregroundStyle(.supporting)
@@ -255,7 +261,7 @@ struct RangeBar: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Rated range")
         .accessibilityValue(fan.hasValidRange
-            ? "\(Format.rpm(fan.minRPM)) to \(Format.rpm(fan.maxRPM)) rpm, now at \(Int((fraction * 100).rounded())) percent"
+            ? "\(Format.rpm(fan.lowestRPM)) to \(Format.rpm(fan.highestRPM)) rpm, now at \(Int((fraction * 100).rounded())) percent"
             : "unknown")
     }
 }
@@ -267,19 +273,19 @@ struct SpeedControl: View {
     let fan: FanReading
 
     private var requested: Double {
-        Double(model.mode(for: fan.index).customRPM ?? Int(fan.minRPM))
+        model.mode(for: fan.index).customRPM.map(Double.init) ?? fan.lowestRPM
     }
 
     var body: some View {
         VStack(spacing: 4) {
             Slider(
                 value: Binding(
-                    get: { min(max(requested, fan.minRPM), fan.maxRPM) },
-                    set: { model.setCustomSpeed($0, for: fan.index, isFinal: false) }
+                    get: { min(max(requested, fan.lowestRPM), fan.highestRPM) },
+                    set: { value in model.editCustomSpeed(for: fan.index, isFinal: false) { _ in value } }
                 ),
-                in: fan.minRPM...fan.maxRPM,
+                in: fan.lowestRPM...max(fan.highestRPM, fan.lowestRPM + 1),
                 onEditingChanged: { editing in
-                    if !editing { model.setCustomSpeed(requested, for: fan.index, isFinal: true) }
+                    if !editing { model.editCustomSpeed(for: fan.index, isFinal: true) }
                 }
             )
             .controlSize(.small)
@@ -289,19 +295,18 @@ struct SpeedControl: View {
             .accessibilityLabel("\(fan.name) custom speed")
             .accessibilityValue("\(Format.rpm(requested)) rpm")
             .accessibilityAdjustableAction { direction in
-                let step = 100.0
-                let next = direction == .increment ? requested + step : requested - step
-                model.setCustomSpeed(next, for: fan.index, isFinal: true)
+                let step = direction == .increment ? 100.0 : -100.0
+                model.editCustomSpeed(for: fan.index, isFinal: true) { $0 + step }
             }
 
             HStack(alignment: .firstTextBaseline) {
-                Text(Format.rpm(fan.minRPM))
+                Text(Format.rpm(fan.lowestRPM))
                 Spacer()
                 Text("Target \(Format.rpm(requested)) rpm")
                     .foregroundStyle(.primary)
                     .fontWeight(.medium)
                 Spacer()
-                Text(Format.rpm(fan.maxRPM))
+                Text(Format.rpm(fan.highestRPM))
             }
             .font(.caption)
             .foregroundStyle(.supporting)
@@ -323,28 +328,21 @@ struct CurveControl: View {
         model.temperature(for: curve.sensor)
     }
 
-    private var namedSensors: [TemperatureReading] {
-        model.temperatures.filter(\.isWellKnown)
-    }
-
     var body: some View {
+        let choices = CurveSensorChoices(readings: model.temperatures, selected: curve.sensor)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Picker("Sensor", selection: Binding(
                     get: { curve.sensor },
-                    set: { newSensor in
-                        var updated = curve
-                        updated.sensor = newSensor
-                        model.setSensorCurve(updated, for: fan.index, isFinal: true)
-                    }
+                    set: { sensor in model.editSensorCurve(for: fan.index, isFinal: true) { $0.sensor = sensor } }
                 )) {
-                    ForEach(CurveSensor.defaultGroupChoices, id: \.self) { choice in
+                    ForEach(choices.groups, id: \.self) { choice in
                         Text(choice.displayName).tag(choice)
                     }
-                    if !namedSensors.isEmpty {
+                    if !choices.sensors.isEmpty {
                         Divider()
-                        ForEach(namedSensors) { reading in
-                            Text(reading.name).tag(CurveSensor.sensor(id: reading.id, name: reading.name))
+                        ForEach(choices.sensors, id: \.self) { choice in
+                            Text(choice.displayName).tag(choice)
                         }
                     }
                 }
@@ -383,25 +381,22 @@ struct CurveControl: View {
                 Slider(
                     value: Binding(
                         get: { curve.minTempC },
-                        set: { value in
-                            let rounded = value.rounded()
-                            var updated = curve
-                            updated.minTempC = rounded
-                            if updated.maxTempC < rounded + SensorCurve.minimumSpanC {
-                                updated.maxTempC = rounded + SensorCurve.minimumSpanC
-                            }
-                            model.setSensorCurve(updated, for: fan.index, isFinal: false)
-                        }
+                        set: { value in model.editSensorCurve(for: fan.index, isFinal: false) { $0.setStart(value) } }
                     ),
                     in: SensorCurve.minAllowedTempC...(SensorCurve.maxAllowedTempC - SensorCurve.minimumSpanC),
                     onEditingChanged: { editing in
-                        if !editing { model.setSensorCurve(curve, for: fan.index, isFinal: true) }
+                        if !editing { model.editSensorCurve(for: fan.index, isFinal: true) }
                     }
                 )
                 .controlSize(.small)
                 .disabled(model.failsafeActive)
                 .accessibilityLabel("Start ramp temperature")
                 .accessibilityValue(Format.temperatureSpoken(curve.minTempC, unit: unit))
+                // Takes the place of the slider's own step, which is a tenth of the whole range.
+                .accessibilityAdjustableAction { direction in
+                    let step = direction == .increment ? 1.0 : -1.0
+                    model.editSensorCurve(for: fan.index, isFinal: true) { $0.setStart($0.minTempC + step) }
+                }
             }
 
             VStack(spacing: 4) {
@@ -418,25 +413,21 @@ struct CurveControl: View {
                 Slider(
                     value: Binding(
                         get: { curve.maxTempC },
-                        set: { value in
-                            let rounded = value.rounded()
-                            var updated = curve
-                            updated.maxTempC = rounded
-                            if updated.minTempC > rounded - SensorCurve.minimumSpanC {
-                                updated.minTempC = rounded - SensorCurve.minimumSpanC
-                            }
-                            model.setSensorCurve(updated, for: fan.index, isFinal: false)
-                        }
+                        set: { value in model.editSensorCurve(for: fan.index, isFinal: false) { $0.setFull(value) } }
                     ),
                     in: (SensorCurve.minAllowedTempC + SensorCurve.minimumSpanC)...SensorCurve.maxAllowedTempC,
                     onEditingChanged: { editing in
-                        if !editing { model.setSensorCurve(curve, for: fan.index, isFinal: true) }
+                        if !editing { model.editSensorCurve(for: fan.index, isFinal: true) }
                     }
                 )
                 .controlSize(.small)
                 .disabled(model.failsafeActive)
                 .accessibilityLabel("Full speed temperature")
                 .accessibilityValue(Format.temperatureSpoken(curve.maxTempC, unit: unit))
+                .accessibilityAdjustableAction { direction in
+                    let step = direction == .increment ? 1.0 : -1.0
+                    model.editSensorCurve(for: fan.index, isFinal: true) { $0.setFull($0.maxTempC + step) }
+                }
             }
         }
     }

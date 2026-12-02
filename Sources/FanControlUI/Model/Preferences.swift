@@ -68,6 +68,34 @@ public enum CurveSensor: Codable, Equatable, Hashable, Sendable {
     ]
 }
 
+/// What a curve's sensor menu offers: the groups and named sensors this Mac has, and always the
+/// one the curve uses now, even while it gives no reading.
+struct CurveSensorChoices: Equatable {
+    var groups: [CurveSensor]
+    var sensors: [CurveSensor]
+
+    init(readings: [TemperatureReading], selected: CurveSensor) {
+        // With nothing read yet there is no telling which groups this Mac has.
+        let present = Set(readings.map(\.group))
+        groups = CurveSensor.defaultGroupChoices.filter { choice in
+            guard case .group(let group) = choice, !present.isEmpty else { return true }
+            return present.contains(group) || choice == selected
+        }
+        sensors = readings.filter(\.isWellKnown).map { .sensor(id: $0.id, name: $0.name) }
+
+        // A menu without its own selection in it shows blank.
+        if case .sensor(let id, _) = selected {
+            if let index = readings.filter(\.isWellKnown).firstIndex(where: { $0.id == id }) {
+                sensors[index] = selected // possibly saved under an earlier name
+            } else {
+                sensors.append(selected)
+            }
+        } else if !groups.contains(selected) {
+            groups.append(selected)
+        }
+    }
+}
+
 /// Linear temperature-to-RPM fan curve bounded to a fan's rated range.
 public struct SensorCurve: Codable, Equatable, Sendable {
     public static let minAllowedTempC: Double = 30
@@ -88,6 +116,16 @@ public struct SensorCurve: Codable, Equatable, Sendable {
         let clampedMax = min(max(maxTempC, clampedMin + Self.minimumSpanC), Self.maxAllowedTempC)
         self.minTempC = clampedMin.rounded()
         self.maxTempC = clampedMax.rounded()
+    }
+
+    /// Moves the start of the ramp, pushing full speed up when the two would get too close.
+    public mutating func setStart(_ celsius: Double) {
+        self = SensorCurve(sensor: sensor, minTempC: celsius, maxTempC: maxTempC)
+    }
+
+    /// Moves full speed, pushing the start of the ramp down when the two would get too close.
+    public mutating func setFull(_ celsius: Double) {
+        self = SensorCurve(sensor: sensor, minTempC: min(minTempC, celsius.rounded() - Self.minimumSpanC), maxTempC: celsius)
     }
 
     /// Computes the desired RPM for a measured temperature, snapped to a 25 RPM grid
