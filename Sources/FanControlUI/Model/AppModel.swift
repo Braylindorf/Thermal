@@ -297,6 +297,8 @@ public final class AppModel {
     @ObservationIgnored private var hasHeardFromHelper = false
     /// We let the helper exit on purpose. Its next start doesn't make a refused speed worth retrying.
     @ObservationIgnored private var awaitingIdleReconnect = false
+    /// An idle helper of another version is asked again at most once a minute.
+    @ObservationIgnored private var nextIdleHelperVersionCheck: Date?
     /// A poll is reading fans and temperatures. The helper call has its own single flight.
     @ObservationIgnored private var isRefreshing = false
     /// The helper call (state or status) now running, shared by every poll that overlaps it,
@@ -891,20 +893,22 @@ public final class AppModel {
     /// True when the helper has no work to do and nothing in the UI is watching it, so
     /// the app can drop its XPC session and let the root daemon exit to zero overhead.
     var helperCanSleep: Bool {
-        let steadyStatus: Bool
         switch helperStatus {
-        case .ready, .notInstalled: steadyStatus = true
-        default: steadyStatus = false
+        case .ready, .notInstalled:
+            guard hasHeardFromHelper || isFanless, !hasSpeedForHelper else { return false }
+        case .needsUpdate:
+            // This helper can't take a chosen speed. Only let it go if hardware confirms Auto.
+            guard fanReadError == nil else { return false }
+        default:
+            return false
         }
         return !isPanelOpen
             && !isRemovingHelper
-            && hasLoadedFans && (hasHeardFromHelper || isFanless)
-            && steadyStatus
+            && hasLoadedFans
             && forcedTargets.isEmpty
             // Also one that a helper which crashed has left behind: the next one returns it.
             && !latestFans.contains { $0.isForced }
             && !isRecovering
-            && !hasSpeedForHelper
             && !isSending
             && helperRefreshTask == nil
             && !failsafeActive
@@ -1007,10 +1011,11 @@ public final class AppModel {
         // The helper call (also the heartbeat) goes out once the fans are known (the launch
         // restore and re-applying work from them) and runs alongside the temperature read.
         // During background polls when every fan is on Auto and the panel is closed, skip
-        // waking the helper so the root daemon stays exited at zero RAM/CPU.
+        // waking the helper, except for an occasional version check if it needs an update.
+        let versionCheckDue = nextIdleHelperVersionCheck.map { config.now() >= $0 } ?? false
         let helperTask: Task<Void, Never>?
         if isRemovingHelper || inFlight != nil
-            || (!waitingForHelper && !helperRefreshOwed && helperCanSleep) {
+            || (!waitingForHelper && !helperRefreshOwed && helperCanSleep && !versionCheckDue) {
             helperTask = helperRefreshTask
         } else {
             helperTask = helperRefreshTask ?? startHelperRefresh()
@@ -1140,6 +1145,7 @@ public final class AppModel {
         let canReconcile = !isAsleep && !isQuitting && !isRemovingHelper
         if case .ready(let state) = status {
             if canReconcile {
+                nextIdleHelperVersionCheck = nil
                 if !controlAvailable && !awaitingIdleReconnect { failedFans = [] }
                 helperStatus = status
             }
@@ -1147,6 +1153,11 @@ public final class AppModel {
             return
         }
         guard canReconcile else { return }
+        if case .needsUpdate = status {
+            nextIdleHelperVersionCheck = config.now().addingTimeInterval(60)
+        } else {
+            nextIdleHelperVersionCheck = nil
+        }
         helperStatus = status
         helperState = nil
         pendingPreset = nil

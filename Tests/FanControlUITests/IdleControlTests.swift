@@ -126,6 +126,61 @@ final class IdleControlTests: XCTestCase {
         await h.settle()
     }
 
+    func testOldHelperDisconnectsAndChecksForAnUpdateOnceAMinuteWhileIdle() async {
+        let time = VirtualTime()
+        let ran = await MainThreadJobs.run(delaying: { _ in false }) {
+            let store = InMemoryPreferenceStore()
+            seed(store, intent: [0: .custom(rpm: 3200)])
+            let h = Harness(store: store) { config in
+                config.backgroundInterval = 2
+                config.now = { Date(timeIntervalSinceReferenceDate: time.now) }
+                config.sleeper = { await time.wait($0) }
+                config.messageDuration = 0
+            }
+            h.control.statusOverride = .needsUpdate(installedVersion: "1.0.3")
+            h.control.writeDelayNanoseconds = 0
+            Task { await h.model.start() }
+            await time.advance(1) {}
+            XCTAssertTrue(h.model.helperCanSleep, "the old helper can't take the saved speed")
+            XCTAssertGreaterThan(h.control.disconnectCount, 0)
+            XCTAssertEqual(h.control.count(.status), 1)
+
+            await time.advance(58) {}
+            XCTAssertEqual(h.control.count(.status), 1, "Auto polls leave the old helper alone")
+            await time.advance(1) {}
+            XCTAssertEqual(h.control.count(.status), 2, "recheck on the first idle poll at one minute")
+
+            h.control.statusOverride = nil
+            await time.advance(60) {}
+            XCTAssertEqual(h.control.count(.status), 3)
+            XCTAssertTrue(h.model.controlAvailable)
+            XCTAssertEqual(h.control.targetCalls.count, 1)
+            h.model.stopPolling()
+        }
+        XCTAssertTrue(ran)
+    }
+
+    func testOpeningThePanelAndFinishingSetupCheckTheOldHelperImmediately() async {
+        let h = Harness()
+        h.control.statusOverride = .needsUpdate(installedVersion: "1.0.3")
+        await h.start()
+        h.control.clearCalls()
+
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertEqual(h.control.count(.status), 1)
+        XCTAssertFalse(h.model.helperCanSleep)
+        h.model.setPanelOpen(false)
+
+        h.control.statusOverride = nil
+        await h.model.enableFanControl()
+        await h.settle()
+        XCTAssertEqual(h.control.count(.install), 1)
+        XCTAssertEqual(h.control.count(.status), 2, "setup checks the version after installing")
+        XCTAssertTrue(h.model.controlAvailable)
+    }
+
     func testFinishedRefusalLeavesNoIdleHelperWork() async {
         let mac = SimulatedMac(seed: 9067)
         let ran = await MainThreadJobs.run(delaying: { _ in false }) {
