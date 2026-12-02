@@ -81,6 +81,32 @@ final class RevertDeliveryTests: XCTestCase {
         XCTAssertTrue(PreferencesCoder(store: h.store).loadIntent().isEmpty)
     }
 
+    func testASecondHardwareRevertUpdatesTheNoticeWhenANewerSpeedSurvives() async {
+        let h = Harness()
+        await h.start()
+        let reason = "Manual control stopped: target write failed."
+        h.control.dropControl(reason: reason, cause: .hardware, duringTargetWrite: true)
+        h.model.setCustomSpeed(3250, for: 1, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.model.notice, .reverted(reason: reason))
+        XCTAssertNil(h.model.message)
+
+        let write = Gate()
+        h.control.writeGate = write
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await waitUntil { write.waiting == 1 }
+        h.model.setCustomSpeed(3500, for: 0, isFinal: true)
+        let secondReason = "Manual control stopped: target could not be confirmed."
+        h.control.dropControl(reason: secondReason, cause: .hardware, duringTargetWrite: true)
+        write.open()
+        await h.settle()
+
+        XCTAssertEqual(h.model.suspendedIntent, [1: .custom(rpm: 3250)])
+        XCTAssertEqual(h.control.forced, [0: 3500])
+        XCTAssertEqual(h.model.notice, .reverted(reason: secondReason))
+        XCTAssertNil(h.model.message)
+    }
+
     func testATripDuringTheWriteClearsTheSavedSpeedWithoutAnotherSnapshot() async {
         for quitting in [false, true] {
             let mac = SimulatedMac(seed: 1)

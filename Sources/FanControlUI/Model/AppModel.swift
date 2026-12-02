@@ -1143,6 +1143,8 @@ public final class AppModel {
             // Still explain the failed write if the user has already picked another speed.
             if stopped {
                 dismissMessage()
+            } else if case .reverted = notice {
+                notice = report
             } else {
                 show(revert.reason, kind: .error)
             }
