@@ -131,8 +131,6 @@ struct FanCard: View {
                 Text(Format.rpm(fan.currentRPM))
                     .font(.system(.title2, design: .rounded).weight(.semibold))
                     .monospacedDigit()
-                    .contentTransition(.numericText(value: fan.currentRPM))
-                    .animation(reduceMotion ? nil : Motion.readout, value: fan.currentRPM)
                 Text("rpm").font(.callout).foregroundStyle(.supporting)
                 Spacer(minLength: 8)
                 statusText

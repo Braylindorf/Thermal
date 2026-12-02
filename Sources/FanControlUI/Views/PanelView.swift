@@ -208,18 +208,14 @@ struct DetailsTogglePill: View {
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var peakRPM: Double? { Format.peakRPM(in: model.fans) }
-
     var fanSummary: String? {
         guard !model.fans.isEmpty || (model.fanReadError != nil && !model.isFanless) else { return nil }
-        guard let peakRPM else { return "Fan speed unavailable" }
+        guard let peakRPM = Format.peakRPM(in: model.fans) else { return "Fan speed unavailable" }
         if peakRPM < 100 && !model.anyFanForced {
             return "Resting"
         }
         return "\(Format.rpm(peakRPM)) rpm"
     }
-
-    private var hottest: Double { model.headlineTemperatures.map(\.celsius).max() ?? 0 }
 
     private var tempSummary: (text: String, heat: HeatLevel)? {
         guard let reading = model.headlineTemperatures.max(by: { $0.celsius < $1.celsius }) else { return nil }
@@ -245,7 +241,6 @@ struct DetailsTogglePill: View {
                     if let fanSummary {
                         Text(fanSummary)
                             .foregroundStyle(.supporting)
-                            .contentTransition(.numericText(value: peakRPM ?? 0))
                     }
                     if fanSummary != nil && tempSummary != nil {
                         Text("·")
@@ -254,11 +249,8 @@ struct DetailsTogglePill: View {
                     if let tempSummary {
                         Text(tempSummary.text)
                             .foregroundStyle(tempSummary.heat == .normal ? AnyShapeStyle(.supporting) : AnyShapeStyle(tempSummary.heat.color))
-                            .contentTransition(.numericText(value: hottest))
                     }
                 }
-                .animation(reduceMotion ? nil : Motion.readout, value: peakRPM)
-                .animation(reduceMotion ? nil : Motion.readout, value: hottest)
                 .font(.caption.weight(.medium))
                 .monospacedDigit()
                 .lineLimit(1)

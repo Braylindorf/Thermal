@@ -39,8 +39,6 @@ enum Motion {
     static let page: Animation = .spring(duration: 0.36, bounce: 0.08)
     /// Inline control state transitions (chevrons, mode swaps, presets).
     static let control: Animation = .spring(duration: 0.26, bounce: 0.1)
-    /// Live readouts rolling to a new value.
-    static let readout: Animation = .smooth(duration: 0.4)
 }
 
 private struct GlassRevealAlphaKey: EnvironmentKey {
