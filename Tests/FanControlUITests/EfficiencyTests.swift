@@ -162,6 +162,19 @@ final class PollCadenceTests: XCTestCase {
             XCTAssertEqual(h.model.pollInterval, 10, "nothing to send")
         }
 
+        // No helper can take them before the user sets one up.
+        for status in [HelperStatus.notInstalled, .needsUpdate(installedVersion: "1.0.3")] {
+            let store = InMemoryPreferenceStore()
+            seed(store, settings: AppSettings(readout: .iconOnly), intent: [0: .custom(rpm: 3000)])
+            let h = Harness(store: store) { config in
+                config.backgroundInterval = 2
+                config.idleInterval = 10
+            }
+            h.control.statusOverride = status
+            await h.start()
+            XCTAssertEqual(h.model.pollInterval, 10, "\(status)")
+        }
+
         // Without fans there is nothing to wait for, whatever was saved.
         let store = InMemoryPreferenceStore()
         seed(store, settings: AppSettings(readout: .iconOnly), intent: [0: .custom(rpm: 3000)])

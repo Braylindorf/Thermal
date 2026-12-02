@@ -32,6 +32,20 @@ final class HardwareDisplayTests: XCTestCase {
         XCTAssertEqual(SettingsPage(model: h.model, back: {}).menuBarPreviewText, "1.5k")
     }
 
+    func testTheDetailsButtonSaysWhenTheFansCannotBeRead() async {
+        let h = Harness()
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.start()
+        XCTAssertEqual(DetailsTogglePill(model: h.model, expanded: false, action: {}).fanSummary, "Fan speed unavailable")
+
+        h.fans.error = nil
+        h.fans.fans = []
+        await h.poll()
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.poll()
+        XCTAssertNil(DetailsTogglePill(model: h.model, expanded: false, action: {}).fanSummary, "this Mac has no fans")
+    }
+
     func testRangeBarDoesNotShowImplausibleReadingsAsFullSpeed() {
         let fan = FanReading(index: 0, name: "Fan", currentRPM: .infinity, minRPM: 1200, maxRPM: 5779,
                              targetRPM: nil, isForced: false)

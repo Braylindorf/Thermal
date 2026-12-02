@@ -122,7 +122,7 @@ final class InstallScriptTests: XCTestCase {
             try mac.set("check-outcome", outcome)
             let result = try mac.install()
             XCTAssertNotEqual(result.status, 0, outcome)
-            XCTAssertTrue(result.errors.contains("nothing was changed"), result.errors)
+            XCTAssertTrue(result.errors.contains("it was not installed"), result.errors)
             // One that hangs can be stopped before it got to say anything.
             XCTAssertTrue(mac.checks.count == 1 || outcome == "hang", outcome)
             XCTAssertEqual(try mac.files(), before, outcome)

@@ -274,6 +274,35 @@ final class SavedPresetInEffectTests: XCTestCase {
         }
     }
 
+    func testFullBlastIsNotActiveWhileALowerSpeedIsOnItsWay() async {
+        let h = Harness()
+        await h.start()
+        h.model.applyPreset(.fullBlast)
+        await h.settle()
+        XCTAssertEqual(h.model.activePreset, .fullBlast)
+
+        let old = Gate(), new = Gate()
+        h.control.writeGate = old
+        h.model.setCustomSpeed(3200, for: 0, isFinal: true)
+        await waitUntil { old.waiting == 1 }
+        h.model.applyPreset(.fullBlast)
+        XCTAssertNil(h.model.activePreset, "the lower speed is about to land")
+        XCTAssertEqual(h.model.applyingPreset, .fullBlast)
+        XCTAssertFalse(h.model.canSaveCurrentAsPreset, "it is a preset already")
+        h.control.writeGate = nil
+        old.open()
+        await h.settle()
+        XCTAssertEqual(h.model.activePreset, .fullBlast)
+
+        // Picking it again changes nothing.
+        h.control.writeGate = new
+        h.model.applyPreset(.fullBlast)
+        await waitUntil { new.waiting == 1 }
+        XCTAssertEqual(h.model.activePreset, .fullBlast)
+        new.open()
+        await h.settle()
+    }
+
     /// Nothing the helper holds has changed then, so the chip has to hear of it some other way.
     func testAFixedSpeedPresetIsDrawnActiveOnceAnOlderSpeedWasRefused() async {
         let preset = SavedPreset(name: "Fixed", modes: [0: .custom(rpm: 3200)])

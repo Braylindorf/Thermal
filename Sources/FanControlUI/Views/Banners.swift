@@ -130,9 +130,9 @@ struct SetupCard: View {
                     "Enable Fan Control…")
         case .needsUpdate(let installed):
             // Also a newer helper, when an older copy of the app is opened after it was installed.
-            return ("Replace the Helper",
+            return ("Update Fan Control",
                     "The installed helper (version \(installed)) doesn't match this version of Thermal. macOS asks for your administrator password once to replace it:",
-                    "Replace Helper…")
+                    "Update Helper…")
         case .unreachable(let reason):
             let why = reason.isEmpty ? "" : " \(reason)"
             return ("Fan control isn't responding",

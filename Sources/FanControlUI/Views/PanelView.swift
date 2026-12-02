@@ -211,7 +211,7 @@ struct DetailsTogglePill: View {
     private var peakRPM: Double? { Format.peakRPM(in: model.fans) }
 
     var fanSummary: String? {
-        guard !model.fans.isEmpty else { return nil }
+        guard !model.fans.isEmpty || (model.fanReadError != nil && !model.isFanless) else { return nil }
         guard let peakRPM else { return "Fan speed unavailable" }
         if peakRPM < 100 && !model.anyFanForced {
             return "Resting"

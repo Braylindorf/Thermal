@@ -123,7 +123,7 @@ enum HelperInstallation {
         # the version the app expects, while the old helper is still in place.
         answer=$(ask 15 "$helper_stage" --check) || answer=''
         if [ "$answer" != "$expected_answer" ]; then
-          echo "The new helper did not pass its check, so nothing was changed." >&2
+          echo "The new helper did not pass its check, so it was not installed." >&2
           exit 1
         fi
         # Back up where only root can write. Links are not followed:

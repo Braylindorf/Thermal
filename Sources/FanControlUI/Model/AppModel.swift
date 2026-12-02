@@ -395,6 +395,14 @@ public final class AppModel {
         return false
     }
 
+    /// True while no helper can take a speed until the user has installed or updated it.
+    private var needsSetup: Bool {
+        switch helperStatus {
+        case .notInstalled, .needsUpdate: return true
+        default: return false
+        }
+    }
+
     /// True on passively cooled Macs (e.g. Apple Silicon MacBook Air) that report zero fans. A
     /// failed read says nothing about that, so the last one that worked counts.
     public private(set) var isFanless = false
@@ -501,6 +509,7 @@ public final class AppModel {
             && !fans.isEmpty
             && hasCustomIntent
             && activePreset == nil
+            && applyingPreset == nil
             && chosenSavedPreset == nil
             && settings.savedPresets.count < Self.maxSavedPresets
     }
@@ -589,9 +598,12 @@ public final class AppModel {
         if hasSensorBasedIntent { return nil }
         if !anyFanForced { return .auto }
         guard controlAvailable, fans.allSatisfy(\.hasValidRange) else { return nil }
-        if fans.allSatisfy({ forcedTargets[$0.index] == $0.ratedLowerRPM }) { return .silent }
-        if fans.allSatisfy({ forcedTargets[$0.index] == $0.ratedUpperRPM }) { return .fullBlast }
-        return nil
+        return [FanPreset.silent, .fullBlast].first { preset in
+            fans.allSatisfy { fan in
+                guard let held = forcedTargets[fan.index], held == Self.speed(of: preset, for: fan) else { return false }
+                return !isAboutToLeave(held, fan.index)
+            }
+        }
     }
 
     /// The preset that is on its way. That takes longer than `pendingPreset` lasts while the helper
@@ -624,7 +636,7 @@ public final class AppModel {
         // Also for a speed that can't be worked out yet, so that it is sent soon after it can be.
         // While the fans can't be read, any of the user's choices may be one of those.
         let fansToSet = latestFans.isEmpty && !isFanless ? Array(intent.keys) : latestFans.map(\.index)
-        let needsHeartbeat = anyFanForced || fansToSet.contains(where: wantsSpeed) || isSending
+        let needsHeartbeat = anyFanForced || (!needsSetup && fansToSet.contains(where: wantsSpeed)) || isSending
         let showsReadout = isFanless ? settings.readout.showsTemperature : (settings.readout != .iconOnly)
         var interval: TimeInterval
         if isPanelOpen {
