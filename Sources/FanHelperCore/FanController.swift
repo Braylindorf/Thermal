@@ -23,8 +23,7 @@ package final class FanController {
     private var targets: [Int: Int] = [:]
     private var targetConfirmation: (checkedAt: TimeInterval, targets: [Int: Int])?
     private var cleanupPending = true
-    /// The daemon waits a moment before exiting after startup or a disconnect. Recovery runs
-    /// once more then, so a glitch that made the first pass see nothing to do has had time to pass.
+    /// Startup and disconnect recovery get a second check on a later tick.
     private var secondPassOwed = false
     private var lastCall: TimeInterval = 0
     private var lastThermalCheck = -Double.infinity
@@ -48,10 +47,13 @@ package final class FanController {
     }
 
     package var canExit: Bool { targets.isEmpty && !cleanupPending }
-    package var canExitWhenIdle: Bool { canExit && !thermalFailsafe }
+    package var canExitWhenIdle: Bool { canExit && !thermalFailsafe && !secondPassOwed }
 
-    package func tickInterval(clientConnected: Bool) -> Int {
-        if !canExit || (clientConnected && thermalFailsafe) { return 2 }
+    /// A nil delay means the daemon can exit.
+    package func nextTickDelay(clientConnected: Bool, stopping: Bool = false) -> Int? {
+        if stopping { return canExit ? nil : 2 }
+        if !clientConnected && canExitWhenIdle { return nil }
+        if !canExit || secondPassOwed || (clientConnected && thermalFailsafe) { return 2 }
         // With fans back in Auto and no client, only a cooldown latch can keep the
         // daemon alive. Check infrequently so lingering heat or missing sensors are cheap.
         return clientConnected ? 30 : 60
@@ -73,13 +75,12 @@ package final class FanController {
     package func shutdown() { automaticRevert("Helper shutting down.", reportToClient: false) }
 
     package func tick(stopping: Bool = false) {
-        if cleanupPending { completePendingCleanup() }
-        guard !stopping else { return }
-        // Not while a new client holds a fan: its own disconnect owes another pass.
-        if secondPassOwed && !cleanupPending && targets.isEmpty {
-            secondPassOwed = false
-            automaticRevert("Second check returned leftover fan control to macOS.", reportToClient: false)
+        if cleanupPending {
+            completePendingCleanup()
+        } else if !stopping && secondPassOwed {
+            completeSecondPass()
         }
+        guard !stopping else { return }
         expireLease()
         if !targets.isEmpty || thermalFailsafe {
             _ = checkTemperature(fresh: false)
@@ -292,11 +293,25 @@ package final class FanController {
         }
     }
 
+    private func completeSecondPass() {
+        do {
+            if try restoreAutomatic(excludingHeldFans: true) {
+                logger.notice("Second check returned leftover fan control to macOS.")
+            }
+            secondPassOwed = false
+        } catch {
+            logger.error("Second fan recovery check still pending: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     @discardableResult
-    private func restoreAutomatic() throws -> Bool {
-        targetConfirmation = nil
-        cleanupPending = true
-        var changed = !targets.isEmpty
+    private func restoreAutomatic(excludingHeldFans: Bool = false) throws -> Bool {
+        let held = excludingHeldFans ? Set(targets.keys) : []
+        if held.isEmpty {
+            targetConfirmation = nil
+            cleanupPending = true
+        }
+        var changed = held.isEmpty && !targets.isEmpty
         var firstError: Error?
         var indices = Set(targets.keys)
         do {
@@ -308,7 +323,7 @@ package final class FanController {
         } catch {
             firstError = error
         }
-        for index in indices.sorted() {
+        for index in indices.subtracting(held).sorted() {
             do {
                 if try hardware.setAuto(index) { changed = true }
                 targets.removeValue(forKey: index)
@@ -316,10 +331,12 @@ package final class FanController {
                 if firstError == nil { firstError = error }
             }
         }
-        do {
-            if try hardware.clearUnlock() { changed = true }
-        } catch {
-            if firstError == nil { firstError = error }
+        if held.isEmpty {
+            do {
+                if try hardware.clearUnlock() { changed = true }
+            } catch {
+                if firstError == nil { firstError = error }
+            }
         }
         if let firstError { throw firstError }
         cleanupPending = false

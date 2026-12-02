@@ -113,6 +113,59 @@ final class RecoveryTests: XCTestCase {
         }
     }
 
+    func testSecondPassWaitsForATickAfterPendingStartupCleanup() {
+        let smc = SimulatedSMC(hasUnlock: true)
+        smc.values["Ftst"]?.bytes = [1]
+        smc.failure = { _, _ in (kIOReturnNotReady, 0) }
+        let controller = smc.controller()
+        controller.start()
+        XCTAssertFalse(controller.canExit)
+
+        // Both passes would miss if they ran on the same tick.
+        smc.failNext(.keyInfo, "Ftst", (KERN_SUCCESS, 0x84), times: 4)
+        smc.now = 2
+        controller.tick()
+        XCTAssertEqual(smc.values["Ftst"]?.bytes, [1])
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
+
+        smc.failure = { _, _ in nil }
+        smc.now = 4
+        controller.tick()
+        XCTAssertEqual(smc.values["Ftst"]?.bytes, [0])
+        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+        XCTAssertNil(controller.state().lastAutomaticRevertID)
+    }
+
+    func testSecondPassRecoversUnheldFansWithoutTouchingAHeldFanOrUnlock() throws {
+        let smc = SimulatedSMC(hasUnlock: true, fans: 2)
+        smc.values["F1Md"]?.bytes = [1]
+        smc.failNext(.keyInfo, "FNum", (KERN_SUCCESS, 0x84), times: 2)
+        let controller = smc.controller()
+        controller.start()
+        _ = try controller.setTarget(0, rpm: 1200)
+        smc.values["Ftst"]?.bytes = [1]
+        smc.writes.removeAll()
+
+        // A failed check of an unheld fan also retries without disturbing the held one.
+        var unlockChecks = 0
+        smc.failure = { command, key in
+            if key == "Ftst" { unlockChecks += 1 }
+            return command == .write && key == "F1Md" && smc.now == 2 ? (kIOReturnBusy, 0) : nil
+        }
+        smc.now = 2
+        controller.tick()
+        XCTAssertEqual(smc.values["F1Md"]?.bytes, [1])
+        XCTAssertEqual(controller.state().forcedTargets, [0: 1200])
+        smc.now = 4
+        controller.tick()
+        XCTAssertEqual(smc.values["F1Md"]?.bytes, [0])
+        XCTAssertEqual(smc.writes, ["F1Md=[0]"])
+        XCTAssertEqual(smc.values["Ftst"]?.bytes, [1])
+        XCTAssertEqual(unlockChecks, 0)
+        XCTAssertEqual(controller.state().forcedTargets, [0: 1200])
+        XCTAssertNil(controller.state().lastAutomaticRevertID)
+    }
+
     func testTransientMissingHotSensorCannotAllowBelowMaximumSpeed() {
         for answer in SimulatedSMC.notFoundAnswers {
             for command in [SimulatedSMC.Command.keyInfo, .read, .index] {
@@ -162,8 +215,12 @@ final class RecoveryTests: XCTestCase {
         controller.tick()
         controller.disconnected()
         XCTAssertEqual(smc.values["F0Md"]?.bytes, [0])
-        XCTAssertEqual(controller.tickInterval(clientConnected: false), 60)
-        XCTAssertEqual(controller.tickInterval(clientConnected: true), 2)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true), 2)
+        smc.now += 2
+        controller.tick()
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 60)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true), 2)
 
         smc.now += 3 * 60 * 60
         controller.tick()
@@ -190,7 +247,7 @@ final class RecoveryTests: XCTestCase {
         smc.failNext(.write, "F0Md", (kIOReturnNotReady, 0))
         controller.shutdown()
         XCTAssertFalse(controller.canExit)
-        XCTAssertEqual(controller.tickInterval(clientConnected: false), 2)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true, stopping: true), 2)
         smc.now += 2
         var temperatureReads = 0
         smc.failure = { command, key in
@@ -200,6 +257,7 @@ final class RecoveryTests: XCTestCase {
         controller.tick(stopping: true)
         XCTAssertTrue(controller.canExit)
         XCTAssertFalse(controller.canExitWhenIdle)
+        XCTAssertNil(controller.nextTickDelay(clientConnected: true, stopping: true))
         XCTAssertEqual(smc.values["F0Md"]?.bytes, [0])
         XCTAssertEqual(temperatureReads, 0)
     }
@@ -230,12 +288,30 @@ final class RecoveryTests: XCTestCase {
         controller.start()
         controller.tick()
         unlocked.values["Ftst"]?.bytes = [1]
-        glitch(unlocked, "Ftst", lookups: 2)
+        unlocked.readback = { key in key == "Ftst" ? [0] : nil }
         controller.disconnected()
+        XCTAssertEqual(unlocked.values["Ftst"]?.bytes, [1])
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 2)
+        unlocked.readback = { _ in nil }
         unlocked.now = 2
         controller.tick()
         XCTAssertEqual(unlocked.values["Ftst"]?.bytes, [0])
-        XCTAssertTrue(controller.canExit)
+        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+        XCTAssertNil(controller.state().lastAutomaticRevertID)
+    }
+
+    func testAcceptingAConnectionRefreshesTheDaemonTimer() throws {
+        // The controller tests cover the delay change. Keep the XPC call site covered
+        // without starting the privileged daemon or registering a Mach service.
+        let main = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/FanControlHelper/main.swift")
+        let source = try String(contentsOf: main, encoding: .utf8)
+        let listenerStart = try XCTUnwrap(source.range(of: "func listener("))
+        let listenerEnd = try XCTUnwrap(source.range(of: "private static func isConsoleUser"))
+        let listener = source[listenerStart.lowerBound..<listenerEnd.lowerBound]
+        XCTAssertNotNil(listener.range(of: #"connection\.resume\(\)\s+updateTimer\(\)"#,
+                                       options: .regularExpression))
     }
 
     func testFanlessMacStillLetsTheHelperExit() {
@@ -328,6 +404,7 @@ private final class SimulatedSMC: @unchecked Sendable {
     var writes: [String] = []
     var now: TimeInterval = 0
     var failure: (Command, String) -> Answer? = { _, _ in nil }
+    var readback: (String) -> [UInt8]? = { _ in nil }
     /// False for a write the firmware accepts without its readback changing.
     var stores: (String, [UInt8]) -> Bool = { _, _ in true }
     private var table: [String] = []
@@ -395,7 +472,7 @@ private final class SimulatedSMC: @unchecked Sendable {
                 output[28] = UInt8(bytes.count)
                 for (offset, byte) in type.utf8.reversed().enumerated() { output[32 + offset] = byte }
             case .read:
-                for (offset, byte) in bytes.enumerated() { output[48 + offset] = byte }
+                for (offset, byte) in (self.readback(key) ?? bytes).enumerated() { output[48 + offset] = byte }
             case .write:
                 let new = (0..<bytes.count).map { input[48 + $0] }
                 self.writes.append("\(key)=\(new)")

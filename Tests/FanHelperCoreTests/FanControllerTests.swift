@@ -54,28 +54,30 @@ final class FanControllerTests: XCTestCase {
         let smc = FakeHardware()
         let clock = FakeClock()
         let controller = FanController(hardware: smc, clock: { clock.now })
-        XCTAssertEqual(controller.tickInterval(clientConnected: true), 2)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true), 2)
 
         smc.failAuto = [0]
         controller.start()
-        XCTAssertEqual(controller.tickInterval(clientConnected: true), 2)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true), 2)
         smc.failAuto = []
         controller.tick()
-        XCTAssertEqual(controller.tickInterval(clientConnected: true), 30)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true), 2)
+        controller.tick()
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true), 30)
 
         _ = try controller.setTarget(0, rpm: 3200)
-        XCTAssertEqual(controller.tickInterval(clientConnected: true), 2)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true), 2)
         try controller.setAllAuto()
-        XCTAssertEqual(controller.tickInterval(clientConnected: true), 30)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true), 30)
 
         smc.hottest = FanSafetyLimits.thermalFailsafeCelsius
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 3200))
         XCTAssertTrue(controller.canExit)
-        XCTAssertEqual(controller.tickInterval(clientConnected: true), 2)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true), 2)
         smc.hottest = FanSafetyLimits.thermalResumeCelsius - 1
         clock.now = 2
         controller.tick()
-        XCTAssertEqual(controller.tickInterval(clientConnected: true), 30)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: true), 30)
     }
 
     func testTickAndStateShareRecentConfirmationUntilItExpires() throws {

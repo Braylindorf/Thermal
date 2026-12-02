@@ -48,7 +48,7 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
         queue.sync {
             controller.start()
             timer.setEventHandler { [weak self] in self?.tick() }
-            updateTimer(checkExitSoon: true)
+            updateTimer()
             timer.resume()
         }
     }
@@ -101,30 +101,24 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
             if !self.shuttingDown { self.controller.disconnected() }
             self.session = nil
             client.connection?.invalidate()
-            self.updateTimer(checkExitSoon: !self.shuttingDown && self.controller.canExitWhenIdle)
+            self.updateTimer(resetDeadline: !self.shuttingDown)
         }
     }
 
     private func tick() {
         if !shuttingDown, let session, !Self.isConsoleUser(session.uid) { session.end() }
         controller.tick(stopping: shuttingDown)
-        let readyToExit = shuttingDown ? controller.canExit : session == nil && controller.canExitWhenIdle
-        if readyToExit { exit(EXIT_SUCCESS) }
         updateTimer()
     }
 
-    private func updateTimer(checkExitSoon: Bool = false) {
+    private func updateTimer(resetDeadline: Bool = false) {
         dispatchPrecondition(condition: .onQueue(queue))
-        if checkExitSoon {
-            // Give startup and disconnect the same short grace period to exit.
-            tickInterval = nil
-            timer.schedule(deadline: .now() + 2, leeway: .milliseconds(100))
-            return
+        guard let interval = controller.nextTickDelay(clientConnected: session != nil, stopping: shuttingDown) else {
+            exit(EXIT_SUCCESS)
         }
-        let interval = controller.tickInterval(clientConnected: session != nil && !shuttingDown)
         // Keep the current deadline on routine requests so they cannot delay
         // watchdog or thermal checks.
-        guard interval != tickInterval else { return }
+        guard resetDeadline || interval != tickInterval else { return }
         tickInterval = interval
         let period = DispatchTimeInterval.seconds(interval)
         timer.schedule(deadline: .now() + period, repeating: period,
@@ -136,7 +130,6 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
             guard !self.shuttingDown else { return }
             self.shuttingDown = true
             self.controller.shutdown()
-            if self.controller.canExit { exit(EXIT_SUCCESS) }
             self.updateTimer()
         }
     }
