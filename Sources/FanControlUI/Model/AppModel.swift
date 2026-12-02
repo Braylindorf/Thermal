@@ -222,6 +222,7 @@ public final class AppModel {
     public private(set) var intent: [Int: FanMode] = [:] {
         didSet {
             guard intent != oldValue else { return }
+            targetsToResend = targetsToResend.filter { intent[$0] == oldValue[$0] }
             updateCurvesWithoutReading()
             let curves = newCurves.union(intent.keys.filter { intent[$0] != oldValue[$0] })
                 .filter { intent[$0]?.isSensorBased == true }
@@ -345,6 +346,8 @@ public final class AppModel {
     }
 
     @ObservationIgnored private var queue: [ControlOp] = []
+    /// Unsent targets dropped when the helper became unavailable. An older speed may still be held.
+    @ObservationIgnored private var targetsToResend: Set<Int> = []
     @ObservationIgnored private var drainTask: Task<Void, Never>?
     /// The write taken off the queue: waiting out the slider throttle, or with the helper.
     @ObservationIgnored private var currentOp: ControlOp?
@@ -550,7 +553,7 @@ public final class AppModel {
     /// from the helper will ever say it was applied. While an older write can still change that
     /// speed, it waits for the reading that follows the write.
     private func settleNewCurves() {
-        let settled = newCurves.subtracting(applyingFans).subtracting(unansweredFans).filter { index in
+        let settled = newCurves.subtracting(applyingFans).subtracting(unansweredFans).subtracting(targetsToResend).filter { index in
             guard let held = forcedTargets[index],
                   let curve = mode(for: index).sensorCurve,
                   let fan = latestFans.first(where: { $0.index == index }),
@@ -1084,7 +1087,8 @@ public final class AppModel {
         helperStatus = status
         helperState = nil
         pendingPreset = nil
-        // Speeds have nowhere to go. Once the helper is back, the ones it lacks are sent.
+        // Send the newest choice once the helper is back, even if it still holds an older speed.
+        for case .target(let fan, _, _) in queue { targetsToResend.insert(fan) }
         queue.removeAll { if case .target = $0 { return true } else { return false } }
         syncApplyingFans()
         // What an unreachable helper last held is still remembered: if it comes back without it,
@@ -1220,8 +1224,9 @@ public final class AppModel {
         // The answer that says the recovery is over brings this back here. What the user has just
         // chosen is tried all the same, because it may be over by now.
         for fan in latestFans where !failedFans.contains(fan.index) {
+            let needsTarget = forcedTargets[fan.index] == nil || targetsToResend.contains(fan.index)
             guard chosen.contains(fan.index)
-                    || (!isRecovering && forcedTargets[fan.index] == nil && !applyingFans.contains(fan.index)),
+                    || (!isRecovering && needsTarget && !applyingFans.contains(fan.index)),
                   let rpm = mode(for: fan.index).customRPM.flatMap({ fan.clampedRPM(Double($0)) }) else { continue }
             enqueue(.target(fan: fan.index, rpm: rpm, throttled: false))
         }
@@ -1261,7 +1266,8 @@ public final class AppModel {
                   case .sensorBased(let curve) = mode(for: fan.index),
                   let reading = temperature(for: curve.sensor, in: latestTemperatures),
                   let desired = curve.targetRPM(forCelsius: reading.celsius, fan: fan) else { continue }
-            if edited != nil || curve.shouldUpdate(currentTarget: forcedTargets[fan.index], newTarget: desired, fan: fan) {
+            let resending = !isRecovering && targetsToResend.contains(fan.index) && !applyingFans.contains(fan.index)
+            if edited != nil || resending || curve.shouldUpdate(currentTarget: forcedTargets[fan.index], newTarget: desired, fan: fan) {
                 enqueue(.target(fan: fan.index, rpm: desired, throttled: throttled))
             }
         }
@@ -1275,6 +1281,7 @@ public final class AppModel {
         choiceRevision += 1
         for fan in fans {
             latestChoiceByFan[fan] = choiceRevision
+            targetsToResend.remove(fan)
             queue.removeAll { if case .target(fan, _, _) = $0 { return true } else { return false } }
         }
         syncApplyingFans()
@@ -1562,6 +1569,7 @@ public final class AppModel {
         guard !isRemovingHelper else { return }
         isRemovingHelper = true
         queue.removeAll()
+        targetsToResend = []
         syncApplyingFans()
         await drainTask?.value
         await helperRefreshTask?.value
@@ -1611,6 +1619,7 @@ public final class AppModel {
         isAsleep = true
         stopPolling()
         queue.removeAll()
+        targetsToResend = []
         syncApplyingFans()
         if let sleepHandBack { return sleepHandBack }
 
@@ -1667,6 +1676,7 @@ public final class AppModel {
         isQuitting = true
         stopPolling()
         queue.removeAll()
+        targetsToResend = []
         syncApplyingFans()
         await drainTask?.value
         if controlAvailable {
@@ -1685,6 +1695,7 @@ public final class AppModel {
         case .auto(let fan), .target(let fan, _, _):
             queue.removeAll { $0.fan == fan } // the newest request for a fan wins
         }
+        if case .target(let fan, _, _) = op { targetsToResend.remove(fan) }
         queue.append(op)
         syncApplyingFans()
         if drainTask == nil {
@@ -1705,13 +1716,21 @@ public final class AppModel {
                     startOwedRefresh() // nothing is with the helper while this waits
                     await config.sleeper(wait)
                     // A newer choice or request for this fan arrived while waiting: it supersedes this one.
-                    if latestChoiceByFan[fan] != choice || queue.contains(where: { $0.fan == fan || $0 == .allAuto }) { continue }
+                    if latestChoiceByFan[fan] != choice || targetsToResend.contains(fan)
+                        || queue.contains(where: { $0.fan == fan || $0 == .allAuto }) { continue }
                 }
             }
             // The user's wish for this fan was withdrawn while the write waited its turn (the
             // helper took control back, or the fan went to Auto): never send a stale speed.
             guard currentOp == op, power == powerGeneration, !isAsleep, !isQuitting, !isRemovingHelper else { continue }
-            if case .target(let fan, _, _) = op, !wantsSpeed(for: fan) || lacksReadings(fan) { continue }
+            if case .target(let fan, _, _) = op {
+                guard wantsSpeed(for: fan) else { continue }
+                guard controlAvailable else {
+                    targetsToResend.insert(fan)
+                    continue
+                }
+                guard !lacksReadings(fan) else { continue }
+            }
             let revision = choiceRevision
             inFlight = op
             let applied = await execute(op, choicesBefore: revision)
@@ -1804,7 +1823,10 @@ public final class AppModel {
                     return false
                 // A newer choice made meanwhile hasn't been tried yet, so it hasn't failed.
                 default:
-                    if intent[fan]?.isCustom == true, latestChoiceByFan[fan, default: 0] <= revision { failedFans.insert(fan) }
+                    if intent[fan]?.isCustom == true, latestChoiceByFan[fan, default: 0] <= revision {
+                        targetsToResend.remove(fan)
+                        failedFans.insert(fan)
+                    }
                 }
             case .auto(let fan): failedHandBacks.insert(fan)
             case .allAuto: failedHandBacks.formUnion(forcedTargets.keys)
