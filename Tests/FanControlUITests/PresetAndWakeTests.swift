@@ -161,6 +161,51 @@ final class SavedPresetInEffectTests: XCTestCase {
         XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
     }
 
+    /// Nor is it for a curve that has no reading, and so leaves its fan to macOS.
+    func testACurvePresetWithoutAReadingIsNotActiveWhileItsFanIsBeingRecovered() async {
+        let modes: [Int: FanMode] = [0: .sensorBased(SensorCurve(sensor: .group(.storage)))]
+        let preset = SavedPreset(name: "Storage", modes: modes)
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(savedPresets: [preset]), intent: modes)
+        let h = Harness(store: store)
+        h.control.recovering = true
+        h.fans.fans[0] = FanReading(index: 0, name: "Left Fan", currentRPM: 3200, minRPM: 1200, maxRPM: 5779,
+                                    targetRPM: 3200, isForced: true)
+        await h.start()
+        XCTAssertEqual(h.model.curvesWithoutReading, [0])
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .manual)
+        XCTAssertNil(h.model.activeSavedPresetID)
+
+        h.control.recovering = false
+        h.fans.fans = FakeFans.standard
+        await h.poll()
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .curveWithoutReading)
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+    }
+
+    /// The fan isn't held yet, but it is about to be.
+    func testAPresetThatLeavesAFanToMacOSIsNotActiveWhileAnOlderSpeedForItIsOnItsWay() async {
+        for mode in [FanMode.auto, .sensorBased(SensorCurve(sensor: .group(.storage)))] {
+            let preset = SavedPreset(name: "Right", modes: [0: mode, 1: .custom(rpm: 3000)])
+            let store = InMemoryPreferenceStore()
+            seed(store, settings: AppSettings(readout: .temperature, savedPresets: [preset]), intent: [1: .custom(rpm: 3000)])
+            let h = Harness(store: store)
+            await h.start()
+            let old = Gate()
+            h.control.writeGate = old
+            h.model.setCustomSpeed(4000, for: 0, isFinal: true)
+            await waitUntil { old.waiting == 1 }
+            h.model.applySavedPreset(preset)
+            XCTAssertEqual(h.model.forcedTargets, [1: 3000])
+            XCTAssertEqual(h.model.status(for: h.model.fans[0]), .applying(custom: mode.isCustom))
+            XCTAssertNil(h.model.activeSavedPresetID)
+            old.open()
+            await h.settle()
+            XCTAssertEqual(h.control.forced, [1: 3000])
+            XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        }
+    }
+
     /// The readings can say Auto before the helper has confirmed it.
     func testTheHelperIsKeptUntilItHasConfirmedItsRecovery() async {
         let h = Harness()

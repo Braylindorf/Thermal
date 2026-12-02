@@ -146,6 +146,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var _installed: Bool
     private var _forced: [Int: Int] = [:]
     private var _failsafe = false
+    private var _recovering = false
     private var _revert: AutomaticRevert?
     private var _statusOverride: HelperStatus?
     private var _installError: FanControlError?
@@ -172,6 +173,8 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     var installed: Bool { get { locked { _installed } } set { locked { _installed = newValue } } }
     var forced: [Int: Int] { get { locked { _forced } } set { locked { _forced = newValue } } }
     var failsafe: Bool { get { locked { _failsafe } } set { locked { _failsafe = newValue } } }
+    /// Still returning the fans to Auto, as after a crash. It takes no speed until that is over.
+    var recovering: Bool { get { locked { _recovering } } set { locked { _recovering = newValue } } }
     var statusOverride: HelperStatus? { get { locked { _statusOverride } } set { locked { _statusOverride = newValue } } }
     var installError: FanControlError? { get { locked { _installError } } set { locked { _installError = newValue } } }
     var targetError: FanControlError? { get { locked { _targetError } } set { locked { _targetError = newValue } } }
@@ -202,7 +205,8 @@ final class FakeControl: FanControlService, @unchecked Sendable {
     private var currentState: HelperState {
         locked {
             HelperState(helperVersion: "1.0.0", protocolVersion: 1, forcedTargets: _forced,
-                        thermalFailsafeActive: _failsafe, hottestCelsius: 70, lastAutomaticRevert: _revert)
+                        thermalFailsafeActive: _failsafe, hottestCelsius: 70, lastAutomaticRevert: _revert,
+                        automaticRecoveryPending: _recovering)
         }
     }
 
@@ -260,6 +264,7 @@ final class FakeControl: FanControlService, @unchecked Sendable {
         }
         if let error { throw error }
         guard installed else { throw FanControlError.helperUnreachable("Not answering.") }
+        if recovering { throw FanControlError.recoveryPending }
         let range = ranges[fanIndex] ?? (0, 10_000)
         // Like the real helper: whole speeds inside the rated range only.
         guard let whole = FanSafetyLimits.wholeRPMRange(min: range.0, max: range.1) else { throw FanControlError.rejected("Bad range") }

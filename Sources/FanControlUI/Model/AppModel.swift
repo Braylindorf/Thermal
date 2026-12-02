@@ -465,12 +465,14 @@ public final class AppModel {
     /// effect between two speeds. One with no reading to work a speed out from leaves the fan on Auto.
     private func isInEffect(_ fan: FanReading) -> Bool {
         let held = forcedTargets[fan.index]
+        // Not held isn't yet on Auto: the helper may still be returning it, or an older speed be on its way.
+        let isOnAuto = held == nil && !isRecoveringFan(fan) && !isApplying(fan.index)
         switch mode(for: fan.index) {
-        case .auto: return held == nil && !isRecoveringFan(fan)
+        case .auto: return isOnAuto
         case .custom(let rpm): return held != nil && held == fan.clampedRPM(Double(rpm))
         case .sensorBased:
             guard !failedFans.contains(fan.index) else { return false }
-            return held == nil ? curvesWithoutReading.contains(fan.index) : !newCurves.contains(fan.index)
+            return held == nil ? isOnAuto && curvesWithoutReading.contains(fan.index) : !newCurves.contains(fan.index)
         }
     }
 
