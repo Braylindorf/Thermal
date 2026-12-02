@@ -645,14 +645,14 @@ final class FakeHardware: FanHardware {
         return targets[index]
     }
 
-    func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws {
+    func hold(_ index: Int, rpm: Int, checkSafety: (Int?) throws -> Void) throws {
         try beforeHold?()
-        try checkSafety()
+        try checkSafety(nil)
         targets[index] = rpm
         events.append("hold \(index) \(rpm)")
         if let afterHold {
             unlocked = true
-            try afterHold(index, checkSafety)
+            try afterHold(index) { try checkSafety(nil) }
         }
     }
 

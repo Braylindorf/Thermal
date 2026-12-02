@@ -59,12 +59,9 @@ package final class SMCFanHardware {
         return rpm
     }
 
-    package func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws {
+    package func hold(_ index: Int, rpm: Int, checkSafety: (Int?) throws -> Void) throws {
         try validateIndex(index)
-        let range = try ratedRange(index)
-        guard FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max)?.contains(rpm) == true else {
-            throw FanControlError.rejected("Fan \(index + 1)'s rated range changed or is unusable.")
-        }
+        let ratedMaximum = try validatedMaximum(index, rpm: rpm)
 
         let mode = try mode(index)
         let targetKey = "F\(index)Tg"
@@ -72,19 +69,16 @@ package final class SMCFanHardware {
               let bytes = Self.encode(rpm, for: target) else {
             throw FanControlError.hardwareUnavailable("Missing or unsupported SMC target register \(targetKey).")
         }
-        try checkSafety()
+        try checkSafety(ratedMaximum)
         manualRequested.insert(index)
         if mode.bytes[0] != 1 {
-            try enterManual(mode, index: index, checkSafety: checkSafety)
+            try enterManual(mode, index: index) { try checkSafety(ratedMaximum) }
         }
 
-        try checkSafety()
         // Check again after an unlock delay. Encode once, and never send a
         // target outside the latest bounds even if firmware changed them.
-        let latest = try ratedRange(index)
-        guard FanSafetyLimits.wholeRPMRange(min: latest.min, max: latest.max)?.contains(rpm) == true else {
-            throw FanControlError.rejected("Fan \(index + 1)'s rated range changed or is unusable.")
-        }
+        let latestMaximum = try validatedMaximum(index, rpm: rpm)
+        try checkSafety(latestMaximum)
         do {
             try writeRegister(target, bytes)
         } catch SMCIOError.firmware(0x87) {
@@ -92,11 +86,22 @@ package final class SMCFanHardware {
             // target. Only the readback below can establish success.
         }
         for attempt in 0...10 {
-            try checkSafety()
-            if let actual = try manualTarget(index), abs(actual - rpm) <= 1 { return }
+            try checkSafety(latestMaximum)
+            if let actual = try manualTarget(index), abs(actual - rpm) <= 1 {
+                try checkSafety(nil)
+                return
+            }
             if attempt < 10 { pause(0.05) }
         }
         throw FanControlError.rejected("The SMC did not confirm fan \(index + 1)'s manual target.")
+    }
+
+    private func validatedMaximum(_ index: Int, rpm: Int) throws -> Int {
+        let range = try (try? ratedRange(index)) ?? ratedRange(index)
+        guard let rated = FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max), rated.contains(rpm) else {
+            throw FanControlError.rejected("Fan \(index + 1)'s rated range changed or is unusable.")
+        }
+        return rated.upperBound
     }
 
     package func setAuto(_ index: Int) throws -> Bool {

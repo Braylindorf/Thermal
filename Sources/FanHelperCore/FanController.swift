@@ -7,7 +7,8 @@ package protocol FanHardware: AnyObject {
     func count() throws -> Int
     func ratedRange(_ index: Int) throws -> (min: Double, max: Double)
     func manualTarget(_ index: Int) throws -> Int?
-    func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws
+    /// Supplies the validated maximum during the write, and nil to refresh it at confirmation.
+    func hold(_ index: Int, rpm: Int, checkSafety: (Int?) throws -> Void) throws
     func setAuto(_ index: Int) throws -> Bool
     func clearUnlock() throws -> Bool
     func temperatureScan(including needed: Set<String>, countingMisses: Bool)
@@ -165,11 +166,18 @@ package final class FanController {
         targetConfirmation = nil
         targets[index] = applied
         do {
-            try hardware.hold(index, rpm: applied) {
+            try hardware.hold(index, rpm: applied) { maximum in
                 guard !cancelled() else { throw HoldStopped.clientEndedRequest }
-                if let reason = self.checkTemperature(fresh: false, revertOnTrip: false), belowMaximum {
+                let reason = self.checkTemperature(fresh: false, revertOnTrip: false)
+                guard reason != nil || self.lastRevert?.refuses(seenID: lastSeenRevertID, atRatedMaximum: false) == true
+                else { return }
+                // A single missed confirmation read should not take away Full Blast.
+                let latest = maximum ?? self.ratedMaximum(index) ?? self.ratedMaximum(index)
+                let atRatedMaximum = applied == latest
+                if let reason, !atRatedMaximum {
                     throw HoldStopped.tooHot(reason)
                 }
+                try requireSeen(atRatedMaximum: atRatedMaximum)
             }
             return applied
         } catch HoldStopped.clientEndedRequest {
@@ -179,7 +187,18 @@ package final class FanController {
             if let revert = automaticRevert(.thermal, reason, duringTargetWrite: true, unconfirmedFan: unconfirmedFan) {
                 throw FanControlError.revertNotSeen(revert)
             }
+            try requireSeen(atRatedMaximum: false)
             throw FanControlError.rejected(reason)
+        } catch FanControlError.revertNotSeen(let revert) {
+            // The range changed after the request passed the acknowledgment check.
+            // Hand back any manual mode this attempt entered on this fan.
+            do {
+                try setAuto(index)
+            } catch {
+                try requireSeen(atRatedMaximum: false)
+                throw error
+            }
+            throw FanControlError.revertNotSeen(revert)
         } catch {
             if let revert = automaticRevert(.hardware, "Manual control stopped: \(error.localizedDescription)",
                                             duringTargetWrite: true, unconfirmedFan: unconfirmedFan) {
@@ -291,11 +310,12 @@ package final class FanController {
     /// True when any fan this helper holds is set below that fan's rated maximum.
     /// Unreadable ranges count as below maximum, so the failsafe errs towards macOS.
     private var holdsFanBelowMaximum: Bool {
-        targets.contains { index, rpm in
-            guard let range = try? hardware.ratedRange(index),
-                  let rated = FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max) else { return true }
-            return rpm < rated.upperBound
-        }
+        targets.contains { index, rpm in ratedMaximum(index).map { rpm < $0 } ?? true }
+    }
+
+    private func ratedMaximum(_ index: Int) -> Int? {
+        guard let range = try? hardware.ratedRange(index) else { return nil }
+        return FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max)?.upperBound
     }
 
     private func confirmedTargets(fresh: Bool = false) -> [Int: Int] {

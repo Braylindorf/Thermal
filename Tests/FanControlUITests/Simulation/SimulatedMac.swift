@@ -93,8 +93,8 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
 
     func manualTarget(_ index: Int) throws -> Int? { fans[index].target.map { $0 + fans[index].readbackOffset } }
 
-    func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws {
-        try checkSafety()
+    func hold(_ index: Int, rpm: Int, checkSafety: (Int?) throws -> Void) throws {
+        try checkSafety(nil)
         if chance(faults.failsHolds) { throw fail("The fan did not enter manual mode.") }
         if fans[index].target == nil { isUnlocked = true }
         if chance(faults.eventsDuringHolds) {
@@ -103,7 +103,7 @@ final class SimulatedHardware: FanHardware, FanMonitoring, TemperatureMonitoring
             time.spend(duration)
             duringHold()
         }
-        try checkSafety()
+        try checkSafety(nil)
         fans[index].target = rpm
         let reported = Double(rpm + Int.random(in: -1...1, using: &random))
         let range = fans[index].range

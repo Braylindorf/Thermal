@@ -200,7 +200,7 @@ final class SMCKitTests: XCTestCase {
         let smc = FakeSMC()
         smc.addFan(0, modeKey: "F0md", mode: 0)
         let hardware = smc.hardware()
-        try hardware.hold(0, rpm: 3250, checkSafety: {})
+        try hardware.hold(0, rpm: 3250, checkSafety: { _ in })
         XCTAssertEqual(try hardware.manualTarget(0), 3250)
         XCTAssertTrue(try hardware.setAuto(0))
         XCTAssertFalse(try hardware.clearUnlock())
@@ -218,7 +218,7 @@ final class SMCKitTests: XCTestCase {
             }
         }
         let hardware = smc.hardware()
-        try hardware.hold(0, rpm: 4000, checkSafety: {})
+        try hardware.hold(0, rpm: 4000, checkSafety: { _ in })
         XCTAssertTrue(try hardware.setAuto(0))
         XCTAssertTrue(try hardware.clearUnlock())
         XCTAssertFalse(try hardware.clearUnlock())
@@ -231,13 +231,13 @@ final class SMCKitTests: XCTestCase {
         smc.addFan(0, modeKey: "F0Md", mode: 0)
         let hardware = smc.hardware()
         let mode = smc.values.removeValue(forKey: "F0Md")
-        XCTAssertThrowsError(try hardware.hold(0, rpm: 3000, checkSafety: {}))
+        XCTAssertThrowsError(try hardware.hold(0, rpm: 3000, checkSafety: { _ in }))
         smc.values["F0Md"] = mode
         smc.values["F0Tg"] = byte("F0Tg", 0)
-        XCTAssertThrowsError(try hardware.hold(0, rpm: 3000, checkSafety: {}))
+        XCTAssertThrowsError(try hardware.hold(0, rpm: 3000, checkSafety: { _ in }))
         smc.values["F0Tg"] = float("F0Tg", 2000)
         smc.beforeWrite = { _, _ in throw SMCIOError.firmware(0x82) }
-        XCTAssertThrowsError(try hardware.hold(0, rpm: 3000, checkSafety: {})) {
+        XCTAssertThrowsError(try hardware.hold(0, rpm: 3000, checkSafety: { _ in })) {
             XCTAssertTrue($0.localizedDescription.contains("no Ftst"))
         }
         XCTAssertEqual(smc.events, ["F0Md=1"])
@@ -249,7 +249,7 @@ final class SMCKitTests: XCTestCase {
         smc.beforeWrite = { [weak smc] key, _ in
             if key == "F0Md" { smc?.values["F0Mx"] = float("F0Mx", 2000) }
         }
-        XCTAssertThrowsError(try smc.hardware().hold(0, rpm: 6000, checkSafety: {}))
+        XCTAssertThrowsError(try smc.hardware().hold(0, rpm: 6000, checkSafety: { _ in }))
         XCTAssertEqual(smc.events, ["F0Md=1"])
     }
 
@@ -263,11 +263,11 @@ final class SMCKitTests: XCTestCase {
             }
         }
         let hardware = smc.hardware()
-        try hardware.hold(0, rpm: 3250, checkSafety: {})
+        try hardware.hold(0, rpm: 3250, checkSafety: { _ in })
         smc.beforeWrite = { key, _ in
             if key == "F0Tg" { throw SMCIOError.firmware(0x87) }
         }
-        XCTAssertThrowsError(try hardware.hold(0, rpm: 3500, checkSafety: {}))
+        XCTAssertThrowsError(try hardware.hold(0, rpm: 3500, checkSafety: { _ in }))
     }
 
     func testTemperatureScanPrefiltersByTypeAndIgnoresImplausibleSentinels() {
@@ -308,7 +308,7 @@ final class SMCKitTests: XCTestCase {
             let smc = FakeSMC()
             smc.addFan(0, modeKey: "F0Md", mode: mode)
             let hardware = smc.hardware()
-            try hardware.hold(0, rpm: 3200, checkSafety: {})
+            try hardware.hold(0, rpm: 3200, checkSafety: { _ in })
             smc.values["F0Md"] = nil
             XCTAssertThrowsError(try hardware.setAuto(0))
             smc.values["F0Md"] = byte("F0Md", 1)
@@ -390,12 +390,12 @@ final class SMCKitTests: XCTestCase {
         smc.addFan(9, modeKey: "F9Md", mode: 1)
         let hardware = smc.hardware()
         smc.unreadableValues = ["FNum"]
-        XCTAssertThrowsError(try hardware.hold(9, rpm: 3200, checkSafety: {}))
+        XCTAssertThrowsError(try hardware.hold(9, rpm: 3200, checkSafety: { _ in }))
         XCTAssertTrue(try hardware.setAuto(9))
 
         smc.unreadableValues = []
         smc.values["FNum"] = byte("FNum", 0)
-        XCTAssertThrowsError(try hardware.hold(0, rpm: 3200, checkSafety: {}))
+        XCTAssertThrowsError(try hardware.hold(0, rpm: 3200, checkSafety: { _ in }))
         XCTAssertTrue(try hardware.setAuto(0))
 
         smc.reads.removeAll()
@@ -528,7 +528,7 @@ final class SMCKitTests: XCTestCase {
             }
         }
         let hardware = smc.hardware()
-        try hardware.hold(0, rpm: 3600, checkSafety: {})
+        try hardware.hold(0, rpm: 3600, checkSafety: { _ in })
         XCTAssertEqual(try hardware.manualTarget(0), 3600)
         XCTAssertEqual(smc.events, ["F0Md=1", "Ftst=1", "F0Md=1", "F0Tg=3600"])
     }
@@ -546,7 +546,7 @@ final class SMCKitTests: XCTestCase {
             }
         }
         let hardware = smc.hardware()
-        try hardware.hold(0, rpm: 2400, checkSafety: {})
+        try hardware.hold(0, rpm: 2400, checkSafety: { _ in })
         XCTAssertEqual(try hardware.manualTarget(0), 2400)
         XCTAssertEqual(smc.events, ["F0Md=1", "F0Tg=2400"])
     }
@@ -561,7 +561,7 @@ final class SMCKitTests: XCTestCase {
             }
         }
         let hardware = smc.hardware()
-        try hardware.hold(0, rpm: 3250, checkSafety: {})
+        try hardware.hold(0, rpm: 3250, checkSafety: { _ in })
         XCTAssertEqual(try hardware.manualTarget(0), 3250)
     }
 
