@@ -35,7 +35,7 @@ let package = Package(
         .testTarget(name: "FanControlCoreTests", dependencies: ["FanControlCore"]),
         .testTarget(name: "SMCKitTests", dependencies: ["FanControlCore", "SMCKit"]),
         .testTarget(name: "FanHelperCoreTests", dependencies: ["FanControlCore", "SMCKit", "FanHelperCore"]),
-        .testTarget(name: "HelperClientTests", dependencies: ["FanControlCore", "HelperClient"]),
+        .testTarget(name: "HelperClientTests", dependencies: ["FanControlCore", "FanControlHelper", "HelperClient"]),
         .testTarget(name: "TemperatureKitTests", dependencies: ["FanControlCore", "TemperatureKit"]),
         .testTarget(name: "FanControlUITests", dependencies: ["FanControlCore", "FanControlUI"]),
     ],

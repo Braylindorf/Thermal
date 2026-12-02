@@ -229,8 +229,8 @@ private func selfTest(controller: FanController, reader: any SMCReading, stop: S
 
 private func run() throws {
     let arguments = Array(CommandLine.arguments.dropFirst())
-    guard arguments.isEmpty || arguments == ["--check"] || arguments == ["--selftest"] else {
-        throw FanControlError.rejected("Usage: FanControlHelper [--check | --selftest]")
+    guard arguments.isEmpty || [["--check"], ["--probe"], ["--selftest"]].contains(arguments) else {
+        throw FanControlError.rejected("Usage: FanControlHelper [--check | --probe | --selftest]")
     }
     if arguments == ["--check"] {
         // The installer runs this on a new helper before it replaces the old one. It only
@@ -239,6 +239,7 @@ private func run() throws {
         print("\(FanControlIdentifiers.helperVersion) \(FanControlIdentifiers.helperProtocolVersion)")
         return
     }
+    if arguments == ["--probe"] { return try HelperProbe.run() }
     guard geteuid() == 0 else { throw FanControlError.rejected("FanControlHelper requires root.") }
 
     let stop = StopFlag()
