@@ -383,6 +383,7 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
     private(set) var lastRefusal: [Int: Int] = [:]
     /// The choices it did that for, and when, until there is reason to think the answer is different now.
     private var settledRefusals: [Int: (choice: Int, time: TimeInterval)] = [:]
+    private var retryReasons = 0
     private var lastHeld: Set<Int> = []
     private var recentSpeeds: [TimeInterval] = []
     /// The last speed for each fan that reached the helper, and when the user had chosen it.
@@ -401,7 +402,10 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
     func noteChoice(_ fan: Int) { choices[fan] = (mac.time.newID(), appTime) }
 
     /// The helper was replaced, lost contact or lost a hold, or the Mac has slept.
-    func expectAnotherTry() { settledRefusals = [:] }
+    func expectAnotherTry() {
+        settledRefusals = [:]
+        retryReasons += 1
+    }
 
     private func checkRefusal(_ fan: Int, _ rpm: Int, chosen: Int) {
         guard let refusal = settledRefusals[fan], refusal.choice == chosen, appTime - refusal.time > 5 else { return }
@@ -548,12 +552,14 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
         recentSpeeds = recentSpeeds.filter { mac.time.awake - $0 < 10 } + [mac.time.awake]
         if recentSpeeds.count > 100 { mac.violation("\(recentSpeeds.count) speeds sent within 10 s") }
         if isSettled { checkRefusal(fanIndex, rpm, chosen: choice.moment) }
+        let reasonsBefore = retryReasons
         do {
             return try await send(fanIndex, rpm, lastSeenRevertID: lastSeenRevertID, choice: choice, sent: sent, isSettled: isSettled)
         } catch FanControlError.rejected(let reason) {
             // A queued write can follow the first refusal. Further refusals for the same
-            // choice must not give periodic retries a fresh grace period.
-            if isSettled, choices[fanIndex]?.moment ?? 0 == choice.moment,
+            // choice must not give periodic retries a fresh grace period. One that arrives only after
+            // a reason to try again, such as a sleep, is about the try before it.
+            if isSettled, retryReasons == reasonsBefore, choices[fanIndex]?.moment ?? 0 == choice.moment,
                settledRefusals[fanIndex]?.choice != choice.moment {
                 settledRefusals[fanIndex] = (choice.moment, appTime)
             }
