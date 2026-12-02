@@ -204,6 +204,40 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(temperatureReads, 0)
     }
 
+    func testAGlitchOutlastingTheRetryIsCaughtBeforeTheHelperExits() throws {
+        func glitch(_ smc: SimulatedSMC, _ key: String, lookups: Int) {
+            var left = lookups
+            smc.failure = { command, name in
+                guard left > 0, command == .keyInfo || command == .read, name == key else { return nil }
+                left -= 1
+                return (KERN_SUCCESS, 0x84)
+            }
+        }
+        // At startup, with the second fan left manual by a crash.
+        let leftover = SimulatedSMC(hasUnlock: false, fans: 2)
+        leftover.values["F1Md"]?.bytes = [1]
+        glitch(leftover, "FNum", lookups: 2)
+        var controller = leftover.controller()
+        controller.start()
+        leftover.now = 2
+        controller.tick()
+        XCTAssertEqual(leftover.values["F1Md"]?.bytes, [0])
+        XCTAssertTrue(controller.canExit)
+
+        // After a disconnect, with fan test mode still on.
+        let unlocked = SimulatedSMC(hasUnlock: true)
+        controller = unlocked.controller()
+        controller.start()
+        controller.tick()
+        unlocked.values["Ftst"]?.bytes = [1]
+        glitch(unlocked, "Ftst", lookups: 2)
+        controller.disconnected()
+        unlocked.now = 2
+        controller.tick()
+        XCTAssertEqual(unlocked.values["Ftst"]?.bytes, [0])
+        XCTAssertTrue(controller.canExit)
+    }
+
     func testFanlessMacStillLetsTheHelperExit() {
         let smc = SimulatedSMC(hasUnlock: false)
         for key in ["FNum", "F0Md", "F0Mn", "F0Mx", "F0Tg"] { smc.values[key] = nil }

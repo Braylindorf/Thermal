@@ -23,6 +23,9 @@ package final class FanController {
     private var targets: [Int: Int] = [:]
     private var targetConfirmation: (checkedAt: TimeInterval, targets: [Int: Int])?
     private var cleanupPending = true
+    /// The daemon waits a moment before exiting after startup or a disconnect. Recovery runs
+    /// once more then, so a glitch that made the first pass see nothing to do has had time to pass.
+    private var secondPassOwed = false
     private var lastCall: TimeInterval = 0
     private var lastThermalCheck = -Double.infinity
     private var hottest: (key: String, celsius: Double)?
@@ -57,15 +60,26 @@ package final class FanController {
     // Housekeeping reverts are logged but not reported to the app as the helper's own
     // decision: a leftover from a previous run, the app's own connection closing, or the
     // helper being stopped are not safety events, and the app may re-apply after them.
-    package func start() { automaticRevert("Startup returned leftover fan control to macOS.", reportToClient: false) }
+    package func start() {
+        automaticRevert("Startup returned leftover fan control to macOS.", reportToClient: false)
+        secondPassOwed = true
+    }
 
-    package func disconnected() { automaticRevert("Client disconnected.", reportToClient: false) }
+    package func disconnected() {
+        automaticRevert("Client disconnected.", reportToClient: false)
+        secondPassOwed = true
+    }
 
     package func shutdown() { automaticRevert("Helper shutting down.", reportToClient: false) }
 
     package func tick(stopping: Bool = false) {
         if cleanupPending { completePendingCleanup() }
         guard !stopping else { return }
+        // Not while a new client holds a fan: its own disconnect owes another pass.
+        if secondPassOwed && !cleanupPending && targets.isEmpty {
+            secondPassOwed = false
+            automaticRevert("Second check returned leftover fan control to macOS.", reportToClient: false)
+        }
         expireLease()
         if !targets.isEmpty || thermalFailsafe {
             _ = checkTemperature(fresh: false)
