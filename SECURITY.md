@@ -11,7 +11,7 @@ Thermal separates unprivileged reading from privileged fan control:
   - Clamps every requested RPM to the hardware-rated `F<n>Mn...F<n>Mx` range read fresh from the SMC.
   - Returns all fans to macOS automatic control on client disconnect, quit, crash, 30-second heartbeat timeout, or helper shutdown.
   - Enforces a 102 °C thermal failsafe (resuming below 85 °C) against plausible SMC temperature sensors; Full Blast is never overridden.
-  - Exits automatically when all fans are on Auto and no client session is open.
+  - Exits automatically when all fans are on Auto, no client session is open and nothing is left to watch.
 
 ### Ad-Hoc Signing Note
 

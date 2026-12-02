@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>A lightweight, native macOS menu bar fan controller and thermal monitor for Apple Silicon.</strong><br>
-  Zero third-party dependencies · Zero network calls · Native Control Center Liquid Glass UI · ~3.8 MB
+  Zero third-party dependencies · Zero network calls · Native Control Center Liquid Glass UI · ~4 MB
 </p>
 
 ---
@@ -16,10 +16,10 @@
 ## Features
 
 - **One-tap presets:** **Silent** (every fan at its rated minimum), **Auto** (macOS in control), and **Full Blast** (every fan at its rated maximum), plus up to **4 custom saved presets**.
-- **Per-fan control:** Switch each fan between **Auto**, **Fixed** (constant RPM slider bounded to that fan's rated range), or **Curve** (linear temperature-to-RPM ramp with hysteresis tied to CPU, GPU, Storage, Battery, Hottest, or any individual sensor).
+- **Per-fan control:** Switch each fan between **Auto**, **Fixed** (constant RPM slider bounded to that fan's rated range), or **Curve** (linear temperature-to-RPM ramp with hysteresis tied to CPU, GPU, Storage, Battery, Hottest, or any named sensor).
 - **Linked fans:** On multi-fan Macs, toggle **Link all fans** to scale asymmetric fans proportionally or sync curves with one control.
 - **Temperatures at a glance:** Headline CPU, GPU, Storage, and Battery readings plus the full grouped sensor list on demand, with automatic **passively cooled Mac** support (MacBook Airs run cleanly as a temperature monitor with zero helper prompts).
-- **Zero-overhead idle:** No Dock icon, optional Launch at login, customizable menu bar readout (icon, chosen temperature sensor, fan speed, or both), and the root helper exits automatically (`0 MB RAM`, `0% CPU`) whenever fans are on Auto.
+- **Zero-overhead idle:** No Dock icon, optional Launch at login, customizable menu bar readout (icon, chosen temperature sensor, fan speed, or both), and the root helper exits (`0 MB RAM`, `0% CPU`) shortly after you close the panel with every fan on Auto and nothing left to watch.
 
 ---
 
@@ -72,7 +72,7 @@ Thermal supports the Apple Silicon SMC protocol across M1–M5 (including `Ftst`
 | MacBook Pro 14"/16" (M1 Pro) | 2 fans | **Verified on hardware** |
 | MacBook Air (M1–M5) | 0 fans (passively cooled) | Supported (temperature-only mode) — seeking confirmation |
 | MacBook Pro 13"/14" (M1–M5 base) | 1 fan | Supported — seeking confirmation |
-| MacBook Pro 14"/16" (M2/M3/M4/M5 Pro/Max) | 2 fans | Supported (`Ftst` unlock) — seeking confirmation |
+| MacBook Pro 14"/16" (M2/M3/M4/M5 Pro/Max) | 2 fans | Supported (`Ftst` unlock on M3–M5) — seeking confirmation |
 | Mac mini / 24" iMac (M1–M4) | 1–2 fans | Supported — seeking confirmation |
 | Mac Studio / Mac Pro (M1–M4) | 2+ fans | Supported (`F<n>ID` naming + scroll clamping) — seeking confirmation |
 
@@ -101,7 +101,7 @@ The privileged helper enforces all safety invariants itself, regardless of what 
 
 - **Minimal surface:** Exposes only 4 XPC methods (`getState`, `setFanAuto`, `setFanTarget`, `setAllFansAuto`). It cannot write arbitrary SMC keys, touch files, or run commands.
 - **Hardware bounds:** Every target RPM is clamped to the fan's rated `F<n>Mn...F<n>Mx` range read fresh from the SMC. A fan without a valid range cannot be controlled.
-- **Automatic fail-safe handback:** Fans return to macOS when the app quits or crashes, if heartbeats stop for 30 seconds, before sleep, and when the helper shuts down. When fans are on Auto and the panel is closed, the app drops its XPC session and the helper exits completely.
+- **Automatic fail-safe handback:** Fans return to macOS when the app quits or crashes, if heartbeats stop for 30 seconds, before sleep, and when the helper shuts down. When every fan is on Auto, the panel is closed and nothing is left to watch, the app drops its XPC session and the helper exits completely.
 - **Thermal failsafe:** If any plausible SMC temperature sensor (`1–125 °C`) reaches **102 °C** while any fan is held below full speed (or if temperature readings become unavailable), every fan returns to macOS and lower speeds are refused until the Mac cools below **85 °C**. Full Blast is never overridden.
 
 See [SECURITY.md](SECURITY.md) for the full trust-boundary breakdown and vulnerability reporting process.
