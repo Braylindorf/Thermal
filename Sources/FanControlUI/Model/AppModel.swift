@@ -121,6 +121,14 @@ public struct ModelConfiguration: Sendable {
         )
     }
     public var now: @Sendable () -> Date = { Date() }
+    /// Tells macOS not to throttle the app (App Nap would starve the helper's heartbeat) and
+    /// returns what ends that again.
+    public var beginActivity: @MainActor @Sendable () -> @MainActor () -> Void = {
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep, reason: "Keeping fans at the chosen speeds"
+        )
+        return { ProcessInfo.processInfo.endActivity(activity) }
+    }
 
     public init() {}
 
@@ -175,6 +183,7 @@ public final class AppModel {
         didSet {
             updateMenuBarStatus()
             pollCadenceMayHaveChanged()
+            updateActivity()
         }
     }
     public private(set) var helperState: HelperState?
@@ -184,6 +193,7 @@ public final class AppModel {
             if forcedTargets != oldValue {
                 updateMenuBarStatus()
                 pollCadenceMayHaveChanged()
+                updateActivity()
             }
         }
     }
@@ -198,6 +208,7 @@ public final class AppModel {
             let stillFailed = failedFans.filter { intent[$0]?.isCustom == true }
             if stillFailed != failedFans { failedFans = stillFailed }
             pollCadenceMayHaveChanged()
+            updateActivity()
         }
     }
     /// The preset the user just picked, from the click until the helper has answered for every
@@ -209,7 +220,9 @@ public final class AppModel {
     /// reading would only send the same request again) until the user changes or re-applies
     /// something for that fan, or there is reason to think the answer is different now: the
     /// helper has come back, or the Mac has slept.
-    public private(set) var failedFans: Set<Int> = []
+    public private(set) var failedFans: Set<Int> = [] {
+        didSet { if failedFans != oldValue { updateActivity() } }
+    }
     /// Intent set aside when the helper took control back; offered for restore.
     public private(set) var suspendedIntent: [Int: FanMode]?
     public private(set) var notice: ControlNotice?
@@ -257,8 +270,10 @@ public final class AppModel {
     /// Set when a write failed so the owed follow-up also re-checks the helper even if idle.
     @ObservationIgnored private var helperRefreshOwed = false
     @ObservationIgnored private var followUpRefresh: Task<Void, Never>?
-    @ObservationIgnored private var isQuitting = false
-    @ObservationIgnored private(set) var isAsleep = false
+    @ObservationIgnored private var isQuitting = false { didSet { updateActivity() } }
+    @ObservationIgnored private(set) var isAsleep = false { didSet { updateActivity() } }
+    /// Ends the activity that keeps macOS from throttling the app. Nil while none is held.
+    @ObservationIgnored private var endActivity: (@MainActor () -> Void)?
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     /// The interval the poll loop is sleeping through right now (nil while it isn't sleeping).
     @ObservationIgnored private var loopInterval: TimeInterval?
@@ -487,6 +502,23 @@ public final class AppModel {
     private func pollCadenceMayHaveChanged() {
         guard loopTask != nil, let current = loopInterval, pollInterval < current else { return }
         startPolling()
+    }
+
+    /// True while there are speeds to keep up: ones the helper holds, or ones the user chose
+    /// that it hasn't turned down.
+    private var keepsSpeeds: Bool {
+        guard !isAsleep, !isQuitting else { return false }
+        return !forcedTargets.isEmpty
+            || (controlAvailable && intent.contains { $0.value.isCustom && !failedFans.contains($0.key) })
+    }
+
+    private func updateActivity() {
+        if keepsSpeeds {
+            if endActivity == nil { endActivity = config.beginActivity() }
+        } else if let end = endActivity {
+            endActivity = nil
+            end()
+        }
     }
 
     // Temperatures

@@ -226,6 +226,21 @@ final class SleepRecorder: @unchecked Sendable {
     func record(_ t: TimeInterval) { lock.lock(); _intervals.append(t); lock.unlock() }
 }
 
+/// Counts the activities the model holds to keep macOS from throttling it.
+@MainActor
+final class ActivityRecorder {
+    private(set) var begun = 0
+    private(set) var ended = 0
+    private(set) var mostAtOnce = 0
+    var held: Int { begun - ended }
+
+    func begin() -> @MainActor () -> Void {
+        begun += 1
+        mostAtOnce = max(mostAtOnce, held)
+        return { self.ended += 1 }
+    }
+}
+
 // MARK: - Helpers
 
 @MainActor
@@ -235,6 +250,7 @@ struct Harness {
     let control: FakeControl
     let store: InMemoryPreferenceStore
     let loginItem = FakeLoginItem()
+    let activity = ActivityRecorder()
     let model: AppModel
 
     init(installed: Bool = true, store: InMemoryPreferenceStore = InMemoryPreferenceStore(),
@@ -246,6 +262,8 @@ struct Harness {
         config.backgroundInterval = 60
         config.sliderThrottle = 0.05
         config.messageDuration = 60
+        let recorder = activity
+        config.beginActivity = { recorder.begin() }
         configure(&config)
         model = AppModel(
             services: AppServices(fans: fans, temperatures: temperatures, control: control),

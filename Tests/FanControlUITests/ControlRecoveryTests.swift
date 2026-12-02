@@ -531,3 +531,85 @@ final class IdleDisconnectTests: XCTestCase {
         XCTAssertGreaterThan(h.control.disconnectCount, 0)
     }
 }
+
+/// macOS is told not to throttle the app only while there are speeds to keep.
+@MainActor
+final class ActivityTests: XCTestCase {
+    func testHeldFromManualControlUntilAuto() async {
+        let h = Harness()
+        await h.start()
+        await h.poll()
+        XCTAssertEqual(h.activity.begun, 0, "nothing is held on Auto")
+
+        h.model.applyPreset(.silent)
+        XCTAssertEqual(h.activity.held, 1)
+        await h.settle()
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        h.model.setSensorCurve(curve, for: 1, isFinal: true)
+        await h.settle()
+        await h.poll(3)
+        XCTAssertEqual(h.activity.begun, 1, "one activity however much changes")
+
+        h.model.applyPreset(.auto)
+        await h.settle()
+        XCTAssertEqual(h.activity.held, 0)
+        XCTAssertEqual(h.activity.mostAtOnce, 1)
+    }
+
+    func testReleasedForSleepAndTakenUpAgainOnWake() async {
+        let h = Harness()
+        await h.start()
+        h.model.applyPreset(.fullBlast)
+        await h.settle()
+        await h.model.systemWillSleep()
+        XCTAssertEqual(h.activity.held, 0)
+        await h.model.systemDidWake()
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertEqual(h.activity.held, 1)
+        XCTAssertEqual(h.activity.mostAtOnce, 1)
+    }
+
+    func testReleasedOnQuitSuspensionAndRemoval() async {
+        let quitting = Harness()
+        await quitting.start()
+        quitting.model.applyPreset(.silent)
+        await quitting.settle()
+        await quitting.model.prepareForQuit()
+        XCTAssertEqual(quitting.activity.held, 0)
+        XCTAssertEqual(quitting.activity.begun, 1)
+
+        let reverted = Harness()
+        await reverted.start()
+        reverted.model.applyPreset(.silent)
+        await reverted.settle()
+        reverted.control.dropControl(reason: "Too hot.", failsafe: true)
+        await reverted.poll()
+        XCTAssertEqual(reverted.activity.held, 0)
+        XCTAssertEqual(reverted.activity.begun, 1)
+
+        let removed = Harness()
+        await removed.start()
+        removed.model.applyPreset(.silent)
+        await removed.settle()
+        await removed.model.removeHelper()
+        XCTAssertEqual(removed.activity.held, 0)
+        XCTAssertEqual(removed.activity.begun, 1)
+    }
+
+    func testNotHeldForSpeedsThatAreNotApplied() async {
+        let h = Harness()
+        await h.start()
+        h.control.targetError = .rejected("No.")
+        h.model.setCustomSpeed(3000, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.activity.begun, 1)
+        XCTAssertEqual(h.activity.held, 0, "refused: macOS has the fan")
+
+        let store = InMemoryPreferenceStore()
+        seed(store, intent: [0: .custom(rpm: 3000)])
+        let noHelper = Harness(installed: false, store: store)
+        await noHelper.start()
+        XCTAssertEqual(noHelper.activity.begun, 0)
+    }
+}
