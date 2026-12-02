@@ -138,6 +138,7 @@ package final class FanController {
         // Confirm previous targets before any further write. Never reassert
         // manual mode automatically if macOS reclaimed it.
         _ = confirmedTargets(fresh: true)
+        try requireSeen(atRatedMaximum: true)
         let range = try hardware.ratedRange(index)
         guard let rated = FanSafetyLimits.wholeRPMRange(min: range.min, max: range.max) else {
             throw FanControlError.rejected("Fan \(index + 1) has an unusable rated speed range.")

@@ -168,6 +168,22 @@ final class FanControllerTests: XCTestCase {
         XCTAssertNil(smc.targets[1])
     }
 
+    func testTargetReplyNamesTheRevertWhenConfirmationAndRangeReadFail() throws {
+        let (controller, smc, _) = fixture()
+        _ = try controller.setTarget(0, rpm: 3200)
+        smc.failRange = true
+
+        XCTAssertThrowsError(try controller.setTarget(1, rpm: Int.max)) { error in
+            guard case .failure(.revertNotSeen(let revert)) = TargetReply(error).result else {
+                return XCTFail("Expected the confirmation's revert, got \(error)")
+            }
+            XCTAssertEqual(revert, controller.lastRevert)
+            XCTAssertEqual(revert.cause, .hardware)
+        }
+        XCTAssertNotNil(controller.lastRevert)
+        XCTAssertEqual(smc.events, ["hold 0 3200", "auto 0"])
+    }
+
     func testRegressionRecoveryAttemptsOmittedFansUntilEachIsConfirmedAuto() throws {
         for countUnreadable in [false, true] {
             let (controller, smc, clock) = fixture()
