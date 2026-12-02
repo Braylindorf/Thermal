@@ -173,6 +173,8 @@ public final class AppModel {
     /// full read: the closed panel's well-known-only reads never land here.
     public private(set) var temperatures: [TemperatureReading] = []
     @ObservationIgnored public private(set) var latestFans: [FanReading] = []
+    /// The write generation when the newest successful fan read began.
+    @ObservationIgnored private var latestFanReadGeneration: Int?
     /// The newest temperatures. While the panel is closed these are only the well-known
     /// sensors (see `latestTemperaturesAreComplete`), which is all the menu bar and the
     /// spoken status need: `hottest(in:)` gives the same answer for either.
@@ -668,7 +670,11 @@ public final class AppModel {
     /// that it hasn't turned down and that can be worked out.
     private var keepsSpeeds: Bool {
         guard !isAsleep, !isQuitting else { return false }
-        return !forcedTargets.isEmpty || (controlAvailable && hasSpeedForHelper)
+        if controlAvailable { return !forcedTargets.isEmpty || hasSpeedForHelper }
+        // Keep the last targets for reconciliation. Only a good Auto reading after the last write
+        // can tell us the activity is no longer needed.
+        return !forcedTargets.isEmpty
+            && (latestFanReadGeneration != controlGeneration || latestFans.contains(where: \.isForced))
     }
 
     private func updateActivity() {
@@ -954,6 +960,7 @@ public final class AppModel {
         isRefreshing = true
         refreshOwed = false
         let power = powerGeneration
+        let generation = controlGeneration
 
         let fanService = services.fans
         let temperatureService = services.temperatures
@@ -981,6 +988,7 @@ public final class AppModel {
         switch fanResult {
         case .success(let readings):
             latestFans = readings
+            latestFanReadGeneration = generation
             for fan in readings {
                 if let maximum = fan.ratedUpperRPM { ratedMaximums[fan.index] = maximum }
             }
@@ -989,6 +997,7 @@ public final class AppModel {
             if fanReadError != nil { fanReadError = nil }
         case .failure(let error):
             latestFans = []
+            latestFanReadGeneration = nil
             let text = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             if fanReadError != text { fanReadError = text }
         }

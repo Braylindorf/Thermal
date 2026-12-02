@@ -62,6 +62,70 @@ final class IdleControlTests: XCTestCase {
         XCTAssertFalse(h.model.menuBarStatus.manual)
     }
 
+    func testHardwareAutoReleasesActivityWithoutForgettingTheLastTargets() async {
+        let h = Harness { config in
+            config.maxReapplies = 0
+        }
+        await h.start()
+        h.model.setCustomSpeed(3200, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.activity.held, 1)
+
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        h.control.nextStateError = .helperUnreachable("The connection was lost.")
+        h.control.statusOverride = .unreachable(reason: "The connection was lost.")
+        await h.poll()
+        XCTAssertEqual(h.activity.held, 1, "a failed read cannot confirm Auto")
+        XCTAssertEqual(h.model.pollInterval, FanSafetyLimits.heartbeatInterval / 2)
+
+        h.fans.error = nil
+        h.fans.fans[0] = FanReading(index: 0, name: "Left Fan", currentRPM: 3200, minRPM: 1200,
+                                   maxRPM: 5779, targetRPM: 3200, isForced: true)
+        await h.poll()
+        XCTAssertEqual(h.activity.held, 1, "hardware still shows a held fan")
+
+        h.fans.fans = FakeFans.standard
+        h.control.forced = [:]
+        await h.poll()
+        XCTAssertEqual(h.activity.held, 0, "hardware now confirms Auto")
+        XCTAssertEqual(h.model.forcedTargets, [0: 3200], "remember the last targets for reconciliation")
+
+        h.control.statusOverride = nil
+        await h.poll()
+        XCTAssertEqual(h.model.notice, .stoppedReapplying, "count the loss once the helper confirms it")
+        XCTAssertTrue(h.control.forced.isEmpty)
+        XCTAssertEqual(h.activity.held, 0)
+    }
+
+    func testAnAutoReadingFromBeforeAWriteDoesNotReleaseActivity() async {
+        let h = Harness()
+        await h.start()
+        let oldRead = HardwareReadGate()
+        h.fans.readGate = oldRead
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { oldRead.waiting }
+        XCTAssertTrue(oldRead.waiting)
+
+        h.model.setCustomSpeed(3200, for: 0, isFinal: true)
+        await waitUntil { h.model.forcedTargets[0] == 3200 }
+        XCTAssertEqual(h.model.forcedTargets, [0: 3200])
+
+        let newRead = HardwareReadGate()
+        h.fans.readGate = newRead
+        h.control.nextStateError = .helperUnreachable("The connection was lost.")
+        h.control.statusOverride = .unreachable(reason: "The connection was lost.")
+        oldRead.open()
+        await poll.value
+        await waitUntil { newRead.waiting }
+        XCTAssertTrue(newRead.waiting)
+        XCTAssertFalse(h.model.controlAvailable)
+        XCTAssertEqual(h.activity.held, 1, "the Auto reading is older than the confirmed write")
+
+        h.fans.readGate = nil
+        newRead.open()
+        await h.settle()
+    }
+
     func testFinishedRefusalLeavesNoIdleHelperWork() async {
         let mac = SimulatedMac(seed: 9067)
         let ran = await MainThreadJobs.run(delaying: { _ in false }) {
