@@ -127,6 +127,44 @@ final class RevertReconciliationTests: XCTestCase {
         XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 5779), 1: .custom(rpm: 6241)])
     }
 
+    func testAnActiveFailsafeOnlyConfirmsCooldownWithTheRevertItReported() async {
+        for restarted in [false, true] {
+            let h = await holding(.custom(rpm: 3250))
+            h.control.dropControl(reason: "Thermal trip", id: "thermal", cause: .thermal, failsafe: true)
+            await h.poll()
+            XCTAssertEqual(h.model.notice, .failsafe(hottestCelsius: 70))
+
+            if restarted { h.control.dropControl(reason: nil) }
+            else { h.control.failsafe = false }
+            await h.poll(2)
+
+            XCTAssertEqual(h.model.notice, restarted ? .thermalReverted : .cooled)
+            XCTAssertEqual(h.model.suspendedIntent, [0: .custom(rpm: 3250)])
+            XCTAssertTrue(h.model.canRestoreSuspended)
+        }
+    }
+
+    func testAFailsafeWithoutARevertDoesNotUseAnEarlierCooledTrip() async {
+        let h = await holding(.custom(rpm: 3250))
+        h.control.dropControl(reason: "Thermal trip", id: "thermal", cause: .thermal, failsafe: true)
+        await h.poll()
+        h.control.failsafe = false
+        await h.poll()
+        XCTAssertEqual(h.model.notice, .cooled)
+        h.model.dismissNotice()
+
+        // The next failsafe starts with every fan on Auto. The helper still remembers the old trip.
+        h.control.failsafe = true
+        h.model.setCustomSpeed(3500, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.model.notice, .failsafe(hottestCelsius: 70))
+        XCTAssertEqual(h.model.helperState?.lastAutomaticRevert?.id, "thermal")
+
+        h.control.dropControl(reason: nil)
+        await h.poll()
+        XCTAssertEqual(h.model.notice, .cooled)
+    }
+
     func testTheFirstSnapshotOfAThermalRevertDoesNotCountLostFullSpeedAsABenignLoss() async {
         let h = Harness { $0.maxReapplies = 0 }
         await h.start()
