@@ -60,7 +60,7 @@ public struct SMCFanMonitor: FanMonitoring {
         }
     }
 
-    /// Extracts a human-readable fan label from `F<n>ID` (`{fds}` / `fds ` / `ch8*`) when present.
+    /// Extracts a human-readable fan label from `F<n>ID` (`{fds` / `fds ` / `ch8*`) when present.
     static func hardwareFanName(_ reader: any SMCReading, index: Int) -> String? {
         guard let value = reader.readValue("F\(index)ID") else { return nil }
         return parseFanID(value)
@@ -69,7 +69,7 @@ public struct SMCFanMonitor: FanMonitoring {
     static func parseFanID(_ value: SMCValue) -> String? {
         let slice: ArraySlice<UInt8>
         switch value.dataType {
-        case "fds ", "{fds}":
+        case "fds ", "{fds":
             // Apple SMC FanTypeDescStruct: 4 metadata bytes followed by 12 ASCII label bytes.
             guard value.bytes.count > 4 else { return nil }
             slice = value.bytes.dropFirst(4)

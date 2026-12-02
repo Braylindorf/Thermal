@@ -471,15 +471,25 @@ final class SMCKitTests: XCTestCase {
         smc.addFan(0, modeKey: "F0Md", mode: 0)
         smc.addFan(1, modeKey: "F1Md", mode: 0)
         smc.addFan(2, modeKey: "F2Md", mode: 0)
-        // {fds} 4 metadata bytes + 12 ASCII label bytes
+        // Fan descriptors carry 4 metadata bytes followed by 12 ASCII label bytes.
         let leftSide: [UInt8] = [0, 0, 0, 0] + Array("Left side   ".utf8)
         let pcie: [UInt8] = [0, 0, 0, 0] + Array("PCIe\0\0\0\0\0\0\0\0".utf8)
         smc.values["F0ID"] = SMCValue(key: "F0ID", dataType: "fds ", bytes: leftSide)
-        smc.values["F1ID"] = SMCValue(key: "F1ID", dataType: "{fds}", bytes: pcie)
+        smc.values["F1ID"] = SMCValue(key: "F1ID", dataType: "{fds", bytes: pcie)
         smc.values["F2ID"] = SMCValue(key: "F2ID", dataType: "ch8*", bytes: Array("Exhaust\0".utf8))
 
         let fans = try SMCFanMonitor(reader: smc).readFans()
         XCTAssertEqual(fans.map(\.name), ["Left Side", "PCIe", "Exhaust"])
+    }
+
+    func testFanIDDecodesFourByteHardwareType() throws {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 0)
+        let description: [UInt8] = [0, 1, 10, 0] + Array("Exhaust  \0\0\0".utf8)
+        smc.values["F0ID"] = SMCValue(key: "F0ID", dataType: "{fds", bytes: description)
+        let monitor = SMCFanMonitor(reader: smc.connection())
+
+        XCTAssertEqual(try monitor.readFans().map(\.name), ["Exhaust"])
     }
 
     func testMode3SilentOverrideFallsBackToFtstUnlock() throws {
