@@ -215,7 +215,7 @@ public final class AppModel {
         }
     }
     /// Everything the menu bar item shows. Assigned only when it actually changes.
-    public private(set) var menuBarStatus = MenuBarStatus(manual: false, text: nil, spoken: "Fans on automatic")
+    public private(set) var menuBarStatus = MenuBarStatus(manual: false, text: nil, spoken: "Fan control unknown")
 
     // MARK: What the user wants
 
@@ -801,7 +801,17 @@ public final class AppModel {
         updateShownTemperature()
         let manual = !isFanless && anyFanForced
         var parts: [String] = []
-        var spoken = [isFanless ? "Passively cooled Mac" : (manual ? "Fans under manual control" : "Fans on automatic")]
+        let control: String
+        if isFanless {
+            control = "Passively cooled Mac"
+        } else if manual {
+            control = "Fans under manual control"
+        } else if !controlAvailable && (!hasLoadedFans || fanReadError != nil) {
+            control = "Fan control unknown"
+        } else {
+            control = "Fans on automatic"
+        }
+        var spoken = [control]
         if settings.readout.showsTemperature {
             let source = settings.menuBarSensor
             if let shown = shownTemperature, shown.unit == settings.unit {

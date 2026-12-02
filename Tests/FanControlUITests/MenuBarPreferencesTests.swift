@@ -145,6 +145,27 @@ final class MenuBarReadoutRegressionTests: XCTestCase {
         }
     }
 
+    func testMenuBarReportsUnknownControlWhenNeitherSourceAnswers() async {
+        let store = InMemoryPreferenceStore()
+        seed(store, settings: AppSettings(readout: .fanSpeed))
+        let h = Harness(store: store)
+        await h.start()
+        h.model.setCustomSpeed(3200, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertTrue(h.model.menuBarStatus.manual)
+
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        await h.poll()
+        XCTAssertEqual(h.model.menuBarStatus.spoken, "Fans under manual control, fan speed unavailable")
+        XCTAssertTrue(h.model.menuBarStatus.manual)
+
+        h.control.nextStateError = .helperUnreachable("The connection was lost.")
+        h.control.statusOverride = .unreachable(reason: "The connection was lost.")
+        await h.poll()
+        XCTAssertEqual(h.model.menuBarStatus.spoken, "Fan control unknown, fan speed unavailable")
+        XCTAssertFalse(h.model.menuBarStatus.manual, "the filled icon requires confirmed manual control")
+    }
+
     func testTheFirstFanReadDecidesWhetherASpeedIsMissing() async {
         let store = InMemoryPreferenceStore()
         seed(store, settings: AppSettings(readout: .fanSpeed))

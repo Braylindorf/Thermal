@@ -649,7 +649,8 @@ final class ControlSimulation {
     private func checkMenuBar() {
         let status = model.menuBarStatus, settings = model.settings
         if let last = lastMenuBar, last.settings == settings, last.status != status, last.status.text == status.text,
-           last.status.manual == status.manual, last.status.spoken.hasPrefix("Passively") == status.spoken.hasPrefix("Passively") {
+           last.status.manual == status.manual, last.status.spoken.hasPrefix("Passively") == status.spoken.hasPrefix("Passively"),
+           last.status.spoken.hasPrefix("Fan control unknown") == status.spoken.hasPrefix("Fan control unknown") {
             fail("only the spoken text changed, from \(last.status.spoken) to \(status.spoken)")
         }
         lastMenuBar = (status, settings)
