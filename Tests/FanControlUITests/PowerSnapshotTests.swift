@@ -164,4 +164,34 @@ final class PowerSnapshotTests: XCTestCase {
         await h.settle()
         XCTAssertEqual(h.model.menuBarStatus.text, "—")
     }
+    func testTheMenuBarSensorChoicesStayTheSameAcrossAWake() async {
+        // With the panel open or closed, the last read was a full one or of the well-known sensors.
+        for panelOpen in [true, false] {
+            let store = InMemoryPreferenceStore()
+            seed(store, settings: AppSettings(readout: .temperature, menuBarSensor: .group(.cpu)))
+            let h = Harness(store: store)
+            h.temperatures.readings.removeAll { $0.group == .battery }
+            await h.start()
+            h.model.setPanelOpen(true)
+            h.model.stopPolling()
+            await h.settle()
+            h.model.setPanelOpen(panelOpen)
+            await h.poll()
+            let choices: [MenuBarTemperatureSource] = [.hottest, .group(.cpu), .group(.gpu)]
+            XCTAssertEqual(h.model.menuBarSensorChoices, choices)
+            await h.model.systemWillSleep()
+
+            let gate = HardwareReadGate()
+            h.temperatures.readGate = gate
+            let wake = Task { await h.model.systemDidWake() }
+            await waitUntil { gate.waiting }
+            XCTAssertEqual(h.model.menuBarSensorChoices, choices, "panel open: \(panelOpen)")
+
+            gate.open()
+            await wake.value
+            h.model.stopPolling()
+            await h.settle()
+            XCTAssertEqual(h.model.menuBarSensorChoices, choices)
+        }
+    }
 }

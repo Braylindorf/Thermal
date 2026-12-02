@@ -676,9 +676,10 @@ public final class AppModel {
 
     var menuBarSensorChoices: [MenuBarTemperatureSource] {
         let fullReadings = temperatures
-        let readings = latestTemperaturesAreComplete ? fullReadings : latestTemperatures
+        // The last full list outlasts a sleep, after which nothing has been read yet.
+        let readings = latestTemperaturesAreComplete || !hasReadTemperatures ? fullReadings : latestTemperatures
         return CurveSensorChoices.availableGroups(MenuBarTemperatureSource.choices,
-                                                  readings: hasReadTemperatures ? readings : nil,
+                                                  readings: hasEverReadTemperatures ? readings : nil,
                                                   selected: settings.menuBarSensor) { choice in
             if case .group(let group) = choice { return group }
             return nil
