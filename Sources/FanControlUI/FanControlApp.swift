@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var observers: [NSObjectProtocol] = []
     private var isTerminating = false
     private var statusItem: StatusItemController?
+    private var powerMonitor: SystemPowerMonitor?
 
     @MainActor private var model: AppModel { AppRuntime.model }
 
@@ -73,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated {
             statusItem = StatusItemController(model: model)
+            let monitor = SystemPowerMonitor(model: model)
+            if monitor.start() { powerMonitor = monitor } else { observeWorkspacePowerEvents() }
             // FANCONTROL_DEMO_OPEN_PANEL=1 opens the demo's panel at launch, for screenshots.
             if model.isDemo, ProcessInfo.processInfo.environment["FANCONTROL_DEMO_OPEN_PANEL"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
@@ -92,6 +95,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        Task { @MainActor in await self.model.start() }
+    }
+
+    private func observeWorkspacePowerEvents() {
+        // If registration fails, AppKit still gives us a chance to request a hand-back.
         let center = NSWorkspace.shared.notificationCenter
         observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in await AppRuntime.model.systemWillSleep() }
@@ -99,7 +107,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in await AppRuntime.model.systemDidWake() }
         })
-        Task { @MainActor in await self.model.start() }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -109,8 +116,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let model = self.model
             // Hand fans back, but never hang the quit for more than two seconds. Should the
             // helper not answer in time, it still returns the fans to macOS once we're gone.
-            QuitSequence.run(
-                work: { await model.prepareForQuit() },
+            HandBackSequence.run(
+                work: {
+                    await model.prepareForQuit()
+                    return true
+                },
                 reply: { NSApp.reply(toApplicationShouldTerminate: true) }
             )
         }
@@ -118,22 +128,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated { powerMonitor?.stop() }
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
 }
 
-/// The quit-time hand-back, bounded by a deadline.
+/// Replies once a hand-back is confirmed or the deadline is reached.
 ///
 /// Neither side is awaited past the other: the work and the deadline run as separate tasks,
 /// and the reply goes out once, at whichever finishes first. (A task group would still wait
 /// for the work after the deadline, and XPC calls don't stop when cancelled.)
 @MainActor
-enum QuitSequence {
+enum HandBackSequence {
     nonisolated static let deadline: TimeInterval = 2
 
     static func run(
-        deadline: TimeInterval = QuitSequence.deadline,
-        work: @escaping @MainActor () async -> Void,
+        deadline: TimeInterval = HandBackSequence.deadline,
+        work: @escaping @MainActor () async -> Bool,
         reply: @escaping @MainActor () -> Void
     ) {
         let once = Once(reply)
@@ -142,7 +153,7 @@ enum QuitSequence {
             once.fire()
         }
         Task { @MainActor in
-            await work()
+            guard await work() else { return }
             timer.cancel()
             once.fire()
         }

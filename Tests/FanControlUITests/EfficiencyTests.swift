@@ -334,7 +334,10 @@ final class QuitSequenceTests: XCTestCase {
         let replies = Replies()
         let gate = Gate()
         let started = Date()
-        QuitSequence.run(deadline: 0.1, work: { await gate.wait() }, reply: { replies.record() })
+        HandBackSequence.run(deadline: 0.1, work: {
+            await gate.wait()
+            return true
+        }, reply: { replies.record() })
         XCTAssertEqual(replies.count, 0)
         await waitUntil { replies.count > 0 }
         XCTAssertEqual(replies.count, 1)
@@ -350,7 +353,7 @@ final class QuitSequenceTests: XCTestCase {
     func testRepliesAsSoonAsTheHandBackFinishes() async {
         let replies = Replies()
         let started = Date()
-        QuitSequence.run(deadline: 0.3, work: {}, reply: { replies.record() })
+        HandBackSequence.run(deadline: 0.3, work: { true }, reply: { replies.record() })
         await waitUntil { replies.count > 0 }
         XCTAssertLessThan((replies.at ?? .distantFuture).timeIntervalSince(started), 0.2)
         try? await Task.sleep(nanoseconds: 400_000_000)
@@ -366,7 +369,10 @@ final class QuitSequenceTests: XCTestCase {
 
         let replies = Replies()
         let started = Date()
-        QuitSequence.run(deadline: 0.1, work: { await h.model.prepareForQuit() }, reply: { replies.record() })
+        HandBackSequence.run(deadline: 0.1, work: {
+            await h.model.prepareForQuit()
+            return true
+        }, reply: { replies.record() })
         await waitUntil { replies.count > 0 }
         XCTAssertEqual(replies.count, 1)
         XCTAssertLessThan((replies.at ?? .distantFuture).timeIntervalSince(started), 0.5)
