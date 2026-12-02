@@ -1206,6 +1206,9 @@ public final class AppModel {
         // update. The curve stays the user's choice, so one that wasn't refused takes over again with
         // the next readings.
         for index in forcedTargets.keys.sorted() where lacksReadings(index) { handBack(index) }
+        // A revert the app knows of may have ended these curves. The snapshot that settles it also
+        // gets them going again.
+        if edited == nil, unseenRevert != nil { return }
         for fan in latestFans {
             guard edited?.contains(fan.index) ?? !failedFans.union(unansweredFans).contains(fan.index),
                   case .sensorBased(let curve) = mode(for: fan.index),

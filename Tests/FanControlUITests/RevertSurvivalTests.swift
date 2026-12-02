@@ -313,6 +313,35 @@ final class RevertSurvivalTests: XCTestCase {
         XCTAssertEqual(h.model.notice, .reverted(reason: watchdogReason))
     }
 
+    /// Without the fans the app can't act on it yet, and a curve has its next speed before it can.
+    func testACurveWaitsUntilARevertTheAppWasToldOfHasBeenActedOn() async {
+        let h = Harness()
+        await h.start()
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        h.fans.error = .hardwareUnavailable("Fan read failed.")
+        h.control.dropControl(reason: watchdogReason, id: "watchdog", cause: .clientWentQuiet)
+        await h.poll()
+        XCTAssertEqual(h.model.mode(for: 0), .sensorBased(curve))
+
+        h.control.dropControl(reason: nil) // crashed, and forgot it
+        h.fans.error = nil
+        h.control.clearCalls()
+        let answer = Gate()
+        h.control.stateGate = answer
+        let poll = Task { await h.model.refresh() }
+        let before = h.temperatures.readsStarted
+        await waitUntil { answer.waiting == 1 && h.temperatures.readsStarted > before }
+        await waitUntil(timeout: 0.1) { !h.control.targetCalls.isEmpty }
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        answer.open()
+        await poll.value
+        await h.settle()
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(h.model.suspendedIntent, [0: .sensorBased(curve)])
+        XCTAssertEqual(h.model.notice, .reverted(reason: watchdogReason))
+    }
+
     /// A write that failed for another reason told of no revert, so the request that follows it
     /// decides, whether the choice was made while the write was under way or after it.
     func testAWriteThatFailedForAnotherReasonDoesNotSpareTheChoicesMadeSince() async {
