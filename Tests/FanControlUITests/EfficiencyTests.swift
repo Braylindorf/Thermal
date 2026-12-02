@@ -65,6 +65,32 @@ final class TemperatureReadPathTests: XCTestCase {
         XCTAssertEqual(h.temperatures.reads.last, false)
     }
 
+    func testACurveOnOneSensorReadsTheFullListOnlyForAnUnnamedOne() async {
+        for (id, wellKnownOnly) in [("Tp02", true), ("Tx9Z", false)] {
+            let h = Harness()
+            await h.start()
+            h.model.setPanelOpen(true)
+            h.model.stopPolling()
+            await h.settle()
+            h.model.setSensorCurve(SensorCurve(sensor: .sensor(id: id, name: id), minTempC: 50, maxTempC: 90), for: 0, isFinal: true)
+            await h.settle()
+            h.model.setPanelOpen(false)
+            h.model.stopPolling()
+            h.temperatures.clearReads()
+            h.temperatures.set(id, 85)
+            await h.poll(2)
+            XCTAssertEqual(Set(h.temperatures.reads), [wellKnownOnly], id)
+            XCTAssertEqual(h.model.temperature(for: .sensor(id: id, name: id))?.celsius, 85, "and the curve follows it")
+
+            // A sensor that stays silent is looked for in the full list.
+            h.temperatures.readings.removeAll { $0.id == id }
+            await h.poll()
+            h.temperatures.clearReads()
+            await h.poll()
+            XCTAssertEqual(Set(h.temperatures.reads), [false], id)
+        }
+    }
+
     func testOpeningDuringAWellKnownReadEndsWithTheFullList() async {
         let h = Harness()
         await h.start()

@@ -1016,13 +1016,13 @@ public final class AppModel {
         let fanService = services.fans
         let temperatureService = services.temperatures
         // Temperatures only when something shows them or a sensor-based curve needs them.
-        // The closed panel's menu bar and group-based curves need only the well-known sensors.
+        // The closed panel's menu bar and most curves need only the well-known sensors.
         let wantTemperatures = isPanelOpen || settings.readout.showsTemperature || hasSensorBasedIntent
-        let needsSpecificSensor = intent.values.contains { mode in
-            if case .sensorBased(let curve) = mode, case .sensor = curve.sensor { return true }
-            return false
+        let needsOtherSensor = intent.values.contains { mode in
+            guard case .sensorBased(let curve) = mode, case .sensor(let id, _) = curve.sensor else { return false }
+            return latestTemperatures.first { $0.id == id }?.isWellKnown != true
         }
-        let wellKnownOnly = !isPanelOpen && !needsSpecificSensor
+        let wellKnownOnly = !isPanelOpen && !needsOtherSensor
 
         let fanTask = Task.detached(priority: .utility) { () -> Result<[FanReading], Error> in
             Result { try fanService.readFans() }
