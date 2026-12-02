@@ -6,6 +6,63 @@ import XCTest
 /// The probe that decides whether an installation stands, over real XPC connections to a
 /// stand-in helper in this process.
 final class HelperProbeTests: XCTestCase {
+    // MARK: What the installer's arguments start
+
+    func testOnlyExactArgumentsChooseAMode() {
+        XCTAssertEqual(HelperMode(arguments: []), .daemon)
+        XCTAssertEqual(HelperMode(arguments: ["--check"]), .check)
+        XCTAssertEqual(HelperMode(arguments: ["--probe"]), .probe)
+        XCTAssertEqual(HelperMode(arguments: ["--selftest"]), .selfTest)
+        for arguments in [["--unknown"], [""], ["probe"], ["--probe", "--probe"], ["--check", "--probe"], ["--probe", ""]] {
+            XCTAssertNil(HelperMode(arguments: arguments), "\(arguments)")
+        }
+    }
+
+    // MARK: Becoming the user at the screen
+
+    func testRootBecomesTheUserAtTheScreenBeforeItConnects() throws {
+        let process = FakeProcess()
+        let helper = ScriptedHelper([.answer(version: "9.8.7", protocolVersion: 42)])
+        let answer = try HelperProbe.run(as: process.identity) {
+            process.log("connect as \(process.user)")
+            return NSXPCConnection(listenerEndpoint: helper.listener.endpoint)
+        }
+        XCTAssertEqual(answer, "9.8.7 42", "what the installer compares")
+        XCTAssertEqual(process.calls, ["groups 20", "group 20", "user 501", "user 0", "connect as 501"])
+    }
+
+    func testAnythingButACompleteChangeOfUserEndsTheProbe() {
+        let failures: [(String, (FakeProcess) -> Void, [String])] = [
+            ("nobody at the screen", { $0.console = nil }, []),
+            ("root at the screen", { $0.console = (0, 0) }, []),
+            ("groups refused", { $0.refused = "groups 20" }, ["groups 20"]),
+            ("group refused", { $0.refused = "group 20" }, ["groups 20", "group 20"]),
+            ("user refused", { $0.refused = "user 501" }, ["groups 20", "group 20", "user 501"]),
+            ("the user stays root", { $0.ignored = "user 501" }, ["groups 20", "group 20", "user 501"]),
+            ("root can be had back", { $0.canReturnToRoot = true }, ["groups 20", "group 20", "user 501", "user 0"]),
+        ]
+        for (name, breakIt, calls) in failures {
+            let process = FakeProcess()
+            breakIt(process)
+            XCTAssertThrowsError(try HelperProbe.run(as: process.identity) {
+                XCTFail("connected although \(name)")
+                return NSXPCConnection(listenerEndpoint: NSXPCListener.anonymous().endpoint)
+            }, name)
+            XCTAssertEqual(process.calls, calls, name)
+        }
+    }
+
+    func testAUserIsAskedAsThemselves() throws {
+        let process = FakeProcess(user: 501)
+        let helper = ScriptedHelper([.answer(version: "1.0", protocolVersion: 1)])
+        XCTAssertEqual(try HelperProbe.run(as: process.identity) {
+            NSXPCConnection(listenerEndpoint: helper.listener.endpoint)
+        }, "1.0 1")
+        XCTAssertEqual(process.calls, [])
+    }
+
+    // MARK: Asking
+
     func testAnAnswerIsPassedOnAsTheHelperGaveIt() throws {
         let helper = ScriptedHelper([.answer(version: "9.8.7", protocolVersion: 42)])
         let state = try helper.probe(within: 30)
@@ -40,6 +97,39 @@ final class HelperProbeTests: XCTestCase {
         let helper = ScriptedHelper([.answer(version: "1.0", protocolVersion: 1)])
         _ = try helper.probe(within: 30)
         wait(for: [helper.hungUp], timeout: 10)
+    }
+}
+
+/// A process of root's with the kernel's rule that only root may change its groups and user.
+private final class FakeProcess {
+    var console: (user: uid_t, group: gid_t)? = (501, 20)
+    var refused: String?
+    var ignored: String?
+    var canReturnToRoot = false
+    private(set) var user: uid_t
+    private(set) var calls: [String] = []
+
+    init(user: uid_t = 0) { self.user = user }
+
+    var identity: ProcessIdentity {
+        ProcessIdentity(
+            users: { (self.user, self.user) },
+            consoleUser: { self.console },
+            setGroups: { self.change("groups \($0)") },
+            setGroup: { self.change("group \($0)") },
+            setUser: { user in
+                guard self.change("user \(user)") || self.canReturnToRoot else { return false }
+                if self.ignored != "user \(user)" { self.user = user }
+                return true
+            }
+        )
+    }
+
+    func log(_ call: String) { calls.append(call) }
+
+    private func change(_ call: String) -> Bool {
+        log(call)
+        return user == 0 && refused != call
     }
 }
 

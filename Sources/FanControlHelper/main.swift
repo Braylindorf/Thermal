@@ -227,25 +227,43 @@ private func selfTest(controller: FanController, reader: any SMCReading, stop: S
     }
 }
 
-private func run() throws {
-    let arguments = Array(CommandLine.arguments.dropFirst())
-    guard arguments.isEmpty || [["--check"], ["--probe"], ["--selftest"]].contains(arguments) else {
-        throw FanControlError.rejected("Usage: FanControlHelper [--check | --probe | --selftest]")
+/// What the helper was started for: by launchd, by the installer or by hand.
+enum HelperMode {
+    case daemon, check, probe, selfTest
+
+    init?(arguments: [String]) {
+        switch arguments {
+        case []: self = .daemon
+        case ["--check"]: self = .check
+        case ["--probe"]: self = .probe
+        case ["--selftest"]: self = .selfTest
+        default: return nil
+        }
     }
-    if arguments == ["--check"] {
+}
+
+private func run() throws {
+    switch HelperMode(arguments: Array(CommandLine.arguments.dropFirst())) {
+    case nil:
+        throw FanControlError.rejected("Usage: FanControlHelper [--check | --probe | --selftest]")
+    case .check:
         // The installer runs this on a new helper before it replaces the old one. It only
         // reads, so it needs no root and can run beside a helper that is holding a fan.
         _ = try SMCFanMonitor(reader: SMCConnection(), readsTarget: false).readFans()
         print("\(FanControlIdentifiers.helperVersion) \(FanControlIdentifiers.helperProtocolVersion)")
-        return
+    case .probe: print(try HelperProbe.run())
+    case .daemon: try runAsRoot(selfTesting: false)
+    case .selfTest: try runAsRoot(selfTesting: true)
     }
-    if arguments == ["--probe"] { return try HelperProbe.run() }
+}
+
+private func runAsRoot(selfTesting: Bool) throws {
     guard geteuid() == 0 else { throw FanControlError.rejected("FanControlHelper requires root.") }
 
     let stop = StopFlag()
     let reader = try SMCConnection()
     let controller = FanController(hardware: reader.fanHardware())
-    if arguments == ["--selftest"] {
+    if selfTesting {
         let signals = signalSources(stop, onStop: {})
         try withExtendedLifetime(signals) {
             controller.start()

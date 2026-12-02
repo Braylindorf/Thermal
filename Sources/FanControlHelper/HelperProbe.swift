@@ -11,23 +11,25 @@ enum HelperProbe {
     /// such wait through, and the installer's own limit on the probe is a little longer.
     static let patience: TimeInterval = 20
 
-    static func run() throws {
-        if geteuid() == 0 { try becomeConsoleUser() }
-        let state = try askForState(within: patience) {
+    /// What the helper answered, in the words the installer compares.
+    static func run(
+        as process: ProcessIdentity = .live,
+        connect: () -> NSXPCConnection = {
             NSXPCConnection(machServiceName: FanControlIdentifiers.helperMachServiceName, options: .privileged)
         }
-        print("\(state.helperVersion) \(state.protocolVersion)")
+    ) throws -> String {
+        if process.users().effective == 0 { try becomeConsoleUser(process) }
+        let state = try askForState(within: patience, connect: connect)
+        return "\(state.helperVersion) \(state.protocolVersion)"
     }
 
-    private static func becomeConsoleUser() throws {
-        var user = uid_t.max
-        var group = gid_t.max
-        guard SCDynamicStoreCopyConsoleUser(nil, &user, &group) != nil, user != 0 else {
+    private static func becomeConsoleUser(_ process: ProcessIdentity) throws {
+        guard let (user, group) = process.consoleUser(), user != 0 else {
             throw FanControlError.rejected("Nobody is logged in at this Mac's screen to use the helper.")
         }
         // The user last: without root, the groups could no longer be changed.
-        guard setgroups(1, &group) == 0, setgid(group) == 0, setuid(user) == 0,
-              getuid() == user, geteuid() == user, setuid(0) != 0 else {
+        guard process.setGroups(group), process.setGroup(group), process.setUser(user),
+              process.users() == (user, user), !process.setUser(0) else {
             throw FanControlError.rejected("Couldn't ask the helper as the user at this Mac's screen.")
         }
     }
@@ -77,4 +79,28 @@ enum HelperProbe {
             return lock.withLock { result }
         }
     }
+}
+
+/// Who this process runs as, so tests can stand in for the kernel: only root can change it.
+struct ProcessIdentity {
+    var users: () -> (real: uid_t, effective: uid_t)
+    /// The user at the Mac's screen, with their main group.
+    var consoleUser: () -> (user: uid_t, group: gid_t)?
+    /// Leaves the process in this group alone.
+    var setGroups: (gid_t) -> Bool
+    var setGroup: (gid_t) -> Bool
+    var setUser: (uid_t) -> Bool
+
+    static let live = ProcessIdentity(
+        users: { (getuid(), geteuid()) },
+        consoleUser: {
+            var user = uid_t.max
+            var group = gid_t.max
+            guard SCDynamicStoreCopyConsoleUser(nil, &user, &group) != nil else { return nil }
+            return (user, group)
+        },
+        setGroups: { group in withUnsafePointer(to: group) { setgroups(1, $0) == 0 } },
+        setGroup: { setgid($0) == 0 },
+        setUser: { setuid($0) == 0 }
+    )
 }
