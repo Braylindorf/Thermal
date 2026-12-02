@@ -491,14 +491,57 @@ final class MissingReadingsTests: XCTestCase {
         XCTAssertEqual(h.model.mode(for: 0), .sensorBased(curve))
         XCTAssertEqual(h.status(), .curveWithoutReading)
         XCTAssertNil(h.model.notice)
-        XCTAssertFalse(h.model.helperCanSleep, "the curve is still wanted")
-        XCTAssertEqual(h.control.disconnectCount, 0)
-        XCTAssertLessThanOrEqual(h.model.pollInterval, FanSafetyLimits.heartbeatInterval / 2)
+        XCTAssertTrue(h.model.helperCanSleep, "nothing to send until there is a reading")
+        XCTAssertGreaterThan(h.control.disconnectCount, 0)
+        XCTAssertEqual(h.activity.held, 0)
+        XCTAssertLessThanOrEqual(h.model.pollInterval, FanSafetyLimits.heartbeatInterval / 2, "still looking for one")
 
         h.temperatures.readings = readings
         await h.poll()
+        XCTAssertFalse(h.model.helperCanSleep)
+        XCTAssertEqual(h.activity.held, 1)
         XCTAssertEqual(h.control.forced[0], 3025)
         XCTAssertEqual(h.status(), .curve(sensor: "CPU", rpm: 3025))
+    }
+
+    func testTheClosedPanelLeavesTheHelperAloneUntilTheCurveHasAReading() async {
+        let h = Harness { config in
+            config.foregroundInterval = 0.005
+            config.backgroundInterval = 0.005
+            config.sleeper = { seconds in try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+        }
+        let readings = h.temperatures.readings
+        h.temperatures.readings = []
+        await h.start()
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.status(), .curveWithoutReading)
+        await waitUntil { h.control.disconnectCount > 0 }
+        h.control.clearCalls()
+        h.temperatures.clearReads()
+        h.model.startPolling()
+        await waitUntil { h.temperatures.reads.count >= 4 }
+        XCTAssertEqual(h.control.calls, [], "the daemon stays gone")
+        XCTAssertEqual(h.activity.held, 0)
+
+        h.temperatures.readings = readings
+        await waitUntil { h.control.forced[0] != nil }
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertEqual(h.control.calls.first, .state, "asked before it is told")
+        XCTAssertEqual(h.control.forced, [0: 3025])
+        XCTAssertEqual(h.activity.held, 1)
+    }
+
+    func testAFixedSpeedBesideACurveWithoutAReadingKeepsTheHelper() async {
+        let h = Harness()
+        h.temperatures.readings = []
+        await h.start()
+        h.model.setCustomSpeed(3000, for: 1, isFinal: true)
+        h.model.setSensorCurve(curve, for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertFalse(h.model.helperCanSleep)
+        XCTAssertEqual(h.activity.held, 1)
     }
 
     func testAReadThatHasNotFinishedIsNotAnEmptyOne() async {

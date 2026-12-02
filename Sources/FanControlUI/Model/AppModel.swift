@@ -451,9 +451,16 @@ public final class AppModel {
             let sensor = curve.sensor.displayName
             if let applied { return .curve(sensor: sensor, rpm: applied) }
             if failedFans.contains(fan.index) || !controlAvailable { return .notApplied }
-            let hasReading = temperature(for: curve.sensor, in: latestTemperatures) != nil
-            return hasReading || !hasReadTemperatures ? .curveStarting(sensor: sensor) : .curveWithoutReading
+            return isWaitingForReading(fan.index) ? .curveWithoutReading : .curveStarting(sensor: sensor)
         }
+    }
+
+    /// True for a curve whose sensor isn't among the temperatures that were read: there is no
+    /// speed to send, and nothing for the helper to do, until it is.
+    private func isWaitingForReading(_ fanIndex: Int) -> Bool {
+        guard hasReadTemperatures, !failedFans.contains(fanIndex),
+              case .sensorBased(let curve) = mode(for: fanIndex) else { return false }
+        return temperature(for: curve.sensor, in: latestTemperatures) == nil
     }
 
     public var canRestoreSuspended: Bool {
@@ -522,11 +529,13 @@ public final class AppModel {
     }
 
     /// True while there are speeds to keep up: ones the helper holds, or ones the user chose
-    /// that it hasn't turned down.
+    /// that it hasn't turned down and that can be worked out.
     private var keepsSpeeds: Bool {
         guard !isAsleep, !isQuitting else { return false }
         return !forcedTargets.isEmpty
-            || (controlAvailable && intent.contains { $0.value.isCustom && !failedFans.contains($0.key) })
+            || (controlAvailable && intent.contains {
+                $0.value.isCustom && !failedFans.contains($0.key) && !isWaitingForReading($0.key)
+            })
     }
 
     private func updateActivity() {
@@ -701,7 +710,7 @@ public final class AppModel {
             && steadyStatus
             && !anyFanForced
             && forcedTargets.isEmpty
-            && !hasCustomIntent
+            && !intent.contains { $0.value.isCustom && !isWaitingForReading($0.key) }
             && !isSending
             && helperRefreshTask == nil
             && !failsafeActive
@@ -796,7 +805,8 @@ public final class AppModel {
         // The helper call (also the heartbeat) goes out once the fans are known (the launch
         // restore and re-applying work from them) and runs alongside the temperature read.
         // During background polls when every fan is on Auto and the panel is closed, skip
-        // waking the helper so the root daemon stays exited at zero RAM/CPU.
+        // waking the helper so the root daemon stays exited at zero RAM/CPU. A curve whose
+        // sensor has just come back asks at the next poll.
         let helperTask: Task<Void, Never>?
         if inFlight != nil || refusalCheckPending || (!waitingForHelper && !helperRefreshOwed && helperCanSleep) {
             helperTask = helperRefreshTask
@@ -813,6 +823,7 @@ public final class AppModel {
             latestTemperatures = readings
             latestTemperaturesAreComplete = !wellKnownOnly
             hasReadTemperatures = true
+            updateActivity()
             publishReadings(force: false)
             curvesAreDue = true
             followSensorCurves()
