@@ -7,18 +7,25 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
 
     private enum KeyInfo {
         case available(size: UInt32, dataType: String)
-        case missing
+        case missing(retryAt: TimeInterval)
     }
 
     private enum MissingKeyPolicy {
-        case cached, recheck, confirm
+        case cached, recheck, confirm, confirmAndCache
     }
 
     /// Read-only discovery rechecks these keys if a previous poll hasn't found them.
-    private static let discoveryKeys: Set<String> = ["FNum", "Ftst", "#KEY"]
+    private static let recheckedKeys = Set(["FNum", "Ftst", "#KEY"] + (0..<maximumFanCount).flatMap { index in
+        ["F\(index)Ac", "F\(index)Mn", "F\(index)Mx"]
+    })
+    private static let optionalFanKeys = Set(["FS! "] + (0..<maximumFanCount).flatMap { index in
+        ["F\(index)Md", "F\(index)md", "f\(index)md", "F\(index)Tg", "F\(index)ID"]
+    })
+    private static let optionalKeyRetryDelay: TimeInterval = 60
 
     private let connection: io_connect_t
     private let exchange: Exchange
+    private let now: () -> TimeInterval
     private let lock = NSLock()
     private var keyInfoCache: [UInt32: KeyInfo] = [:]
 
@@ -35,15 +42,18 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
             throw FanControlError.hardwareUnavailable("AppleSMC could not be opened (\(String(UInt32(bitPattern: result), radix: 16))).")
         }
         connection = opened
+        now = { ProcessInfo.processInfo.systemUptime }
         let handle = opened
         exchange = { input, output, outputSize in
             IOConnectCallStructMethod(handle, 2, input.baseAddress, input.count, output.baseAddress, &outputSize)
         }
     }
 
-    init(exchange: @escaping Exchange) {
+    init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         exchange: @escaping Exchange) {
         connection = IO_OBJECT_NULL
         self.exchange = exchange
+        self.now = now
     }
 
     deinit {
@@ -52,8 +62,15 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
 
     public func readValue(_ key: String) -> SMCValue? {
         // Temperature keys are only read because the SMC listed them, so a miss is worth asking again.
-        let recheck = Self.discoveryKeys.contains(key) || key.hasPrefix("T")
-        return try? readRegister(key, policy: recheck ? .recheck : .cached)
+        let policy: MissingKeyPolicy
+        if Self.recheckedKeys.contains(key) || key.hasPrefix("T") {
+            policy = .recheck
+        } else if Self.optionalFanKeys.contains(key) {
+            policy = .confirmAndCache
+        } else {
+            policy = .cached
+        }
+        return try? readRegister(key, policy: policy)
     }
 
     private func readRegister(_ key: String, policy: MissingKeyPolicy) throws -> SMCValue? {
@@ -76,19 +93,22 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
         }
     }
 
-    /// Cache available metadata for the connection. Call with the lock held.
+    /// Cache available metadata for the connection and confirmed optional fan misses briefly.
+    /// Call with the lock held.
     private func keyInfo(_ code: UInt32, _ key: String, policy: MissingKeyPolicy) throws -> KeyInfo {
         switch keyInfoCache[code] {
         case .available(let size, let dataType)?: return .available(size: size, dataType: dataType)
-        case .missing? where policy == .cached: return .missing
+        case let .missing(retryAt)? where policy == .cached || (policy == .confirmAndCache && now() < retryAt):
+            return .missing(retryAt: retryAt)
         default: break
         }
         let info: [UInt8]
         do {
-            info = try lookup(.keyInfo, key: code, policy: policy)
+            info = try lookup(.keyInfo, key: code, policy: policy == .confirmAndCache ? .confirm : policy)
         } catch SMCIOError.firmware(0x84), SMCIOError.transport(kIOReturnNotFound) {
-            if policy == .cached { keyInfoCache[code] = .missing }
-            return .missing
+            let missing: KeyInfo = .missing(retryAt: policy == .confirmAndCache ? now() + Self.optionalKeyRetryDelay : .infinity)
+            if policy == .cached || policy == .confirmAndCache { keyInfoCache[code] = missing }
+            return missing
         }
         let size = info.word(at: Offset.dataSize)
         guard (1...32).contains(size) else { throw SMCIOError.invalidSize(key) }

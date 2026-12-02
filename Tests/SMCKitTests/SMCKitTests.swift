@@ -57,10 +57,10 @@ final class SMCKitTests: XCTestCase {
         XCTAssertTrue(smc.reads.contains("F1Tg"))
     }
 
-    func testMissingKeyInfoIsQueriedOnlyOnce() {
+    func testMissingNonFanKeyInfoIsQueriedOnlyOnce() {
         for response in [(KERN_SUCCESS, UInt8(0x84)), (kIOReturnNotFound, 0)] {
             let smc = FakeSMC()
-            let register = byte("F0md", 0)
+            let register = byte("ZZZZ", 0)
             let connection = smc.connection(for: register)
             smc.keyInfoResponse = response
 
@@ -94,6 +94,86 @@ final class SMCKitTests: XCTestCase {
         smc.keyInfoResponse = (KERN_SUCCESS, 0)
         XCTAssertEqual(connection.readValue(register.key), register)
         XCTAssertEqual(smc.commands, [9, 9, 5])
+    }
+
+    func testFanMonitorRetriesRequiredMetadataAfterOneMiss() throws {
+        for suffix in ["Ac", "Mn", "Mx"] {
+            let smc = FakeSMC()
+            smc.addFan(0, modeKey: "F0Md", mode: 1)
+            let monitor = SMCFanMonitor(reader: smc.connection())
+            let key = "F0" + suffix
+            smc.missNextKeyInfo = key
+
+            XCTAssertThrowsError(try monitor.readFans(), key)
+            XCTAssertEqual(try monitor.readFans().map(\.currentRPM), [1800], key)
+        }
+    }
+
+    func testFanMonitorConfirmsAnOptionalMetadataMissBeforeCachingIt() throws {
+        for key in ["F0Md", "F0md", "f0md", "FS! ", "F0Tg", "F0ID"] {
+            let smc = FakeSMC()
+            smc.addFan(0, modeKey: key.hasSuffix("md") ? key : "F0Md", mode: 1)
+            if key == "FS! " {
+                smc.values.removeValue(forKey: "F0Md")
+                smc.values[key] = byte(key, 1)
+            }
+            smc.values["F0ID"] = SMCValue(key: "F0ID", dataType: "ch8*", bytes: Array("Exhaust".utf8))
+            let monitor = SMCFanMonitor(reader: smc.connection())
+            smc.missNextKeyInfo = key
+
+            let fan = try XCTUnwrap(try monitor.readFans().first)
+            XCTAssertTrue(fan.isForced, key)
+            XCTAssertEqual(fan.targetRPM, 2000, key)
+            XCTAssertEqual(fan.name, "Exhaust", key)
+        }
+    }
+
+    func testFanMonitorRetriesAnUnreadableFanNameValue() throws {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 1)
+        smc.values["F0ID"] = SMCValue(key: "F0ID", dataType: "ch8*", bytes: Array("Exhaust".utf8))
+        smc.unreadableValues = ["F0ID"]
+        let monitor = SMCFanMonitor(reader: smc.connection())
+
+        XCTAssertEqual(try monitor.readFans().map(\.name), ["Fan"])
+        smc.unreadableValues = []
+        XCTAssertEqual(try monitor.readFans().map(\.name), ["Exhaust"])
+        smc.unreadableValues = ["F0ID"]
+        XCTAssertEqual(try monitor.readFans().map(\.name), ["Exhaust"])
+    }
+
+    func testFanMonitorLimitsHowOftenItChecksAbsentOptionalRegisters() throws {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 1)
+        smc.values.removeValue(forKey: "F0Md")
+        smc.values.removeValue(forKey: "F0Tg")
+        var now: TimeInterval = 0
+        let monitor = SMCFanMonitor(reader: smc.connection(now: { now }))
+
+        let first = try XCTUnwrap(try monitor.readFans().first)
+        XCTAssertEqual(first.name, "Fan")
+        XCTAssertFalse(first.isForced)
+        XCTAssertNil(first.targetRPM)
+        XCTAssertEqual(smc.commands.filter { $0 == 9 }.count, 16, "Four present keys and six confirmed misses.")
+
+        smc.commands.removeAll()
+        now = 59
+        XCTAssertEqual(try monitor.readFans(), [first])
+        XCTAssertEqual(smc.commands, [5, 5, 5, 5], "A warm poll only reads FNum and the three required values.")
+
+        smc.commands.removeAll()
+        now = 60
+        XCTAssertEqual(try monitor.readFans(), [first])
+        XCTAssertEqual(smc.commands.filter { $0 == 9 }.count, 12, "Recheck the six absent keys once the cache expires.")
+
+        smc.values["F0ID"] = SMCValue(key: "F0ID", dataType: "ch8*", bytes: Array("Exhaust".utf8))
+        smc.values["F0Md"] = byte("F0Md", 1)
+        smc.values["F0Tg"] = float("F0Tg", 2000)
+        now = 120
+        let recovered = try XCTUnwrap(try monitor.readFans().first)
+        XCTAssertEqual(recovered.name, "Exhaust")
+        XCTAssertTrue(recovered.isForced)
+        XCTAssertEqual(recovered.targetRPM, 2000)
     }
 
     func testLowercaseDirectControlAndNoUnlockWrite() throws {
@@ -547,6 +627,7 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
     var keyTable: [String?] = []
     var indexReads: [Int] = []
     var unreadableFanCountFirmwareResult: UInt8 = 0
+    var missNextKeyInfo: String?
     var keyInfoResponse: (status: kern_return_t, firmware: UInt8) = (KERN_SUCCESS, 0)
     var readResponse: (status: kern_return_t, firmware: UInt8) = (KERN_SUCCESS, 0)
     var beforeWrite: ((String, [UInt8]) throws -> Void)?
@@ -565,8 +646,8 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
 
     func allKeys() -> [String] { Array(values.keys) }
 
-    func connection(for fixedRegister: SMCValue? = nil) -> SMCConnection {
-        SMCConnection { input, output, _ in
+    func connection(for fixedRegister: SMCValue? = nil, now: @escaping () -> TimeInterval = { 0 }) -> SMCConnection {
+        SMCConnection(now: now) { input, output, _ in
             let command = input[42]
             self.commands.append(command)
             if command == 8 {
@@ -585,6 +666,11 @@ private final class FakeSMC: SMCReading, @unchecked Sendable {
             }
             switch command {
             case 9: // keyInfo
+                if key == self.missNextKeyInfo {
+                    self.missNextKeyInfo = nil
+                    output[40] = 0x84
+                    return KERN_SUCCESS
+                }
                 output[28] = UInt8(register.bytes.count)
                 for (index, byte) in register.dataType.utf8.reversed().enumerated() {
                     output[32 + index] = byte

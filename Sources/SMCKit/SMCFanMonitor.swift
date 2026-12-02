@@ -42,11 +42,11 @@ public struct SMCFanMonitor: FanMonitoring {
 
     private final class MetadataCache: @unchecked Sendable {
         private let lock = NSLock()
-        private var fanNames: [Int: String?] = [:]
+        private var fanNames: [Int: String] = [:]
 
         func fanName(for index: Int, resolve: () -> String?) -> String? {
             if let cached = lock.withLock({ fanNames[index] }) { return cached }
-            let resolved = resolve()
+            guard let resolved = resolve() else { return nil }
             lock.withLock { fanNames[index] = resolved }
             return resolved
         }
