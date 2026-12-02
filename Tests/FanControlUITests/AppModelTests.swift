@@ -284,15 +284,20 @@ final class ThrottleTests: XCTestCase {
         h.control.writeDelayNanoseconds = 5_000_000
         await h.start()
 
+        let clock = ContinuousClock()
+        let start = clock.now
         for step in 0..<80 {
             h.model.setCustomSpeed(1200 + Double(step) * 50, for: 0, isFinal: false)
             try await Task.sleep(nanoseconds: 3_000_000)
         }
         h.model.setCustomSpeed(4321, for: 0, isFinal: true)
         await h.settle()
+        let dragged = clock.now - start
 
         let sent = h.control.targetCalls.filter { $0.fan == 0 }
-        XCTAssertLessThan(sent.count, 20, "live updates should be throttled, got \(sent.count)")
+        // One at once, one per interval after that, and the final value. A busy machine drags for longer.
+        let most = Int(dragged / .seconds(h.model.config.sliderThrottle)) + 2
+        XCTAssertLessThanOrEqual(sent.count, most, "live updates should be throttled")
         XCTAssertGreaterThan(sent.count, 1, "some live updates should go out while dragging")
         XCTAssertEqual(sent.last?.rpm, 4325)
         XCTAssertEqual(h.model.appliedRPM(for: 0), 4325, "shows the value the helper applied")
