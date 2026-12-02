@@ -9,13 +9,12 @@ final class ChangingFanRangeTests: XCTestCase {
         smc.raiseMaximumOn = "F0Md"
 
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 5779, lastSeenRevertID: nil)) {
-            guard case FanControlError.revertNotSeen(let revert) = $0 else {
-                return XCTFail("Expected a thermal revert, got \($0)")
+            guard case FanControlError.rejected = $0 else {
+                return XCTFail("The app would send full speed again at once after \($0)")
             }
-            XCTAssertEqual(revert.cause, .thermal)
-            XCTAssertEqual(revert.duringTargetWrite, true)
-            XCTAssertEqual(revert, controller.lastRevert)
         }
+        XCTAssertEqual(controller.lastRevert?.cause, .thermal)
+        XCTAssertEqual(controller.lastRevert?.duringTargetWrite, true)
         XCTAssertEqual(smc.writes, ["F0Md", "F0Md"])
         XCTAssertEqual(smc.mode, 0)
     }
@@ -53,11 +52,11 @@ final class ChangingFanRangeTests: XCTestCase {
         smc.missMaximumAfterWritingTarget = true
 
         XCTAssertThrowsError(try controller.setTarget(0, rpm: 5779, lastSeenRevertID: nil)) {
-            guard case FanControlError.revertNotSeen(let revert) = $0 else {
-                return XCTFail("Expected a thermal revert, got \($0)")
+            guard case FanControlError.rejected = $0 else {
+                return XCTFail("The app would send full speed again at once after \($0)")
             }
-            XCTAssertEqual(revert.cause, .thermal)
         }
+        XCTAssertEqual(controller.lastRevert?.cause, .thermal)
         XCTAssertEqual(smc.mode, 0)
     }
 

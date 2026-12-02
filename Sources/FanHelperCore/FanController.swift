@@ -184,9 +184,11 @@ package final class FanController {
             disconnected()
             throw FanControlError.requestEnded
         } catch HoldStopped.tooHot(let reason) {
-            if let revert = automaticRevert(.thermal, reason, duringTargetWrite: true, unconfirmedFan: unconfirmedFan) {
-                throw FanControlError.revertNotSeen(revert)
-            }
+            let revert = automaticRevert(.thermal, reason, duringTargetWrite: true, unconfirmedFan: unconfirmedFan)
+            // Full speed outlives a thermal revert in the app, which would send it again at once. If this
+            // fan's maximum rises whenever it is manual, that would never end.
+            guard belowMaximum else { throw FanControlError.rejected(reason) }
+            if let revert { throw FanControlError.revertNotSeen(revert) }
             try requireSeen(atRatedMaximum: false)
             throw FanControlError.rejected(reason)
         } catch FanControlError.revertNotSeen(let revert) {
