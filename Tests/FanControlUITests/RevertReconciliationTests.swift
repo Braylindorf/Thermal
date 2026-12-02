@@ -165,6 +165,40 @@ final class RevertReconciliationTests: XCTestCase {
         XCTAssertEqual(h.model.notice, .cooled)
     }
 
+    func testTheMacHasCooledWhateverTheSameHelperRevertedMeanwhile() async {
+        let h = await holding(.custom(rpm: 3250))
+        h.control.dropControl(reason: "Thermal trip", cause: .thermal, failsafe: true)
+        await h.poll()
+        // Nothing is left of the user's choices for this one to end.
+        h.control.dropControl(reason: "Fan 1 left manual control.", cause: .hardware, failsafe: true)
+        await h.poll()
+        XCTAssertEqual(h.model.notice, .failsafe(hottestCelsius: 70))
+
+        h.control.failsafe = false
+        await h.poll()
+        XCTAssertEqual(h.model.notice, .cooled)
+    }
+
+    /// While the Mac sleeps, the helper leaves once it has cooled, and the next one knows of no trip.
+    func testTheNoticeAfterASleepIsAboutTheHelperThatAnswersThen() async {
+        for stillHot in [false, true] {
+            let h = await holding(.custom(rpm: 3250))
+            h.control.dropControl(reason: "Thermal trip", cause: .thermal, failsafe: true)
+            await h.poll()
+            await h.model.systemWillSleep()
+            if !stillHot { h.control.dropControl(reason: nil) }
+            await h.model.systemDidWake()
+            await h.settle()
+            XCTAssertEqual(h.model.notice, stillHot ? .failsafe(hottestCelsius: 70) : .cooled)
+            guard stillHot else { continue }
+
+            // That helper crashes, so the next one can't say whether the Mac has cooled.
+            h.control.dropControl(reason: nil)
+            await h.poll()
+            XCTAssertEqual(h.model.notice, .thermalReverted)
+        }
+    }
+
     func testTheFirstSnapshotOfAThermalRevertDoesNotCountLostFullSpeedAsABenignLoss() async {
         let h = Harness { $0.maxReapplies = 0 }
         await h.start()

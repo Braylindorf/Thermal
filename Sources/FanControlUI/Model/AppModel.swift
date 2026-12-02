@@ -317,8 +317,10 @@ public final class AppModel {
     /// The interval the poll loop is sleeping through right now (nil while it isn't sleeping).
     @ObservationIgnored private var loopInterval: TimeInterval?
     @ObservationIgnored private var lastSeenRevert: AutomaticRevert?
-    /// A failsafe can start with every fan on Auto, without reporting a revert.
-    @ObservationIgnored private var thermalRevertAwaitingCooldownID: String?
+    /// After a thermal revert, the last revert of the helper that made it. Only an answer that names
+    /// it can say that the Mac has cooled: a helper that has replaced that one knows of no trip. Nil
+    /// for a failsafe that started with every fan on Auto, without a revert.
+    @ObservationIgnored private var helperOfTripLastRevertID: String?
     /// Which revert the last usable target snapshot had already accounted for.
     @ObservationIgnored private var reconciledRevertID: String?
     /// Rated ranges belong to the hardware and outlast a failed read.
@@ -1153,10 +1155,7 @@ public final class AppModel {
         // In the heat the helper takes nothing but full speed, even when it had nothing to revert. An
         // overlapping write may already have found it cooled down.
         if targetsAreCurrent, state.thermalFailsafeActive {
-            if notice != .thermalReverted, !failsafeTookControl,
-               state.lastAutomaticRevert?.id != thermalRevertAwaitingCooldownID {
-                thermalRevertAwaitingCooldownID = nil
-            }
+            if helperOfTripLastRevertID != nil { helperOfTripLastRevertID = state.lastAutomaticRevert?.id }
             stopChoices(through: revision, keepingFullSpeed: true, notice: .failsafe(hottestCelsius: state.hottestCelsius))
         }
         // A snapshot that overlaps a write may predate it. Only its targets need checking again.
@@ -1182,7 +1181,7 @@ public final class AppModel {
         guard let revert, lastSeenRevert.map({ revert.uptime > $0.uptime }) ?? true else { return }
         lastSeenRevert = revert
         let thermal = revert.cause == .thermal
-        if thermal { thermalRevertAwaitingCooldownID = revert.id }
+        if thermal { helperOfTripLastRevertID = revert.id }
         guard hasHeardFromHelper else { return }
         let report: ControlNotice = thermal ? .thermalReverted : .reverted(reason: revert.reason)
         let stopped = stopChoices(through: revision, keepingFullSpeed: thermal, notice: report)
@@ -1219,10 +1218,10 @@ public final class AppModel {
 
     private func updateFailsafeNotice(_ state: HelperState) {
         if !state.thermalFailsafeActive {
-            if state.lastAutomaticRevert?.id == thermalRevertAwaitingCooldownID { thermalRevertAwaitingCooldownID = nil }
+            if state.lastAutomaticRevert?.id == helperOfTripLastRevertID { helperOfTripLastRevertID = nil }
             if failsafeTookControl || notice == .thermalReverted {
                 // A restarted helper may have forgotten the trip even if the Mac is still warm.
-                notice = suspendedIntent.map { _ in thermalRevertAwaitingCooldownID == nil ? .cooled : .thermalReverted }
+                notice = suspendedIntent.map { _ in helperOfTripLastRevertID == nil ? .cooled : .thermalReverted }
             }
         } else if suspendedIntent == nil && hasCustomIntent {
             // Full speed is untouched by the failsafe, so nothing was taken away.
@@ -1738,9 +1737,13 @@ public final class AppModel {
         latestTemperatures = []
         latestTemperaturesAreComplete = false
         hasReadTemperatures = false
+        // The helper may have left during the sleep because the Mac had cooled, so whichever answers
+        // first is believed.
+        if failsafeTookControl { helperOfTripLastRevertID = nil }
         isAsleep = false
         refreshOwed = true
         await refresh()
+        if failsafeActive, failsafeTookControl { helperOfTripLastRevertID = helperState?.lastAutomaticRevert?.id }
         if power == powerGeneration, started { startPolling() }
     }
 
