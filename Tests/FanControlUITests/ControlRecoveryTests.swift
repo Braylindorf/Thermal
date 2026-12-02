@@ -631,7 +631,9 @@ final class LaunchAndWakeRecoveryTests: XCTestCase {
     }
 
     func testSuccessfulEmptyFanReadFinishesStartupAndLetsTheHelperGo() async {
-        let h = Harness()
+        let store = InMemoryPreferenceStore()
+        seed(store, intent: [0: .custom(rpm: 3000)])
+        let h = Harness(store: store)
         h.fans.error = .hardwareUnavailable("Fan read failed.")
         await h.start()
         XCTAssertFalse(h.model.helperCanSleep)
@@ -641,6 +643,8 @@ final class LaunchAndWakeRecoveryTests: XCTestCase {
         await h.poll()
         XCTAssertTrue(h.model.isFanless)
         XCTAssertTrue(h.model.helperCanSleep)
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(PreferencesCoder(store: store).loadIntent(), [0: .custom(rpm: 3000)])
         await waitUntil { h.control.disconnectCount > 0 }
         XCTAssertGreaterThan(h.control.disconnectCount, 0)
     }

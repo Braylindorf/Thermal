@@ -930,18 +930,20 @@ public final class AppModel {
     /// Applied once the helper and fan readings are both available after launch.
     private func performLaunchRestore() {
         guard let state = helperState else { return }
-        if settings.restoreOnLaunch && hasCustomIntent {
+        if !settings.restoreOnLaunch && !intent.isEmpty {
+            intent = [:]
+            persistIntent()
+        }
+        // An empty fan inventory leaves nothing to restore or keep the helper awake for.
+        if latestFans.isEmpty { intent = [:] }
+        if hasCustomIntent {
             if state.thermalFailsafeActive && !intentIsFullSpeedOnly {
                 suspend(with: .failsafe(hottestCelsius: state.hottestCelsius))
             } else {
                 applyIntent()
             }
-        } else {
-            if !settings.restoreOnLaunch && !intent.isEmpty {
-                intent = [:]
-                persistIntent()
-            }
-            if !state.forcedTargets.isEmpty { enqueue(.allAuto) }
+        } else if !state.forcedTargets.isEmpty {
+            enqueue(.allAuto)
         }
     }
 
