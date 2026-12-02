@@ -83,6 +83,8 @@ final class VirtualTime: @unchecked Sendable {
     private(set) var awake: TimeInterval = 0
     /// The app isn't getting any time to run. What it waits for has to wait for it.
     var appIsStopped = false
+    /// How long the app has been able to run.
+    private(set) var appRunning: TimeInterval = 0
     private var timers: [Int: Timer] = [:]
     private var nextID = 0
 
@@ -108,6 +110,7 @@ final class VirtualTime: @unchecked Sendable {
     func spend(_ seconds: TimeInterval) {
         now += seconds
         awake += seconds
+        if !appIsStopped { appRunning += seconds }
     }
 
     func sleep(_ seconds: TimeInterval) { now += seconds }

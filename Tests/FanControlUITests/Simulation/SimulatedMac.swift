@@ -241,11 +241,20 @@ final class SimulatedHelper {
     }
 
     private func restartTimer(_ interval: Int) {
-        time.cancel(tickTimer)
         tickInterval = interval
-        tickTimer = time.after(Double(interval) + Double.random(in: 0...0.1, using: &hardware.random)) { [self] in
+        scheduleTick(due: time.awake + Double(interval), interval)
+    }
+
+    /// Repeats by itself, like the daemon's, until the tick or anything else changes the interval or
+    /// ends the helper. Each may come late, which doesn't put off the next one. Those missed
+    /// meanwhile are skipped.
+    private func scheduleTick(due: TimeInterval, _ interval: Int) {
+        time.cancel(tickTimer)
+        let leeway = Double.random(in: 0...(interval == 2 ? 0.1 : 5), using: &hardware.random)
+        tickTimer = time.after(due - time.awake + leeway) { [self] in
+            let passed = ((time.awake - due) / Double(interval)).rounded(.down) + 1
+            scheduleTick(due: due + passed * Double(interval), interval)
             perform { $0.tick() }
-            restartTimer(interval)
         }
     }
 
@@ -313,12 +322,24 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
     private(set) var lastToldRevert: String?
     private(set) var wasToldOfHandBack = false
     private(set) var wasToldOfNonThermalRevert = false
-    /// When the app asked for the last answer it got, and whether that said the Mac was too hot.
-    private(set) var lastAnswer: (asked: Int, isLatched: Bool)?
+    /// Whether the last answer the app got said that the Mac was too hot.
+    private(set) var lastAnswerIsLatched: Bool?
+    /// The app takes no notice of answers that reach it while it is asleep.
+    var isListening: () -> Bool = { true }
+    /// When the app sent the first request whose answer told it of each revert.
+    private var tellings: [String: Telling] = [:]
+    private struct Telling {
+        var asked: (moment: Int, time: TimeInterval)
+        var cause: AutomaticRevert.Cause
+        /// When it first heard which revert that was. A refused speed doesn't say.
+        var named: Int?
+    }
+    /// What the user chose after this, no revert the app has been told of can have ended.
+    var lastAskedAboutARevert: Int { tellings.values.map(\.asked.moment).max() ?? 0 }
     /// The revert the app found when it first heard from the helper, which was about an earlier launch.
     private(set) var firstFoundRevert: String?
     private var hasHeldASpeed = false
-    /// When the user last chose something for each fan.
+    /// When the user last chose something for each fan. These times count only while the app can run.
     private(set) var choices: [Int: (moment: Int, time: TimeInterval)] = [:]
     /// The last speed for each fan that reached the helper, and when the user had chosen it.
     private var received: [Int: Received] = [:]
@@ -330,7 +351,7 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
 
     init(mac: SimulatedMac) { self.mac = mac }
 
-    func noteChoice(_ fan: Int) { choices[fan] = (mac.time.newID(), mac.time.awake) }
+    func noteChoice(_ fan: Int) { choices[fan] = (mac.time.newID(), mac.time.appRunning) }
 
     func die() {
         isDead = true
@@ -352,7 +373,7 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
         guard let link else { throw FanControlError.helperUnreachable("The helper could not be started.") }
         do {
             return try await withCheckedThrowingContinuation { continuation in
-                let id = time.newID()
+                let id = time.newID(), asked = time.appRunning
                 var isAnswered = false
                 func answer(_ result: Result<T, FanControlError>) {
                     guard !isAnswered else { return }
@@ -366,11 +387,12 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
                 lastArrival = max(lastArrival, time.awake + mac.latency())
                 time.after(lastArrival - time.awake) { [mac] in
                     link.helper.request(link, checksIn: checksIn, attempting: attempt) { controller in
-                        let result = action(controller, link)
+                        let result = action(controller, link), lastRevert = controller.lastRevert
                         guard !mac.losesReply() else { return }
                         time.after(mac.latency(), isApp: true) {
                             guard !link.isClosed, !isAnswered else { return }
-                            if case .success(let value) = result, let state = value as? HelperState { self.told(state, asked: id) }
+                            if case .success(let value) = result, let state = value as? HelperState { self.told(state, asked: (id, asked)) }
+                            if case .failure(.revertNotSeen) = result { self.heard(of: lastRevert, asked: (id, asked)) }
                             answer(result)
                         }
                     }
@@ -385,18 +407,38 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
         }
     }
 
-    private func told(_ state: HelperState, asked: Int) {
-        defer { lastAnswer = (asked, state.thermalFailsafeActive) }
+    private func told(_ state: HelperState, asked: (moment: Int, time: TimeInterval)) {
+        defer { lastAnswerIsLatched = state.thermalFailsafeActive }
         mac.trace("told: held \(state.forcedTargets.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }), latched \(state.thermalFailsafeActive), last revert \(state.lastAutomaticRevert.map { "\($0.cause) \($0.id.prefix(4))" } ?? "none")")
         if state.thermalFailsafeActive { wasToldOfHandBack = true }
-        if lastAnswer == nil, !hasHeldASpeed {
+        if lastAnswerIsLatched == nil, !hasHeldASpeed {
             firstFoundRevert = state.lastAutomaticRevert?.id
             lastToldRevert = firstFoundRevert
         }
+        heard(of: state.lastAutomaticRevert, isNamed: true, asked: asked)
         guard let revert = state.lastAutomaticRevert, revert.id != lastToldRevert else { return }
         wasToldOfHandBack = true
         if revert.cause != .thermal { wasToldOfNonThermalRevert = true }
         lastToldRevert = revert.id
+    }
+
+    private func heard(of revert: AutomaticRevert?, isNamed: Bool = false, asked: (moment: Int, time: TimeInterval)) {
+        guard let revert, revert.id != firstFoundRevert, isListening() else { return }
+        var telling = tellings[revert.id] ?? Telling(asked: asked, cause: revert.cause)
+        if asked.moment < telling.asked.moment { telling.asked = asked }
+        if isNamed, telling.named == nil { telling.named = mac.time.newID() }
+        tellings[revert.id] = telling
+    }
+
+    /// A revert ends what the user chose before the app sent the request whose answer told of it.
+    private func checkChosenSince(_ fan: Int, _ rpm: Int, chosen: (moment: Int, time: TimeInterval), sent: Int) {
+        let isFull = rpm == mac.hardware.top(fan)
+        for telling in tellings.values where !(isFull && telling.cause == .thermal) {
+            // On a busy Mac the request may have left after the app had decided to send it.
+            guard let named = telling.named, named < sent,
+                  telling.asked.time - chosen.time > SimulatedMac.longestThreadDelay else { continue }
+            mac.violation("held \(rpm) on fan \(fan), chosen before the app asked about the \(telling.cause) revert")
+        }
     }
 
     /// A speed the helper was sent before it took the fans back for anything but heat is over, until
@@ -432,7 +474,8 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
     func setTarget(fanIndex: Int, rpm: Int, lastSeenRevertID: String?) async throws -> Int {
         // On a busy Mac the app may have let go of this before the user's latest choice.
         let choice = choices[fanIndex] ?? (0, -.infinity)
-        let isSettled = mac.time.awake - choice.time > SimulatedMac.longestThreadDelay
+        let sent = mac.time.newID()
+        let isSettled = mac.time.appRunning - choice.time > SimulatedMac.longestThreadDelay
         return try await request(timeout: 12, attempting: (fanIndex, rpm)) { [mac] controller, link in
             let earlier = self.received[fanIndex]
             self.received[fanIndex] = isSettled ? Received(rpm: rpm, chosen: choice.moment, arrived: mac.time.newID()) : nil
@@ -442,6 +485,7 @@ final class SimulatedControl: FanControlService, @unchecked Sendable {
                 let applied = try controller.setTarget(fanIndex, rpm: rpm, lastSeenRevertID: lastSeenRevertID) { link.isClosed }
                 mac.count("accepted speed")
                 mac.checkAccepted(fanIndex, applied, at: hottest, from: self, by: link.helper)
+                self.checkChosenSince(fanIndex, applied, chosen: choice, sent: sent)
                 self.checkNotOver(fanIndex, rpm, chosen: choice.moment, earlier: earlier, by: link.helper)
                 self.hasHeldASpeed = true
                 if applied < mac.hardware.top(fanIndex) { (self.wasToldOfHandBack, self.wasToldOfNonThermalRevert) = (false, false) }
@@ -487,7 +531,8 @@ final class SimulatedMac: @unchecked Sendable {
     private(set) var violations: [String] = []
     private(set) var counts: [String: Int] = [:]
     private var hotSince: TimeInterval?
-    /// launchd waits before it starts a program again that it has only just started.
+    /// launchd lets this much time pass between two starts of a program.
+    private static let startInterval: TimeInterval = 10
     private var lastStart = -Double.infinity
 
     init(seed: UInt64) {
@@ -527,18 +572,26 @@ final class SimulatedMac: @unchecked Sendable {
     }
 
     func connect() -> SimulatedLink? {
-        if helper?.isRunning != true {
-            guard time.now - lastStart > 1 else { return nil }
-            lastStart = time.now
-            helper = SimulatedHelper(hardware: hardware, time: time) { [unowned self] in violation($0) }
-        }
-        guard let helper else { return nil }
+        startHelper()
+        guard let helper, helper.isRunning else { return nil }
         let link = SimulatedLink(helper: helper)
         helper.connect(link)
         return link
     }
 
-    func crashHelper() { helper?.stop() }
+    private func startHelper() {
+        guard helper?.isRunning != true, time.now - lastStart >= Self.startInterval else { return }
+        lastStart = time.now
+        helper = SimulatedHelper(hardware: hardware, time: time) { [unowned self] in violation($0) }
+    }
+
+    /// launchd starts it again by itself, which it doesn't do for a helper that has exited.
+    func crashHelper() {
+        guard let helper, helper.isRunning else { return }
+        helper.stop()
+        // A little over, so that rounding can't make it come too early.
+        time.after(lastStart + Self.startInterval - time.now + 0.01, duringSleep: true) { [unowned self] in startHelper() }
+    }
 
     // MARK: Safety
 

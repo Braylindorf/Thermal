@@ -47,6 +47,48 @@ final class ControlSimulationTests: XCTestCase {
         XCTAssertGreaterThan(logs[0].count, 20)
         XCTAssertEqual(logs[0], logs[1])
     }
+
+    func testACrashedHelperStartsAgainAndHandsItsFansBackWithoutAnApp() async {
+        for (runs, wait) in [(3.0, 8.0), (30, 1)] {
+            let mac = SimulatedMac(seed: 1)
+            _ = await MainThreadJobs.run(delaying: { _ in false }) {
+                let control = SimulatedControl(mac: mac)
+                Task { _ = try? await control.setTarget(fanIndex: 0, rpm: 3200, lastSeenRevertID: nil) }
+                // Too short for the silence to end it.
+                await mac.time.advance(runs) {}
+                XCTAssertEqual(mac.hardware.manual, [0: 3200])
+                mac.crashHelper()
+                control.die()
+                if wait > 1 {
+                    await mac.time.advance(wait - 2) {}
+                    XCTAssertEqual(mac.hardware.manual, [0: 3200], "launchd lets ten seconds pass between two starts")
+                    XCTAssertNil(mac.connect())
+                }
+                await mac.time.advance(2) {}
+                XCTAssertTrue(mac.hardware.manual.isEmpty, "after running for \(runs) s")
+                await mac.time.advance(5) {}
+                XCTAssertFalse(mac.helper?.isRunning ?? true, "with nothing left to do")
+                let start = mac.helper?.startedAt
+                await mac.time.advance(30) {}
+                XCTAssertEqual(mac.helper?.startedAt, start, "only a crash brings it back")
+            }
+        }
+    }
+
+    func testAHelperThatHasExitedSetsNoMoreTimers() async {
+        let mac = SimulatedMac(seed: 1)
+        _ = await MainThreadJobs.run(delaying: { _ in false }) {
+            let control = SimulatedControl(mac: mac)
+            Task { _ = await control.status() }
+            await mac.time.advance(1) {}
+            await control.disconnectIfIdle()
+            await mac.time.advance(5) {}
+            XCTAssertFalse(mac.helper?.isRunning ?? true)
+            let before = mac.time.newID()
+            await mac.time.advance(120) {}
+            XCTAssertEqual(mac.time.newID(), before + 1)
+        }
+    }
 }
 
 @MainActor
@@ -375,6 +417,7 @@ final class ControlSimulation {
         }
         let model = AppModel(services: AppServices(fans: hardware, temperatures: hardware, control: control),
                              store: store, loginItem: FakeLoginItem(), configuration: configuration)
+        control.isListening = { [weak model] in MainActor.assumeIsolated { model?.isAsleep == false } }
         if chance(0.1) { model.settings.restoreOnLaunch.toggle() }
         count("relaunch")
         app = Launch(model: model, control: control, store: store, activity: activity)
@@ -427,7 +470,7 @@ final class ControlSimulation {
         for (fan, mode) in lastIntent.sorted(by: { $0.key < $1.key }) where mode.isCustom && model.mode(for: fan) != mode {
             if suspended[fan] != mode { fail("fan \(fan) lost \(describe(mode)) without a way to restore it") }
             if !app.control.wasToldOfHandBack && !gaveUp { fail("fan \(fan) lost \(describe(mode)) though the helper never took it") }
-            if !gaveUp, let answer = app.control.lastAnswer, !answer.isLatched, (app.control.choices[fan]?.moment ?? 0) > answer.asked {
+            if !gaveUp, app.control.lastAnswerIsLatched == false, (app.control.choices[fan]?.moment ?? 0) > app.control.lastAskedAboutARevert {
                 fail("fan \(fan) lost \(describe(mode)), chosen after the app asked about the revert")
             }
             if mode == .custom(rpm: hardware.top(fan)), !app.control.wasToldOfNonThermalRevert, !gaveUp, !hardware.faults.fanReadsFail {
