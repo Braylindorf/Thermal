@@ -10,7 +10,7 @@ package protocol FanHardware: AnyObject {
     func hold(_ index: Int, rpm: Int, checkSafety: () throws -> Void) throws
     func setAuto(_ index: Int) throws -> Bool
     func clearUnlock() throws -> Bool
-    func hottestTemperature() -> (key: String, celsius: Double)?
+    func temperatureScan() -> (hottest: (key: String, celsius: Double)?, hadReadFailure: Bool)
 }
 
 extension SMCFanHardware: FanHardware {}
@@ -196,10 +196,11 @@ package final class FanController {
     @discardableResult
     private func checkTemperature(fresh: Bool, revertOnTrip: Bool = true) -> String? {
         if fresh || clock() - lastThermalCheck >= 2 {
-            hottest = hardware.hottestTemperature().flatMap { $0.celsius.isFinite ? $0 : nil }
+            let scan = hardware.temperatureScan()
+            hottest = scan.hottest.flatMap { $0.celsius.isFinite ? $0 : nil }
             lastThermalCheck = clock()
             if let hottest {
-                if hottest.celsius < FanSafetyLimits.thermalResumeCelsius {
+                if hottest.celsius < FanSafetyLimits.thermalResumeCelsius && !scan.hadReadFailure {
                     thermalFailsafe = false
                 } else if hottest.celsius >= FanSafetyLimits.thermalFailsafeCelsius {
                     thermalFailsafe = true

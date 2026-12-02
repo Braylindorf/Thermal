@@ -203,6 +203,74 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(try controller.setTarget(0, rpm: 6000), 6000)
     }
 
+    func testBusyHotSensorDoesNotClearTheCooldownLatch() throws {
+        let smc = SimulatedSMC(hasUnlock: false)
+        let controller = smc.controller()
+        controller.start()
+        _ = try controller.setTarget(0, rpm: 1200)
+        smc.values["Tp02"]?.bytes = SimulatedSMC.float(104)
+        smc.now = 2
+        controller.tick()
+        controller.disconnected()
+
+        smc.values["Tp02"]?.bytes = SimulatedSMC.float(96)
+        smc.failNext(.read, "Tp02", (kIOReturnBusy, 0))
+        smc.now = 4
+        controller.tick()
+        XCTAssertTrue(controller.state().thermalFailsafeActive)
+        XCTAssertEqual(controller.nextTickDelay(clientConnected: false), 60)
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 1200))
+        XCTAssertEqual(try controller.setTarget(0, rpm: 6000), 6000)
+    }
+
+    func testDormantSensorStopsBlockingCooldownEvenWhenRechecked() {
+        let smc = SimulatedSMC(hasUnlock: false)
+        let controller = smc.controller()
+        controller.start()
+        smc.values["Tp02"]?.bytes = SimulatedSMC.float(104)
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 1200)) // Scan 1
+        var failedReads = 0
+        smc.failure = { command, key in
+            guard command == .read && key == "Tp02" else { return nil }
+            failedReads += 1
+            return (kIOReturnBusy, 0)
+        }
+
+        for _ in 2...4 {
+            smc.now += 2
+            controller.tick()
+            XCTAssertTrue(controller.state().thermalFailsafeActive)
+        }
+        smc.now += 2
+        controller.tick() // Scan 5, the first scan with Tp02 already dormant.
+        XCTAssertEqual(failedReads, 3)
+        XCTAssertFalse(controller.state().thermalFailsafeActive)
+
+        smc.values["Tp01"]?.bytes = SimulatedSMC.float(104)
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 1200)) // Scan 6
+        for _ in 7..<15 {
+            smc.now += 2
+            controller.tick()
+        }
+        smc.values["Tp01"]?.bytes = SimulatedSMC.float(60)
+        smc.now += 2
+        controller.tick() // Scan 15 rechecks dormant keys.
+        XCTAssertEqual(failedReads, 4)
+        XCTAssertFalse(controller.state().thermalFailsafeActive)
+    }
+
+    func testImplausibleSensorValueDoesNotBlockCooldown() {
+        let smc = SimulatedSMC(hasUnlock: false)
+        let controller = smc.controller()
+        controller.start()
+        smc.values["Tp02"]?.bytes = SimulatedSMC.float(104)
+        XCTAssertThrowsError(try controller.setTarget(0, rpm: 1200))
+        smc.values["Tp02"]?.bytes = SimulatedSMC.float(128)
+        smc.now = 2
+        controller.tick()
+        XCTAssertNil(controller.nextTickDelay(clientConnected: false))
+    }
+
     func testIdleFailsafeSurvivesUnreadableTemperaturesUntilBelowResume() throws {
         let smc = SimulatedSMC(hasUnlock: false)
         let controller = smc.controller()
@@ -328,8 +396,8 @@ final class RecoveryTests: XCTestCase {
         smc.values["Tp02"]?.bytes = SimulatedSMC.float(110)
         smc.failNext(.keyInfo, "Tp02", (KERN_SUCCESS, 0x84), times: 2)
         let hardware = smc.connection().fanHardware()
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 60)
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 110)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 60)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 110)
     }
 
     func testManualControlReturnsAsSoonAsSensorsCanBeListed() throws {

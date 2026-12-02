@@ -15,13 +15,13 @@ package final class SMCFanHardware {
     private var missingKeyIndices: [Int]?
     private var nextEnumerationScan = 1
     private var quickEnumerationRetries = 3
-    private var implausibleStreak: [String: Int] = [:]
+    private var unusableTemperatureStreak: [String: Int] = [:]
     private var dormantTemperatureKeys: Set<String> = []
     private var thermalScanCount = 0
     /// Fans whose manual mode was requested and not yet answered with a confirmed Auto write.
     private var manualRequested: Set<Int> = []
 
-    /// Number of consecutive implausible reads before a sensor key is moved off the 2-second
+    /// Number of consecutive unusable scans before a sensor key is moved off the 2-second
     /// hot scan list into the periodic recheck bucket.
     private static let dormantThreshold = 3
     /// How often (in scans) dormant keys are re-sampled in case a probe wakes up later.
@@ -132,40 +132,37 @@ package final class SMCFanHardware {
         return true
     }
 
-    package func hottestTemperature() -> (key: String, celsius: Double)? {
+    package func temperatureScan() -> (hottest: (key: String, celsius: Double)?, hadReadFailure: Bool) {
         thermalScanCount += 1
         discoverTemperatureKeys()
-        let includeDormant = dormantTemperatureKeys.isEmpty
-            || thermalScanCount % Self.dormantRecheckInterval == 0
-
-        var hottest = scanTemperatureKeys(includeDormant: includeDormant)
-        if hottest == nil && !includeDormant {
-            hottest = scanTemperatureKeys(includeDormant: true)
-        }
-        return hottest
-    }
-
-    private func scanTemperatureKeys(includeDormant: Bool) -> (key: String, celsius: Double)? {
+        let dormant = dormantTemperatureKeys
         var hottest: (key: String, celsius: Double)?
-        for key in temperatureKeys {
-            let isDormant = dormantTemperatureKeys.contains(key)
-            if isDormant && !includeDormant { continue }
-            if let temperature = (try? readRegister(key))?.doubleValue,
+        var hadReadFailure = false
+
+        func sample(_ key: String, isDormant: Bool) {
+            let reading = try? readRegister(key)
+            if let temperature = reading?.doubleValue,
                FanSafetyLimits.isPlausibleCelsius(temperature) {
-                implausibleStreak[key] = 0
+                unusableTemperatureStreak[key] = 0
                 if isDormant { dormantTemperatureKeys.remove(key) }
                 if temperature > (hottest?.celsius ?? -Double.infinity) {
                     hottest = (key, temperature)
                 }
-            } else {
-                let streak = (implausibleStreak[key] ?? 0) + 1
-                implausibleStreak[key] = streak
+            } else if !isDormant {
+                if reading == nil { hadReadFailure = true }
+                let streak = (unusableTemperatureStreak[key] ?? 0) + 1
+                unusableTemperatureStreak[key] = streak
                 if streak >= Self.dormantThreshold {
                     dormantTemperatureKeys.insert(key)
                 }
             }
         }
-        return hottest
+
+        for key in temperatureKeys where !dormant.contains(key) { sample(key, isDormant: false) }
+        if !dormant.isEmpty && (hottest == nil || thermalScanCount % Self.dormantRecheckInterval == 0) {
+            for key in temperatureKeys where dormant.contains(key) { sample(key, isDormant: true) }
+        }
+        return (hottest, hadReadFailure)
     }
 
     private func discoverTemperatureKeys() {

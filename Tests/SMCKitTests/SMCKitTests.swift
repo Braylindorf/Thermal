@@ -182,7 +182,7 @@ final class SMCKitTests: XCTestCase {
             "Pbad": float("Pbad", 200)
         ]
         let hardware = smc.hardware()
-        let hottest = hardware.hottestTemperature()
+        let hottest = hardware.temperatureScan().hottest
         XCTAssertEqual(hottest?.celsius, 96)
         XCTAssertEqual(hottest?.key, "TG0P")
         XCTAssertEqual(smc.metadataReads.sorted(), ["TC0P", "TG0P", "Tbad", "Tnan", "Tsen", "Tzer"])
@@ -192,15 +192,15 @@ final class SMCKitTests: XCTestCase {
         smc.reads.removeAll()
         smc.values.removeValue(forKey: "TG0P")
         smc.values["Tzer"] = float("Tzer", 500)
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 65)
         smc.values["Tzer"] = float("Tzer", 105)
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 105)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 105)
         XCTAssertEqual(smc.metadataReads.count, 6)
 
         // When only implausible readings remain, there is no reading and the failsafe engages.
         smc.values.removeValue(forKey: "TC0P")
         smc.values["Tzer"] = float("Tzer", -1)
-        XCTAssertNil(hardware.hottestTemperature())
+        XCTAssertNil(hardware.temperatureScan().hottest)
     }
 
     func testMissingFNumWithLiveSMCReturnsZeroFans() throws {
@@ -287,21 +287,21 @@ final class SMCKitTests: XCTestCase {
         smc.indexReads.removeAll()
         let hardware = connection.fanHardware()
 
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 65)
         XCTAssertEqual(smc.indexReads, [0, 1, 2, 3])
         smc.keyTable[2] = "Txyz"
         smc.indexReads.removeAll()
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 104)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 104)
         XCTAssertEqual(smc.indexReads, [2, 3])
-        XCTAssertEqual(hardware.hottestTemperature()?.key, "Txyz")
+        XCTAssertEqual(hardware.temperatureScan().hottest?.key, "Txyz")
 
         smc.indexReads.removeAll()
         for _ in 0..<5 {
-            XCTAssertEqual(hardware.hottestTemperature()?.celsius, 104)
+            XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 104)
         }
         XCTAssertTrue(smc.indexReads.isEmpty)
         for _ in 0..<14 {
-            XCTAssertEqual(hardware.hottestTemperature()?.celsius, 104)
+            XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 104)
         }
         XCTAssertEqual(smc.indexReads, [3])
     }
@@ -434,22 +434,22 @@ final class SMCKitTests: XCTestCase {
 
         // First 3 scans classify Tzer and Tsen as dormant.
         for _ in 0..<3 {
-            XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
+            XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 65)
         }
         smc.reads.removeAll()
 
         // Scan 4 only polls live sensor TC0P, skipping dormant Tzer and Tsen.
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 65)
         XCTAssertEqual(smc.reads, ["TC0P"])
 
         // If Tzer wakes up later, the periodic recheck (scan 15) picks it up and promotes it back.
         smc.values["Tzer"] = float("Tzer", 92)
         for _ in 5..<15 {
-            XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
+            XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 65)
         }
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 92)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 92)
         smc.reads.removeAll()
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 92)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 92)
         XCTAssertTrue(smc.reads.contains("Tzer"), "woken sensor returns to hot scan")
     }
 
@@ -460,11 +460,11 @@ final class SMCKitTests: XCTestCase {
         smc.unreadableValues = ["TC0P"]
         let hardware = smc.hardware()
 
-        XCTAssertNil(hardware.hottestTemperature())
+        XCTAssertNil(hardware.temperatureScan().hottest)
         smc.unreadableValues.removeAll()
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 65)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 65)
         smc.unreadableMetadata.removeAll()
-        XCTAssertEqual(hardware.hottestTemperature()?.celsius, 95)
+        XCTAssertEqual(hardware.temperatureScan().hottest?.celsius, 95)
         XCTAssertEqual(smc.metadataReads.sorted(), ["TC0P", "TG0P", "TG0P", "TG0P"])
     }
 }

@@ -567,8 +567,8 @@ private final class FakeHardware: FanHardware {
         return true
     }
 
-    func hottestTemperature() -> (key: String, celsius: Double)? {
-        if !nextHottest.isEmpty { return ("Tp01", nextHottest.removeFirst()) }
-        return hottest.map { ("Tp01", $0) }
+    func temperatureScan() -> (hottest: (key: String, celsius: Double)?, hadReadFailure: Bool) {
+        if !nextHottest.isEmpty { return (("Tp01", nextHottest.removeFirst()), false) }
+        return (hottest.map { ("Tp01", $0) }, false)
     }
 }
