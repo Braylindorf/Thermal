@@ -673,10 +673,12 @@ public final class AppModel {
     private var keepsSpeeds: Bool {
         guard !isAsleep, !isQuitting else { return false }
         if controlAvailable { return !forcedTargets.isEmpty || hasSpeedForHelper }
-        // Keep the last targets for reconciliation. Only a good Auto reading after the last write
-        // can tell us the activity is no longer needed.
-        return !forcedTargets.isEmpty
-            && (latestFanReadGeneration != controlGeneration || latestFans.contains(where: \.isForced))
+        guard !forcedTargets.isEmpty else { return false }
+        // Keep the targets for reconciliation. Release the activity only after a fresh Auto
+        // reading that includes every fan the helper last held.
+        if latestFanReadGeneration != controlGeneration || latestFans.contains(where: \.isForced) { return true }
+        let readFanIndices = Set(latestFans.map(\.index))
+        return !readFanIndices.isSuperset(of: forcedTargets.keys)
     }
 
     private func updateActivity() {

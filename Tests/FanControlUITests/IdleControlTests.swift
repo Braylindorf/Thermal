@@ -84,6 +84,13 @@ final class IdleControlTests: XCTestCase {
         await h.poll()
         XCTAssertEqual(h.activity.held, 1, "hardware still shows a held fan")
 
+        // A read that omits the last held fan cannot confirm that it is back on Auto.
+        for incomplete in [[], [FakeFans.standard[1]]] {
+            h.fans.fans = incomplete
+            await h.poll()
+            XCTAssertEqual(h.activity.held, 1)
+        }
+
         h.fans.fans = FakeFans.standard
         h.control.forced = [:]
         await h.poll()
