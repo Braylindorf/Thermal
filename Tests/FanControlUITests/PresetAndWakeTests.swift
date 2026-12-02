@@ -3,6 +3,146 @@ import XCTest
 import FanControlCore
 @testable import FanControlUI
 
+/// When a saved preset's chip is lit. The fakes' CPU is at 66 °C, and they have no storage sensor.
+@MainActor
+final class SavedPresetInEffectTests: XCTestCase {
+    private func cpuPreset(_ start: Double, _ full: Double) -> SavedPreset {
+        SavedPreset(name: "Curve", modes: [0: .sensorBased(SensorCurve(sensor: .group(.cpu), minTempC: start, maxTempC: full))])
+    }
+
+    /// A started model that holds fan 0 at 3,200 RPM and has this preset saved.
+    private func holding3200(saved preset: SavedPreset) async -> Harness {
+        let h = Harness()
+        await h.start()
+        h.model.setCustomSpeed(3200, for: 0, isFinal: true)
+        await h.settle()
+        h.model.settings.savedPresets = [preset]
+        h.control.clearCalls()
+        return h
+    }
+
+    func testACurvePresetIsActiveOnceAppliedAndStaysSoWhileItsSpeedMoves() async {
+        let preset = cpuPreset(90, 100)
+        let h = await holding3200(saved: preset)
+        let first = Gate()
+        h.control.writeGate = first
+        h.model.applySavedPreset(preset)
+        await waitUntil { first.waiting == 1 }
+        XCTAssertEqual(h.control.targetCalls.map(\.rpm), [1200])
+        XCTAssertEqual(h.control.forced, [0: 3200])
+        XCTAssertNil(h.model.activeSavedPresetID, "the fan is still held at the old speed")
+        first.open()
+        await waitUntil { h.model.forcedTargets == [0: 1200] }
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        await h.settle()
+
+        let next = Gate()
+        h.control.writeGate = next
+        h.temperatures.set("Tp02", 95)
+        await h.model.refresh()
+        await waitUntil { next.waiting == 1 }
+        XCTAssertEqual(next.waiting, 1)
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id, "the curve is only moving on")
+        // Picking it again changes nothing either.
+        h.model.applySavedPreset(preset)
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+        next.open()
+        await h.settle()
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+    }
+
+    func testASpeedFromBeforeTheCurveWasChosenDoesNotMakeItActive() async {
+        let preset = cpuPreset(90, 100)
+        let h = await holding3200(saved: preset)
+        let old = Gate(), new = Gate()
+        h.control.writeGate = old
+        h.model.setCustomSpeed(4000, for: 0, isFinal: true)
+        await waitUntil { old.waiting == 1 }
+        h.model.applySavedPreset(preset)
+        h.control.writeGate = new
+        old.open()
+        await waitUntil { new.waiting == 1 }
+        XCTAssertEqual(h.model.forcedTargets, [0: 4000])
+        XCTAssertNil(h.model.activeSavedPresetID)
+        new.open()
+        await h.settle()
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+    }
+
+    func testACurvePresetThatNeedsNoNewSpeedIsActive() async {
+        // It wants 3,225 RPM, too close to the 3,200 held to be worth sending.
+        let preset = cpuPreset(55, 80)
+        let h = await holding3200(saved: preset)
+        h.model.applySavedPreset(preset)
+        await h.settle()
+        XCTAssertTrue(h.control.targetCalls.isEmpty)
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+
+        let write = Gate()
+        h.control.writeGate = write
+        h.temperatures.set("Tp02", 75)
+        await h.model.refresh()
+        await waitUntil { write.waiting == 1 }
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id, "its first own speed is no new choice")
+        write.open()
+        await h.settle()
+    }
+
+    func testACurvePresetWithoutAReadingIsActiveOnceTheOldSpeedIsHandedBack() async {
+        let preset = SavedPreset(name: "Storage", modes: [0: .sensorBased(SensorCurve(sensor: .group(.storage)))])
+        let h = await holding3200(saved: preset)
+        await h.poll() // temperatures are read only once something needs them
+        let handBack = Gate()
+        h.control.writeGate = handBack
+        h.model.applySavedPreset(preset)
+        await waitUntil { handBack.waiting == 1 }
+        XCTAssertEqual(h.control.forced, [0: 3200])
+        XCTAssertNil(h.model.activeSavedPresetID)
+        handBack.open()
+        await h.settle()
+        XCTAssertEqual(h.control.forced, [:])
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+    }
+
+    func testACurveThatReplacesOneWithoutAReadingIsNotActiveBeforeItsFirstSpeed() async {
+        let preset = cpuPreset(55, 80)
+        let h = await holding3200(saved: preset)
+        h.model.setSensorCurve(SensorCurve(sensor: .group(.storage)), for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .curveWithoutReading)
+        let write = Gate()
+        h.control.writeGate = write
+        h.model.applySavedPreset(preset)
+        XCTAssertNil(h.model.activeSavedPresetID)
+        await waitUntil { write.waiting == 1 }
+        XCTAssertNil(h.model.activeSavedPresetID)
+        write.open()
+        await h.settle()
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id)
+    }
+
+    func testAChoiceForAnotherFanDoesNotMakeACurveNewAgain() async {
+        let preset = cpuPreset(55, 80)
+        let h = await holding3200(saved: preset)
+        h.model.applySavedPreset(preset)
+        h.model.setCustomSpeed(3000, for: 1, isFinal: true)
+        await h.settle()
+        let auto = Gate(), curve = Gate()
+        h.control.writeGate = auto
+        h.temperatures.set("Tp02", 75)
+        h.model.setMode(.auto, for: 1)
+        await waitUntil { auto.waiting == 1 }
+        XCTAssertNil(h.model.activeSavedPresetID, "the other fan is still held")
+        h.control.writeGate = curve
+        auto.open()
+        await waitUntil { curve.waiting == 1 }
+        XCTAssertEqual(curve.waiting, 1)
+        XCTAssertEqual(h.model.activeSavedPresetID, preset.id, "the curve is only moving on")
+        curve.open()
+        await h.settle()
+    }
+}
+
 @MainActor
 final class SavedPresetUnreadableRangeTests: XCTestCase {
     private func withoutRange(_ fan: FanReading) -> FanReading {
@@ -125,7 +265,7 @@ final class AwaitedTemperatureTests: XCTestCase {
         await h.poll()
         XCTAssertEqual(h.model.curvesWithoutReading, [0])
 
-        let curves = changeFlag { _ = h.model.curvesWithoutReading }
+        let curves = changeFlag { _ = (h.model.curvesWithoutReading, h.model.newCurves) }
         let item = changeFlag { _ = h.model.menuBarStatus }
         h.temperatures.set("TB1T", 33)
         await h.poll(3)

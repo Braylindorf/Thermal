@@ -218,6 +218,9 @@ public final class AppModel {
         didSet {
             guard intent != oldValue else { return }
             updateCurvesWithoutReading()
+            let curves = newCurves.union(intent.keys.filter { intent[$0] != oldValue[$0] })
+                .filter { intent[$0]?.isSensorBased == true }
+            if curves != newCurves { newCurves = curves }
             let stillFailed = failedFans.filter { intent[$0]?.isCustom == true }
             if stillFailed != failedFans { failedFans = stillFailed }
             pollCadenceMayHaveChanged()
@@ -240,6 +243,9 @@ public final class AppModel {
             pollCadenceMayHaveChanged()
         }
     }
+    /// Fans whose curve is new or changed and hasn't been applied yet. The helper may still hold a
+    /// speed from before it.
+    private(set) var newCurves: Set<Int> = []
     /// Fans whose curve has no readings to work with (see `lacksReadings`). This is for the views,
     /// which aren't told of the newest readings themselves.
     private(set) var curvesWithoutReading: Set<Int> = []
@@ -450,14 +456,16 @@ public final class AppModel {
         }
     }
 
-    /// True when the helper does for this fan what the user chose. A curve stays in effect between
-    /// two speeds, and while it has no reading to work one out from.
+    /// True when the helper does for this fan what the user chose. Once applied, a curve stays in
+    /// effect between two speeds. One with no reading to work a speed out from leaves the fan on Auto.
     private func isInEffect(_ fan: FanReading) -> Bool {
         let held = forcedTargets[fan.index]
         switch mode(for: fan.index) {
         case .auto: return held == nil && !isRecoveringFan(fan)
         case .custom(let rpm): return held != nil && held == fan.clampedRPM(Double(rpm))
-        case .sensorBased: return !failedFans.contains(fan.index) && (held != nil || curvesWithoutReading.contains(fan.index))
+        case .sensorBased:
+            guard !failedFans.contains(fan.index) else { return false }
+            return held == nil ? curvesWithoutReading.contains(fan.index) : !newCurves.contains(fan.index)
         }
     }
 
@@ -525,6 +533,20 @@ public final class AppModel {
     private func updateCurvesWithoutReading() {
         let fans = Set(intent.keys.filter(lacksReadings))
         if fans != curvesWithoutReading { curvesWithoutReading = fans }
+    }
+
+    /// A new curve that is content with the speed already held has nothing to send, so no answer
+    /// from the helper will ever say it was applied.
+    private func settleNewCurves() {
+        let settled = newCurves.filter { index in
+            guard let held = forcedTargets[index],
+                  let curve = mode(for: index).sensorCurve,
+                  let fan = latestFans.first(where: { $0.index == index }),
+                  let reading = temperature(for: curve.sensor, in: latestTemperatures),
+                  let desired = curve.targetRPM(forCelsius: reading.celsius, fan: fan) else { return false }
+            return !curve.shouldUpdate(currentTarget: held, newTarget: desired, fan: fan)
+        }
+        if !settled.isEmpty { newCurves.subtract(settled) }
     }
 
     public var canRestoreSuspended: Bool {
@@ -936,7 +958,10 @@ public final class AppModel {
         }
         updateMenuBarStatus()
         finishHardwareRefresh()
-        if temperatureTask != nil { followSensorCurves() }
+        if temperatureTask != nil {
+            followSensorCurves()
+            settleNewCurves()
+        }
 
         if waitingForHelper, let helperTask { await helperTask.value }
         disconnectHelperIfIdle()
@@ -1717,6 +1742,7 @@ public final class AppModel {
                 let applied = try await services.control.setTarget(fanIndex: fan, rpm: rpm, lastSeenRevertID: seenID)
                 hasHeardFromHelper = true
                 forcedTargets[fan] = applied
+                if latestChoiceByFan[fan, default: 0] <= revision, newCurves.contains(fan) { newCurves.remove(fan) }
                 failedFans.remove(fan)
                 unansweredFans.remove(fan)
             case .auto(let fan):
