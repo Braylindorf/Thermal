@@ -31,7 +31,9 @@ private func signalSources(_ stop: StopFlag, onStop: @escaping () -> Void) -> [D
 }
 
 private final class Daemon: NSObject, NSXPCListenerDelegate {
-    private let queue = DispatchQueue(label: FanControlIdentifiers.helperLabel)
+    // Runs the thermal safety checks and XPC replies at interactive priority so heavy user
+    // workloads cannot starve the 2-second SMC scans behind background scheduling.
+    private let queue = DispatchQueue(label: FanControlIdentifiers.helperLabel, qos: .userInitiated)
     private let controller: FanController
     private let stop: StopFlag
     private var session: Session?
@@ -61,7 +63,13 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
             // user could impersonate the app, so the interface always enforces
             // hardware limits, temperature checks and the watchdog at the helper.
             let uid = connection.effectiveUserIdentifier
-            guard !stop.isSet, session == nil, Self.isConsoleUser(uid) else { return false }
+            guard !stop.isSet, Self.isConsoleUser(uid) else { return false }
+            if let existing = session {
+                // If the previous connection already invalidated and its async removal is still
+                // queued behind us, finish tearing it down now instead of rejecting the reconnect.
+                guard existing.ended.isSet else { return false }
+                detach(existing)
+            }
 
             let accepted = Session(daemon: self, connection: connection, uid: uid)
             session = accepted
@@ -98,11 +106,16 @@ private final class Daemon: NSObject, NSXPCListenerDelegate {
     func remove(_ client: Session) {
         queue.async {
             guard self.session === client else { return }
-            if !self.shuttingDown { self.controller.disconnected() }
-            self.session = nil
-            client.connection?.invalidate()
+            self.detach(client)
             self.updateTimer(resetDeadline: !self.shuttingDown)
         }
+    }
+
+    private func detach(_ client: Session) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if !shuttingDown { controller.disconnected() }
+        session = nil
+        client.connection?.invalidate()
     }
 
     private func tick() {

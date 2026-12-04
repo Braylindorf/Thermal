@@ -556,6 +556,35 @@ final class FanControllerTests: XCTestCase {
         XCTAssertEqual(smc.scans, [true, true, true, true, true])
     }
 
+    func testSlowTemperatureScanDoesNotTriggerBackToBackScans() throws {
+        let (controller, smc, clock) = fixture()
+        _ = try controller.setTarget(0, rpm: 3000)
+        smc.scans = []
+        smc.manualTargetReads = []
+
+        // A scan that takes longer than the thermal check interval must stamp its completion time,
+        // so a state() or tick() that queued behind it reuses the fresh reading instead of
+        // immediately starting another full scan.
+        smc.onTemperatureScan = { clock.now += 2.0 }
+        smc.onManualTargetRead = { clock.now += 1.2 }
+        clock.now += 2.0
+        controller.tick()
+        XCTAssertEqual(smc.scans.count, 1)
+        XCTAssertEqual(smc.manualTargetReads, [0])
+
+        smc.onTemperatureScan = nil
+        smc.onManualTargetRead = nil
+        XCTAssertEqual(controller.state().forcedTargets, [0: 3000])
+        controller.tick()
+        XCTAssertEqual(smc.scans.count, 1, "immediate state() and tick() must reuse the scan that just finished")
+        XCTAssertEqual(smc.manualTargetReads, [0], "immediate state() and tick() must reuse the confirmation that just finished")
+
+        clock.now += 1.6
+        controller.tick()
+        XCTAssertEqual(smc.scans.count, 2)
+        XCTAssertEqual(smc.manualTargetReads, [0, 0])
+    }
+
     /// Otherwise the far end of a range 1 rpm wide would be reported.
     func testTheSpeedReportedIsTheOneTheClientAskedFor() throws {
         let (controller, smc, clock) = fixture()
@@ -629,6 +658,8 @@ final class FakeHardware: FanHardware {
     var scans: [Bool] = []
     var beforeHold: (() throws -> Void)?
     var afterHold: ((Int, () throws -> Void) throws -> Void)?
+    var onTemperatureScan: (() -> Void)?
+    var onManualTargetRead: (() -> Void)?
 
     func count() throws -> Int {
         if failCount { throw FakeError.failure }
@@ -641,6 +672,7 @@ final class FakeHardware: FanHardware {
     }
 
     func manualTarget(_ index: Int) throws -> Int? {
+        onManualTargetRead?()
         manualTargetReads.append(index)
         return targets[index]
     }
@@ -675,6 +707,7 @@ final class FakeHardware: FanHardware {
 
     func temperatureScan(including needed: Set<String>, countingMisses: Bool)
         -> (hottest: (key: String, celsius: Double)?, readings: [String: Double]) {
+        onTemperatureScan?()
         scans.append(countingMisses)
         guard let celsius = nextHottest.isEmpty ? hottest : nextHottest.removeFirst() else { return (nil, [:]) }
         return (("Tp01", celsius), ["Tp01": celsius])
