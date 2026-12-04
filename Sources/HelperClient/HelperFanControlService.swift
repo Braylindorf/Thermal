@@ -41,7 +41,7 @@ struct HelperEnvironment: Sendable {
             try HelperInstallation.install(source: HelperInstallation.bundledHelper(nextTo: Bundle.main.executableURL))
         },
         uninstall: { try HelperInstallation.uninstall() },
-        timeout: 4
+        timeout: 10
     )
 }
 

@@ -181,6 +181,8 @@ enum HelperInstallation {
       <array><string>\(FanControlIdentifiers.helperInstallPath)</string></array>
       <key>MachServices</key>
       <dict><key>\(FanControlIdentifiers.helperMachServiceName)</key><true/></dict>
+      <key>ProcessType</key>
+      <string>Interactive</string>
       <key>ExitTimeOut</key>
       <integer>20</integer>
       <key>KeepAlive</key>

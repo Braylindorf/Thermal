@@ -248,18 +248,21 @@ package final class FanController {
 
     @discardableResult
     private func checkTemperature(fresh: Bool, revertOnTrip: Bool = true) -> String? {
-        let now = clock()
-        if fresh || now - lastThermalCheck >= Self.thermalCheckInterval {
+        let started = clock()
+        if fresh || started - lastThermalCheck >= Self.thermalCheckInterval {
             // A drag brings many scans a second. A sensor that is busy for a moment must not be
             // given up on for what is still one miss.
-            let countsMisses = now - lastCountedScan >= Self.thermalCheckInterval
-            if countsMisses { lastCountedScan = now }
+            let countsMisses = started - lastCountedScan >= Self.thermalCheckInterval
             // A cooldown waits for its hot sensors, so it reads them even when they are dormant.
             let scan = hardware.temperatureScan(including: thermalFailsafe ? Set(hotSensors.keys) : [],
                                                 countingMisses: countsMisses)
+            // Stamp the completion time so a slow scan cannot immediately re-trigger another scan
+            // for requests or ticks that queued while it was running.
+            let finished = clock()
+            if countsMisses { lastCountedScan = finished }
             hottest = scan.hottest.flatMap { $0.celsius.isFinite ? $0 : nil }
-            updateHotSensors(scan.readings, elapsed: now - lastThermalCheck)
-            lastThermalCheck = now
+            updateHotSensors(scan.readings, elapsed: finished - lastThermalCheck)
+            lastThermalCheck = finished
             if let hottest, hottest.celsius < FanSafetyLimits.thermalFailsafeCelsius {
                 if hotSensors.isEmpty { thermalFailsafe = false }
             } else {
@@ -352,7 +355,7 @@ package final class FanController {
             automaticRevert(.hardware, "The SMC no longer confirmed the requested fan state.")
             return cleanupPending ? confirmedTargets(fresh: true) : [:]
         }
-        if !cleanupPending { targetConfirmation = (checkedAt, confirmed) }
+        if !cleanupPending { targetConfirmation = (clock(), confirmed) }
         return confirmed
     }
 
