@@ -64,6 +64,8 @@ struct PillSegmentedControl<Value: Hashable>: View {
     /// Extra width from moving quickly; eases back once the pointer rests.
     @State private var stretch: CGFloat = 0
     @State private var stretchRelease: Task<Void, Never>?
+    /// True while the pointer gesture is live; resets on its own if the gesture is cancelled.
+    @GestureState private var isTracking = false
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
@@ -128,6 +130,12 @@ struct PillSegmentedControl<Value: Hashable>: View {
             }
             .onChange(of: isEnabled) { _, enabled in
                 if !enabled { cancelPress() }
+            }
+            .onChange(of: isTracking) { _, tracking in
+                guard !tracking else { return }
+                // A gesture that ends normally has already settled the lens in `onEnded`; one
+                // that was cancelled (the panel closing mid-press) never calls it.
+                DispatchQueue.main.async { cancelPress() }
             }
             .onDisappear { cancelPress() }
             .accessibilityElement(children: .contain)
@@ -329,6 +337,7 @@ struct PillSegmentedControl<Value: Hashable>: View {
 
     private var pressGesture: some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .named(trackSpace))
+            .updating($isTracking) { _, tracking, _ in tracking = true }
             .onChanged { value in
                 guard isEnabled else { return }
                 if let press {

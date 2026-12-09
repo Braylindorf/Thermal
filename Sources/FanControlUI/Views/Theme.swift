@@ -42,6 +42,15 @@ enum Motion {
     static let lensLift: Animation = .spring(duration: 0.28, bounce: 0.32)
     /// A held selector lens following the pointer, with a little lag so it feels heavy.
     static let lensFollow: Animation = .interactiveSpring(response: 0.2, dampingFraction: 0.82)
+    /// Glass pills budding out of, or melting back into, a neighbor in the same `LiquidGlassGroup`.
+    static let liquid: Animation = .spring(duration: 0.5, bounce: 0.2)
+    /// A glass button swelling under the pointer, and wobbling back when let go.
+    static let glassPress: Animation = .spring(duration: 0.2, bounce: 0.1)
+    static let glassRelease: Animation = .spring(duration: 0.45, bounce: 0.45)
+    /// Two labels taking turns in one spot: the leaving one goes at once, the arriving one waits
+    /// for it, so they never show over each other.
+    static let labelOut: Animation = .easeOut(duration: 0.1)
+    static let labelIn: Animation = .easeOut(duration: 0.18).delay(0.1)
 }
 
 private struct GlassRevealAlphaKey: EnvironmentKey {
@@ -138,6 +147,7 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     var fixedCornerRadius: CGFloat? = nil
     var tint: Color? = nil
     var interactive: Bool = false
+    var morph: GlassMorph? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -152,15 +162,23 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
             } else {
                 let baseGlass: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
                 let resolvedGlass: Glass = interactive ? baseGlass.interactive() : baseGlass
-                content
+                let glass = content
                     .clipShape(shape)
                     .glassEffect(resolvedGlass, in: shape)
-                    .glassEffectTransition(.identity)
-                    .overlay {
-                        if contrast == .increased {
-                            shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)
-                        }
+                Group {
+                    if let morph {
+                        glass
+                            .glassEffectID(morph.id, in: morph.namespace)
+                            .glassEffectTransition(.matchedGeometry)
+                    } else {
+                        glass.glassEffectTransition(.identity)
                     }
+                }
+                .overlay {
+                    if contrast == .increased {
+                        shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)
+                    }
+                }
             }
         } else {
             legacySurface(content: content)
@@ -206,6 +224,34 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
                 )
             }
             .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+    }
+}
+
+/// Names a glass surface inside a `LiquidGlassGroup`, so it buds out of the group's other glass
+/// when it appears, melts back into it when it goes, and morphs into a later surface with the
+/// same `id`.
+struct GlassMorph {
+    let id: String
+    let namespace: Namespace.ID
+}
+
+/// Glass surfaces near each other that behave as one liquid: on macOS 26+ a pill inserted or
+/// removed here splits from, or merges into, its neighbor. Earlier systems show the content as is.
+struct LiquidGlassGroup<Content: View>: View {
+    /// How close two surfaces must be to flow into each other while they move.
+    var spacing: CGFloat = 12
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        #if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) { content }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }
 
@@ -280,13 +326,15 @@ extension View {
 
     func controlCenterCapsuleGlass(
         tint: Color? = nil,
-        interactive: Bool = false
+        interactive: Bool = false,
+        morph: GlassMorph? = nil
     ) -> some View {
         modifier(ControlCenterGlassModifier(
             shape: Capsule(),
             fixedCornerRadius: nil,
             tint: tint,
-            interactive: interactive
+            interactive: interactive,
+            morph: morph
         ))
     }
 
