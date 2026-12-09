@@ -26,7 +26,7 @@ public enum FanControlApp {
                 coder.save([0: .custom(rpm: 3600)])
             }
             if env["FANCONTROL_DEMO_CURVE"] == "1" {
-                let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 85)
+                let curve = SensorCurve.recommended(sensor: .group(.cpu))
                 coder.save([0: .sensorBased(curve), 1: .sensorBased(curve)])
                 var settings = coder.loadSettings()
                 settings.linkFans = true

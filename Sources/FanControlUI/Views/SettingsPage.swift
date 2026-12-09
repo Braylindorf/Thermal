@@ -54,15 +54,16 @@ struct SettingsPage: View {
                 row {
                     Text("Temperature")
                     Spacer()
-                    Picker("Temperature unit", selection: $model.settings.unit) {
-                        Text("°C").tag(TemperatureUnit.celsius).accessibilityLabel("Celsius")
-                        Text("°F").tag(TemperatureUnit.fahrenheit).accessibilityLabel("Fahrenheit")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .controlSize(.small)
+                    PillSegmentedControl(
+                        label: "Temperature unit",
+                        options: [
+                            .init(title: "°C", value: TemperatureUnit.celsius, accessibilityLabel: "Celsius"),
+                            .init(title: "°F", value: TemperatureUnit.fahrenheit, accessibilityLabel: "Fahrenheit"),
+                        ],
+                        selection: $model.settings.unit,
+                        controlSize: .small
+                    )
                     .fixedSize()
-                    .accessibilityLabel("Temperature unit")
                 }
                 Divider()
                 row(caption: "Sensors without a known name are hidden unless this is on.") {
@@ -135,26 +136,30 @@ struct SettingsPage: View {
             .font(.callout)
 
             if model.isFanless {
-                Picker("Menu bar", selection: Binding(
-                    get: { model.settings.readout.showsTemperature ? MenuBarReadout.temperature : .iconOnly },
-                    set: { model.settings.readout = $0 }
-                )) {
-                    Text("Icon").tag(MenuBarReadout.iconOnly).accessibilityLabel(MenuBarReadout.iconOnly.title)
-                    Text("Temp").tag(MenuBarReadout.temperature).accessibilityLabel(MenuBarReadout.temperature.title)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .accessibilityLabel("Menu bar readout")
+                PillSegmentedControl(
+                    label: "Menu bar readout",
+                    options: [
+                        .init(title: "Icon", value: MenuBarReadout.iconOnly, accessibilityLabel: MenuBarReadout.iconOnly.title),
+                        .init(title: "Temp", value: MenuBarReadout.temperature, accessibilityLabel: MenuBarReadout.temperature.title),
+                    ],
+                    selection: Binding(
+                        get: { model.settings.readout.showsTemperature ? MenuBarReadout.temperature : .iconOnly },
+                        set: { model.settings.readout = $0 }
+                    ),
+                    expandsToFill: true
+                )
             } else {
-                Picker("Menu bar", selection: $model.settings.readout) {
-                    Text("Icon").tag(MenuBarReadout.iconOnly).accessibilityLabel(MenuBarReadout.iconOnly.title)
-                    Text("Temp").tag(MenuBarReadout.temperature).accessibilityLabel(MenuBarReadout.temperature.title)
-                    Text("Speed").tag(MenuBarReadout.fanSpeed).accessibilityLabel(MenuBarReadout.fanSpeed.title)
-                    Text("Both").tag(MenuBarReadout.both).accessibilityLabel(MenuBarReadout.both.title)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .accessibilityLabel("Menu bar readout")
+                PillSegmentedControl(
+                    label: "Menu bar readout",
+                    options: [
+                        .init(title: "Icon", value: MenuBarReadout.iconOnly, accessibilityLabel: MenuBarReadout.iconOnly.title),
+                        .init(title: "Temp", value: MenuBarReadout.temperature, accessibilityLabel: MenuBarReadout.temperature.title),
+                        .init(title: "Speed", value: MenuBarReadout.fanSpeed, accessibilityLabel: MenuBarReadout.fanSpeed.title),
+                        .init(title: "Both", value: MenuBarReadout.both, accessibilityLabel: MenuBarReadout.both.title),
+                    ],
+                    selection: $model.settings.readout,
+                    expandsToFill: true
+                )
             }
 
             if model.settings.readout.showsTemperature {
@@ -409,14 +414,16 @@ struct DemoControls: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Next setup")
                 .font(.callout)
-            Picker("Next setup", selection: $outcome) {
-                Text("Succeed").tag(DemoInstallOutcome.succeed).accessibilityLabel(DemoInstallOutcome.succeed.title)
-                Text("Cancel").tag(DemoInstallOutcome.cancel).accessibilityLabel(DemoInstallOutcome.cancel.title)
-                Text("Fail").tag(DemoInstallOutcome.fail).accessibilityLabel(DemoInstallOutcome.fail.title)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("Next setup")
+            PillSegmentedControl(
+                label: "Next setup",
+                options: [
+                    .init(title: "Succeed", value: DemoInstallOutcome.succeed, accessibilityLabel: DemoInstallOutcome.succeed.title),
+                    .init(title: "Cancel", value: DemoInstallOutcome.cancel, accessibilityLabel: DemoInstallOutcome.cancel.title),
+                    .init(title: "Fail", value: DemoInstallOutcome.fail, accessibilityLabel: DemoInstallOutcome.fail.title),
+                ],
+                selection: $outcome,
+                expandsToFill: true
+            )
         }
         .onAppear { outcome = demo.nextInstallOutcome }
         .onChange(of: outcome) { _, value in demo.nextInstallOutcome = value }
