@@ -106,56 +106,200 @@ struct CurveSensorChoices: Equatable {
     }
 }
 
-/// Linear temperature-to-RPM fan curve bounded to a fan's rated range.
+/// One control point on a fan speed curve: temperature in °C and speed across the fan's rated
+/// range (`0` = rated minimum RPM, `1` = rated maximum RPM).
+public struct CurvePoint: Codable, Equatable, Hashable, Sendable {
+    public var tempC: Double
+    /// Fraction of the fan's rated speed range (`0` = rated min, `1` = rated max).
+    public var speedFraction: Double
+
+    public init(tempC: Double, speedFraction: Double) {
+        let clampedT = min(max(tempC.isFinite ? tempC : SensorCurve.minAllowedTempC,
+                               SensorCurve.minAllowedTempC),
+                           SensorCurve.maxAllowedTempC)
+        let clampedF = min(max(speedFraction.isFinite ? speedFraction : 0, 0), 1)
+        self.tempC = clampedT.rounded()
+        self.speedFraction = (clampedF * 100).rounded() / 100
+    }
+}
+
+/// Piecewise-linear temperature-to-RPM fan curve bounded to a fan's rated range.
 public struct SensorCurve: Codable, Equatable, Sendable {
     public static let minAllowedTempC: Double = 30
     public static let maxAllowedTempC: Double = 100
     public static let minimumSpanC: Double = 5
+    public static let minPoints: Int = 2
+    public static let maxPoints: Int = 5
     /// Minimum RPM delta before sending an intermediate update, preventing audible hunting.
     public static let hysteresisRPM: Int = 75
 
     public var sensor: CurveSensor
-    /// Temperature (°C) at which the fan starts ramping up from its rated minimum.
-    public var minTempC: Double
-    /// Temperature (°C) at which the fan reaches its rated maximum.
-    public var maxTempC: Double
+    /// Control points ordered from lowest to highest temperature (`2...5` points).
+    /// Temperatures are separated by at least `minimumSpanC` and speeds are non-decreasing.
+    public var points: [CurvePoint]
+
+    /// Temperature (°C) of the first control point.
+    public var minTempC: Double { points.first?.tempC ?? 55 }
+    /// Temperature (°C) of the last control point.
+    public var maxTempC: Double { points.last?.tempC ?? 90 }
+
+    /// A balanced 3-point starter curve: quiet idle floor, gentle mid-load ramp, full cooling under peak load.
+    public static func recommended(sensor: CurveSensor = .group(.cpu)) -> SensorCurve {
+        SensorCurve(sensor: sensor, points: [
+            CurvePoint(tempC: 45, speedFraction: 0.0),
+            CurvePoint(tempC: 70, speedFraction: 0.35),
+            CurvePoint(tempC: 88, speedFraction: 1.0),
+        ])
+    }
 
     public init(sensor: CurveSensor = .group(.cpu), minTempC: Double = 55, maxTempC: Double = 90) {
         self.sensor = sensor
-        let clampedMin = min(max(minTempC, Self.minAllowedTempC), Self.maxAllowedTempC - Self.minimumSpanC)
-        let clampedMax = min(max(maxTempC, clampedMin + Self.minimumSpanC), Self.maxAllowedTempC)
-        self.minTempC = clampedMin.rounded()
-        self.maxTempC = clampedMax.rounded()
+        let clampedMin = min(max(minTempC.isFinite ? minTempC : 55, Self.minAllowedTempC),
+                             Self.maxAllowedTempC - Self.minimumSpanC).rounded()
+        let clampedMax = min(max(maxTempC.isFinite ? maxTempC : 90, clampedMin + Self.minimumSpanC),
+                             Self.maxAllowedTempC).rounded()
+        self.points = [
+            CurvePoint(tempC: clampedMin, speedFraction: 0),
+            CurvePoint(tempC: clampedMax, speedFraction: 1),
+        ]
+    }
+
+    public init(sensor: CurveSensor = .group(.cpu), points: [CurvePoint]) {
+        self.sensor = sensor
+        self.points = Self.sanitize(points)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sensor, points, minTempC, maxTempC
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(sensor: try c.decode(CurveSensor.self, forKey: .sensor),
-                  minTempC: try c.decode(Double.self, forKey: .minTempC),
-                  maxTempC: try c.decode(Double.self, forKey: .maxTempC))
+        let sensor = try c.decode(CurveSensor.self, forKey: .sensor)
+        if let decodedPoints = try c.decodeIfPresent([CurvePoint].self, forKey: .points),
+           decodedPoints.count >= Self.minPoints {
+            self.init(sensor: sensor, points: decodedPoints)
+        } else {
+            self.init(sensor: sensor,
+                      minTempC: try c.decode(Double.self, forKey: .minTempC),
+                      maxTempC: try c.decode(Double.self, forKey: .maxTempC))
+        }
     }
 
-    /// Moves the start of the ramp, pushing full speed up when the two would get too close.
+    private var isLegacyLinearTwoPoint: Bool {
+        points.count == 2 && points[0].speedFraction == 0 && points[1].speedFraction == 1
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sensor, forKey: .sensor)
+        try c.encode(minTempC, forKey: .minTempC)
+        try c.encode(maxTempC, forKey: .maxTempC)
+        if !isLegacyLinearTwoPoint {
+            try c.encode(points, forKey: .points)
+        }
+    }
+
+    /// Moves one control point, pushing neighboring points in temperature or speed as needed
+    /// so the curve stays strictly ordered in temperature and non-decreasing in speed.
+    public mutating func movePoint(at index: Int, tempC: Double, speedFraction: Double) {
+        guard points.indices.contains(index) else { return }
+        let lowerT = Self.minAllowedTempC + Double(index) * Self.minimumSpanC
+        let upperT = Self.maxAllowedTempC - Double(points.count - 1 - index) * Self.minimumSpanC
+        let targetT = min(max((tempC.isFinite ? tempC : points[index].tempC).rounded(), lowerT), upperT)
+        let targetF = CurvePoint(tempC: targetT, speedFraction: speedFraction).speedFraction
+
+        points[index] = CurvePoint(tempC: targetT, speedFraction: targetF)
+        if index > 0 {
+            for i in stride(from: index - 1, through: 0, by: -1) {
+                let t = min(points[i].tempC, points[i + 1].tempC - Self.minimumSpanC)
+                let f = min(points[i].speedFraction, points[i + 1].speedFraction)
+                points[i] = CurvePoint(tempC: t, speedFraction: f)
+            }
+        }
+        if index + 1 < points.count {
+            for i in (index + 1)..<points.count {
+                let t = max(points[i].tempC, points[i - 1].tempC + Self.minimumSpanC)
+                let f = max(points[i].speedFraction, points[i - 1].speedFraction)
+                points[i] = CurvePoint(tempC: t, speedFraction: f)
+            }
+        }
+    }
+
+    /// Inserts a new control point near `tempC` if fewer than `maxPoints` exist and there is room
+    /// between adjacent points. Returns the inserted index, or nil if no point could be added.
+    @discardableResult
+    public mutating func addPoint(tempC: Double, speedFraction: Double? = nil) -> Int? {
+        guard points.count < Self.maxPoints, tempC.isFinite else { return nil }
+        let desiredT = min(max(tempC.rounded(), Self.minAllowedTempC), Self.maxAllowedTempC)
+        let insertAt = points.firstIndex(where: { $0.tempC > desiredT }) ?? points.count
+
+        let minT = insertAt > 0 ? points[insertAt - 1].tempC + Self.minimumSpanC : Self.minAllowedTempC
+        let maxT = insertAt < points.count ? points[insertAt].tempC - Self.minimumSpanC : Self.maxAllowedTempC
+        guard minT <= maxT else { return nil }
+        let placedT = min(max(desiredT, minT), maxT)
+
+        let minF = insertAt > 0 ? points[insertAt - 1].speedFraction : 0
+        let maxF = insertAt < points.count ? points[insertAt].speedFraction : 1
+        let rawF = speedFraction ?? self.speedFraction(forCelsius: placedT)
+        let placedF = min(max(rawF.isFinite ? rawF : minF, minF), maxF)
+
+        points.insert(CurvePoint(tempC: placedT, speedFraction: placedF), at: insertAt)
+        return insertAt
+    }
+
+    /// Removes the control point at `index` when more than `minPoints` remain.
+    @discardableResult
+    public mutating func removePoint(at index: Int) -> Bool {
+        guard points.count > Self.minPoints, points.indices.contains(index) else { return false }
+        points.remove(at: index)
+        return true
+    }
+
+    /// Moves the start of the ramp, pushing later points up when they would get too close.
     public mutating func setStart(_ celsius: Double) {
-        self = SensorCurve(sensor: sensor, minTempC: celsius, maxTempC: maxTempC)
+        movePoint(at: 0, tempC: celsius, speedFraction: points[0].speedFraction)
     }
 
-    /// Moves full speed, pushing the start of the ramp down when the two would get too close.
+    /// Moves full speed, pushing earlier points down when they would get too close.
     public mutating func setFull(_ celsius: Double) {
-        self = SensorCurve(sensor: sensor, minTempC: min(minTempC, celsius.rounded() - Self.minimumSpanC), maxTempC: celsius)
+        let last = points.count - 1
+        movePoint(at: last, tempC: celsius, speedFraction: points[last].speedFraction)
+    }
+
+    /// Speed fraction (`0...1`) prescribed by this curve at `celsius`.
+    public func speedFraction(forCelsius celsius: Double) -> Double {
+        guard celsius.isFinite, let first = points.first, let last = points.last else { return 0 }
+        if celsius <= first.tempC { return first.speedFraction }
+        if celsius >= last.tempC { return last.speedFraction }
+        for i in 0..<(points.count - 1) {
+            let p0 = points[i]
+            let p1 = points[i + 1]
+            if celsius <= p1.tempC {
+                let span = max(1, p1.tempC - p0.tempC)
+                let t = min(1, max(0, (celsius - p0.tempC) / span))
+                return p0.speedFraction + t * (p1.speedFraction - p0.speedFraction)
+            }
+        }
+        return last.speedFraction
+    }
+
+    /// Converts a `0...1` speed fraction into the exact snapped, hardware-clamped RPM for `fan`.
+    public func rpm(forFraction fraction: Double, fan: FanReading) -> Int? {
+        guard fan.hasValidRange, fraction.isFinite else { return nil }
+        let clamped = min(1, max(0, fraction))
+        if clamped <= 0 { return fan.clampedRPM(fan.minRPM) }
+        if clamped >= 1 { return fan.clampedRPM(fan.maxRPM) }
+        let raw = fan.minRPM + clamped * (fan.maxRPM - fan.minRPM)
+        let snapped = (raw / 25).rounded() * 25
+        return fan.clampedRPM(snapped)
     }
 
     /// Computes the desired RPM for a measured temperature, snapped to a 25 RPM grid
     /// and clamped to the fan's hardware-rated bounds.
     public func targetRPM(forCelsius celsius: Double, fan: FanReading) -> Int? {
         guard fan.hasValidRange, celsius.isFinite else { return nil }
-        let span = max(Self.minimumSpanC, maxTempC - minTempC)
-        let fraction = min(1, max(0, (celsius - minTempC) / span))
-        if fraction <= 0 { return fan.clampedRPM(fan.minRPM) }
-        if fraction >= 1 { return fan.clampedRPM(fan.maxRPM) }
-        let raw = fan.minRPM + fraction * (fan.maxRPM - fan.minRPM)
-        let snapped = (raw / 25).rounded() * 25
-        return fan.clampedRPM(snapped)
+        return rpm(forFraction: speedFraction(forCelsius: celsius), fan: fan)
     }
 
     /// True when the curve should send `newTarget` given the fan's `currentTarget`.
@@ -166,6 +310,40 @@ public struct SensorCurve: Codable, Equatable, Sendable {
         if newTarget == currentTarget { return false }
         if newTarget == fan.ratedLowerRPM || newTarget == fan.ratedUpperRPM { return true }
         return abs(newTarget - currentTarget) >= Self.hysteresisRPM
+    }
+
+    private static func sanitize(_ raw: [CurvePoint]) -> [CurvePoint] {
+        guard raw.count >= minPoints else {
+            return [CurvePoint(tempC: 55, speedFraction: 0), CurvePoint(tempC: 90, speedFraction: 1)]
+        }
+        var sorted = raw.prefix(maxPoints)
+            .map { CurvePoint(tempC: $0.tempC, speedFraction: $0.speedFraction) }
+            .sorted { $0.tempC < $1.tempC }
+
+        // Forward pass: keep ascending temperature gaps and non-decreasing speed.
+        for i in 1..<sorted.count {
+            let t = max(sorted[i].tempC, sorted[i - 1].tempC + minimumSpanC)
+            let f = max(sorted[i].speedFraction, sorted[i - 1].speedFraction)
+            sorted[i] = CurvePoint(tempC: t, speedFraction: f)
+        }
+        // Backward pass: pull back inside maxAllowedTempC while keeping minimumSpanC.
+        if let last = sorted.last, last.tempC > maxAllowedTempC {
+            sorted[sorted.count - 1] = CurvePoint(tempC: maxAllowedTempC, speedFraction: last.speedFraction)
+        }
+        for i in stride(from: sorted.count - 2, through: 0, by: -1) {
+            let maxT = sorted[i + 1].tempC - minimumSpanC
+            if sorted[i].tempC > maxT {
+                sorted[i] = CurvePoint(tempC: maxT, speedFraction: sorted[i].speedFraction)
+            }
+        }
+        // Final forward clamp in case backward pass hit minAllowedTempC.
+        for i in 0..<sorted.count {
+            let minT = i == 0 ? minAllowedTempC : sorted[i - 1].tempC + minimumSpanC
+            let t = min(max(sorted[i].tempC, minT), maxAllowedTempC - Double(sorted.count - 1 - i) * minimumSpanC)
+            let f = i == 0 ? sorted[i].speedFraction : max(sorted[i].speedFraction, sorted[i - 1].speedFraction)
+            sorted[i] = CurvePoint(tempC: t, speedFraction: f)
+        }
+        return sorted
     }
 }
 

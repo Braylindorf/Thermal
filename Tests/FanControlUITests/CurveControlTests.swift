@@ -93,8 +93,7 @@ final class SliderEditTests: XCTestCase {
     }
 }
 
-/// Everything the sliders on a card do, called the way SwiftUI calls them. The card's slider is
-/// made once and used throughout, because callbacks can follow each other with no redraw between.
+/// Everything the speed slider and curve graph edits do, called the way SwiftUI calls them.
 @MainActor
 final class CardSliderTests: XCTestCase {
     private func saved(_ h: Harness) -> FanMode? { PreferencesCoder(store: h.store).loadIntent()[0] }
@@ -107,41 +106,103 @@ final class CardSliderTests: XCTestCase {
         return h
     }
 
-    func testDraggingAThresholdAppliesItAndReleasingSavesIt() async {
-        let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 90)
-        let h = await card(.sensorBased(curve))
-        let start = CardSlider.rampStart(model: h.model, fan: h.model.fans[0], curve: curve)
-        let full = CardSlider.fullSpeed(model: h.model, fan: h.model.fans[0], curve: curve)
-        XCTAssertEqual([start.value.wrappedValue, full.value.wrappedValue], [50, 90])
-        XCTAssertEqual([start.range, full.range], [30...95, 35...100])
+    func testMultiPointCurveInterpolationAndClamping() {
+        let fan = FanReading(index: 0, name: "Fan", currentRPM: 1500, minRPM: 1200, maxRPM: 5200, targetRPM: nil, isForced: false)
+        let curve = SensorCurve(sensor: .group(.cpu), points: [
+            CurvePoint(tempC: 40, speedFraction: 0.10),
+            CurvePoint(tempC: 70, speedFraction: 0.40),
+            CurvePoint(tempC: 90, speedFraction: 1.00),
+        ])
 
-        start.editingChanged(true)
-        start.value.wrappedValue = 55
-        start.value.wrappedValue = 60
-        XCTAssertEqual(h.model.mode(for: 0).sensorCurve?.minTempC, 60)
-        XCTAssertEqual(saved(h), .sensorBased(curve), "not until it is released")
-        start.editingChanged(false)
-        XCTAssertEqual(saved(h)?.sensorCurve?.minTempC, 60, "and then where it was released")
-
-        full.value.wrappedValue = 80
-        full.editingChanged(false)
-        XCTAssertEqual(saved(h), .sensorBased(SensorCurve(sensor: .group(.cpu), minTempC: 60, maxTempC: 80)))
-        await h.settle()
+        XCTAssertEqual(curve.targetRPM(forCelsius: 30, fan: fan), 1600, "below first point holds floor speed")
+        XCTAssertEqual(curve.targetRPM(forCelsius: 40, fan: fan), 1600)
+        XCTAssertEqual(curve.targetRPM(forCelsius: 55, fan: fan), 2200, "midpoint of first segment (25%)")
+        XCTAssertEqual(curve.targetRPM(forCelsius: 70, fan: fan), 2800, "exact knee point (40%)")
+        XCTAssertEqual(curve.targetRPM(forCelsius: 80, fan: fan), 4000, "midpoint of second segment (70%)")
+        XCTAssertEqual(curve.targetRPM(forCelsius: 90, fan: fan), 5200)
+        XCTAssertEqual(curve.targetRPM(forCelsius: 105, fan: fan), 5200, "above last point holds ceiling speed")
     }
 
-    func testAVoiceOverStepMovesAThresholdOneDegreeAndSavesIt() async {
-        let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 90)
+    func testMovingPointPushesNeighborsInTemperatureAndSpeed() {
+        var curve = SensorCurve.recommended(sensor: .group(.cpu))
+        // Default: (45, 0.0), (70, 0.35), (88, 1.0)
+        curve.movePoint(at: 1, tempC: 86, speedFraction: 0.50)
+        XCTAssertEqual(curve.points[1], CurvePoint(tempC: 86, speedFraction: 0.50))
+        XCTAssertEqual(curve.points[2], CurvePoint(tempC: 91, speedFraction: 1.00), "pushes hotter point up by 5°C")
+
+        // Raising point 0's speed above point 1 pushes point 1 up to preserve monotonic cooling.
+        curve.movePoint(at: 0, tempC: 45, speedFraction: 0.70)
+        XCTAssertEqual(curve.points[0].speedFraction, 0.70)
+        XCTAssertEqual(curve.points[1].speedFraction, 0.70)
+        XCTAssertEqual(curve.points[2].speedFraction, 1.00)
+
+        // Lowering point 2's speed below point 1 pulls cooler points down smoothly.
+        curve.movePoint(at: 2, tempC: 91, speedFraction: 0.60)
+        XCTAssertEqual(curve.points.map(\.speedFraction), [0.60, 0.60, 0.60])
+    }
+
+    func testAddAndRemovePointsRespectBoundsAndMinimumSpan() {
+        var curve = SensorCurve(sensor: .group(.cpu), minTempC: 40, maxTempC: 90)
+        XCTAssertEqual(curve.points.count, 2)
+        XCTAssertFalse(curve.removePoint(at: 0), "cannot drop below 2 points")
+
+        // Adding with nil speed snaps onto the existing line.
+        let inserted = curve.addPoint(tempC: 65)
+        XCTAssertEqual(inserted, 1)
+        XCTAssertEqual(curve.points[1], CurvePoint(tempC: 65, speedFraction: 0.50))
+
+        // Add up to maxPoints (5), then refuse a 6th.
+        XCTAssertNotNil(curve.addPoint(tempC: 52, speedFraction: 0.20))
+        XCTAssertNotNil(curve.addPoint(tempC: 78, speedFraction: 0.75))
+        XCTAssertEqual(curve.points.count, SensorCurve.maxPoints)
+        XCTAssertNil(curve.addPoint(tempC: 32, speedFraction: 0.0), "cannot exceed maxPoints")
+
+        // Remove middle point cleanly.
+        XCTAssertTrue(curve.removePoint(at: 2))
+        XCTAssertEqual(curve.points.count, 4)
+
+        // Cannot insert between two points that are too close (< 2 * minimumSpanC).
+        var tight = SensorCurve(sensor: .hottest, minTempC: 50, maxTempC: 58)
+        XCTAssertNil(tight.addPoint(tempC: 54))
+    }
+
+    func testMultiPointCurveRoundTripsAndDecodesLegacyFormat() throws {
+        let multi = SensorCurve.recommended(sensor: .group(.gpu))
+        let encoded = try JSONEncoder().encode(multi)
+        let decoded = try JSONDecoder().decode(SensorCurve.self, from: encoded)
+        XCTAssertEqual(decoded, multi)
+
+        let legacyJSON = Data(#"{"sensor":{"group":{"_0":"cpu"}},"minTempC":50,"maxTempC":85}"#.utf8)
+        let legacy = try JSONDecoder().decode(SensorCurve.self, from: legacyJSON)
+        XCTAssertEqual(legacy, SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 85))
+        XCTAssertEqual(legacy.points, [CurvePoint(tempC: 50, speedFraction: 0), CurvePoint(tempC: 85, speedFraction: 1)])
+    }
+
+    func testCurveGraphGeometryRoundTripsAndHitTests() {
+        let geom = CurveGraphGeometry(plotRect: CGRect(x: 10, y: 20, width: 280, height: 100))
+        let pt = CurvePoint(tempC: 65, speedFraction: 0.40)
+        let pos = geom.point(for: pt)
+        XCTAssertEqual(pos.x, 150, accuracy: 0.01)
+        XCTAssertEqual(pos.y, 80, accuracy: 0.01)
+        XCTAssertEqual(geom.tempC(forX: pos.x), 65)
+        XCTAssertEqual(geom.fraction(forY: pos.y), 0.40)
+
+        let curve = SensorCurve.recommended()
+        let midPos = geom.point(for: curve.points[1])
+        XCTAssertEqual(geom.nearestPointIndex(to: CGPoint(x: midPos.x + 8, y: midPos.y - 6), in: curve.points), 1)
+        XCTAssertNil(geom.nearestPointIndex(to: CGPoint(x: 10, y: 20), in: curve.points, hitRadius: 12))
+    }
+
+    func testDraggingCurvePointAppliesLiveAndCommitsOnRelease() async {
+        let curve = SensorCurve.recommended(sensor: .group(.cpu))
         let h = await card(.sensorBased(curve))
-        let start = CardSlider.rampStart(model: h.model, fan: h.model.fans[0], curve: curve)
-        let full = CardSlider.fullSpeed(model: h.model, fan: h.model.fans[0], curve: curve)
-        start.adjust(.increment)
-        start.adjust(.increment)
-        XCTAssertEqual(saved(h)?.sensorCurve?.minTempC, 52, "steps add up")
-        start.adjust(.decrement)
-        full.adjust(.decrement)
-        XCTAssertEqual(saved(h), .sensorBased(SensorCurve(sensor: .group(.cpu), minTempC: 51, maxTempC: 89)))
-        full.adjust(.increment)
-        XCTAssertEqual(saved(h)?.sensorCurve?.maxTempC, 90)
+
+        h.model.editSensorCurve(for: 0, isFinal: false) { $0.movePoint(at: 1, tempC: 66, speedFraction: 0.55) }
+        XCTAssertEqual(h.model.mode(for: 0).sensorCurve?.points[1], CurvePoint(tempC: 66, speedFraction: 0.55))
+        XCTAssertEqual(saved(h), .sensorBased(curve), "not persisted until drag ends")
+
+        h.model.editSensorCurve(for: 0, isFinal: true)
+        XCTAssertEqual(saved(h)?.sensorCurve?.points[1], CurvePoint(tempC: 66, speedFraction: 0.55))
         await h.settle()
     }
 
@@ -253,34 +314,6 @@ final class CurveControlTests: XCTestCase {
                 SpeedControl(model: model, fan: model.fans[0])
             }
         }
-    }
-
-    func testAClickOnTheTrackKeepsTheNewThreshold() async throws {
-        let h = await curveHarness()
-        let sliders = try await findSliders(in: Card(model: h.model))
-        XCTAssertEqual(sliders.count, 2)
-
-        set(sliders[0], to: 60)
-        XCTAssertEqual(h.model.mode(for: 0).sensorCurve?.minTempC, 60, "release doesn't put the old value back")
-        XCTAssertEqual(saved(h)?.sensorCurve?.minTempC, 60)
-        set(sliders[1], to: 80)
-        XCTAssertEqual(h.model.mode(for: 0).sensorCurve, SensorCurve(sensor: .group(.cpu), minTempC: 60, maxTempC: 80))
-        XCTAssertEqual(saved(h), h.model.mode(for: 0))
-        await h.settle()
-    }
-
-    func testAVoiceOverStepMovesOneDegreeOnceAndIsSaved() async throws {
-        let h = await curveHarness()
-        let sliders = try await findSliders(in: Card(model: h.model))
-        let up = NSSelectorFromString("accessibilityPerformIncrement"), down = NSSelectorFromString("accessibilityPerformDecrement")
-        sliders[0].perform(up)
-        XCTAssertEqual(h.model.mode(for: 0).sensorCurve?.minTempC, 51)
-        sliders[0].perform(up)
-        XCTAssertEqual(h.model.mode(for: 0).sensorCurve?.minTempC, 52, "steps add up even before a redraw")
-        XCTAssertEqual(saved(h)?.sensorCurve?.minTempC, 52)
-        sliders[1].perform(down)
-        XCTAssertEqual(saved(h)?.sensorCurve?.maxTempC, 89)
-        await h.settle()
     }
 
     func testAVoiceOverStepOnTheSpeedMovesOnceAndIsSaved() async throws {

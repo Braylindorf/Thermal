@@ -24,9 +24,6 @@ enum Theme {
     /// The band that holds either the range bar or the speed slider, so a fan card keeps its
     /// height when a preset switches it between Auto and Custom.
     static let speedBandHeight: CGFloat = 20
-    /// One option of a capsule segmented control, and the track's inset around the lens.
-    static let pillSegmentHeight: CGFloat = 22
-    static let pillInset: CGFloat = 2
 }
 
 /// Unified native macOS motion timings shared across the panel.
@@ -39,6 +36,12 @@ enum Motion {
     static let page: Animation = .spring(duration: 0.36, bounce: 0.08)
     /// Inline control state transitions (chevrons, mode swaps, presets).
     static let control: Animation = .spring(duration: 0.26, bounce: 0.1)
+    /// Liquid Glass selector lens settling on an option.
+    static let lens: Animation = .spring(duration: 0.30, bounce: 0.14)
+    /// A selector lens lifting into the held lens, and its stretch easing out.
+    static let lensLift: Animation = .spring(duration: 0.28, bounce: 0.32)
+    /// A held selector lens following the pointer, with a little lag so it feels heavy.
+    static let lensFollow: Animation = .interactiveSpring(response: 0.2, dampingFraction: 0.82)
 }
 
 private struct GlassRevealAlphaKey: EnvironmentKey {
@@ -126,11 +129,10 @@ extension View {
 
 /// Native Apple Liquid Glass surface.
 ///
-/// - Interactive controls (presets, circular icon buttons, pills) use SwiftUI's native
-///   `.glassEffect(.regular.interactive(), in: shape)`.
-/// - Non-interactive floating cards (fan cards, temperatures, notices, settings groups) use
-///   AppKit's native `NSGlassEffectView(style: .regular)` so `alphaValue` animates smoothly
-///   at 120 Hz during expand/collapse and page transitions without any custom scrims.
+/// Every floating module (header, preset tiles, pills, fan cards, temperatures, notices, settings
+/// groups) renders through SwiftUI's unified `.glassEffect(.regular, in: shape)` pipeline on
+/// macOS 26+ with no artificial dark tint, so every card and pill shares macOS's exact Dark and
+/// Light Mode Liquid Glass tone, curved-rim refraction, specular highlight, and text vibrancy.
 struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     var fixedCornerRadius: CGFloat? = nil
@@ -139,32 +141,21 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.glassRevealAlpha) private var glassRevealAlpha
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
         // SwiftUI's framework version 7 starts with the macOS 26 SDK.
         #if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
         if #available(macOS 26.0, *) {
-            if interactive {
-                let glass: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
-                content
-                    .clipShape(shape)
-                    .glassEffect(glass.interactive(), in: shape)
-                    .overlay {
-                        if contrast == .increased {
-                            shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)
-                        }
-                    }
+            if reduceTransparency {
+                reducedTransparencySurface(content: content)
             } else {
+                let baseGlass: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
+                let resolvedGlass: Glass = interactive ? baseGlass.interactive() : baseGlass
                 content
                     .clipShape(shape)
-                    .background {
-                        NativeGlassBackdrop(
-                            cornerRadius: fixedCornerRadius,
-                            tintColor: tint.map { NSColor($0) },
-                            alpha: glassRevealAlpha
-                        )
-                    }
+                    .glassEffect(resolvedGlass, in: shape)
+                    .glassEffectTransition(.identity)
                     .overlay {
                         if contrast == .increased {
                             shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)
@@ -177,6 +168,24 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
         #else
         legacySurface(content: content)
         #endif
+    }
+
+    private func reducedTransparencySurface(content: Content) -> some View {
+        let fill: Color = if let tint {
+            tint
+        } else {
+            colorScheme == .dark ? Color(white: 0.14) : Color(white: 0.94)
+        }
+        return content
+            .background { shape.fill(fill) }
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(
+                    Color.primary.opacity(contrast == .increased ? 0.55 : 0.18),
+                    lineWidth: contrast == .increased ? 1 : 0.5
+                )
+            }
+            .shadow(color: .black.opacity(0.22), radius: 12, y: 5)
     }
 
     private func legacySurface(content: Content) -> some View {
@@ -199,59 +208,6 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
             .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
     }
 }
-
-#if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
-@available(macOS 26.0, *)
-private struct NativeGlassBackdrop: NSViewRepresentable {
-    let cornerRadius: CGFloat?
-    let tintColor: NSColor?
-    let alpha: CGFloat
-
-    func makeNSView(context: Context) -> AutoRadiusGlassEffectView {
-        let view = AutoRadiusGlassEffectView()
-        view.style = .regular
-        view.fixedCornerRadius = cornerRadius
-        view.tintColor = tintColor
-        view.alphaValue = alpha
-        return view
-    }
-
-    func updateNSView(_ nsView: AutoRadiusGlassEffectView, context: Context) {
-        if nsView.style != .regular { nsView.style = .regular }
-        if nsView.fixedCornerRadius != cornerRadius {
-            nsView.fixedCornerRadius = cornerRadius
-            nsView.updateCornerRadius()
-        }
-        if nsView.tintColor != tintColor {
-            nsView.tintColor = tintColor
-        }
-        if abs(nsView.alphaValue - alpha) > 0.0005 {
-            nsView.alphaValue = alpha
-        }
-    }
-}
-
-/// Standalone `NSGlassEffectView` with automatic capsule/fixed corner radius and passthrough
-/// hit-testing so SwiftUI controls above it receive all pointer events directly.
-@available(macOS 26.0, *)
-private final class AutoRadiusGlassEffectView: NSGlassEffectView {
-    var fixedCornerRadius: CGFloat?
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func layout() {
-        super.layout()
-        updateCornerRadius()
-    }
-
-    func updateCornerRadius() {
-        let radius = fixedCornerRadius ?? (min(bounds.width, bounds.height) / 2)
-        if abs(cornerRadius - radius) > 0.25 {
-            cornerRadius = radius
-        }
-    }
-}
-#endif
 
 private struct LegacyGlassSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {

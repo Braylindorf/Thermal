@@ -1500,12 +1500,12 @@ public final class AppModel {
         setCustomSpeed(start, for: fanIndex, isFinal: true)
     }
 
-    /// Switches a fan to a Sensor-based curve (reusing an existing curve or defaulting to CPU 55–90 °C).
+    /// Switches a fan to a Sensor-based curve (reusing an existing curve or defaulting to the recommended CPU curve).
     public func beginSensorCurve(for fanIndex: Int) {
         guard let fan = fans.first(where: { $0.index == fanIndex }), canUseCustom(fan) else { return }
         let existingCurve = mode(for: fanIndex).sensorCurve
             ?? intent.values.compactMap(\.sensorCurve).first
-            ?? SensorCurve()
+            ?? SensorCurve.recommended()
         setSensorCurve(existingCurve, for: fanIndex, isFinal: true)
     }
 
@@ -1514,7 +1514,7 @@ public final class AppModel {
         guard controlAvailable, !failsafeActive,
               let fan = fans.first(where: { $0.index == fanIndex }),
               fan.hasValidRange else { return endDrag(isFinal) }
-        let curve = SensorCurve(sensor: rawCurve.sensor, minTempC: rawCurve.minTempC, maxTempC: rawCurve.maxTempC)
+        let curve = SensorCurve(sensor: rawCurve.sensor, points: rawCurve.points)
 
         let targetFans = (settings.linkFans && fans.count > 1)
             ? fans.filter(\.hasValidRange)
