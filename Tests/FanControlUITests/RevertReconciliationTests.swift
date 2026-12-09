@@ -94,7 +94,7 @@ final class RevertReconciliationTests: XCTestCase {
             h.temperatures.set("Tp02", 95)
             await h.poll(2)
             XCTAssertEqual(h.model.notice, .reverted(reason: reason))
-            XCTAssertEqual(h.model.status(for: h.model.fans[0]), .holding(rpm: held[0]!), "which it still is")
+            XCTAssertEqual(h.model.status(for: h.model.fans[0]), .ramping(rpm: held[0]!, up: true), "which it still is")
 
             h.control.autoError = nil
             h.control.forced = [:]

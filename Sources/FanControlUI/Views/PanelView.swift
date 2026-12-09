@@ -211,10 +211,18 @@ struct DetailsTogglePill: View {
     var fanSummary: String? {
         guard !model.fans.isEmpty || (model.fanReadError != nil && !model.isFanless) else { return nil }
         guard let peakRPM = Format.peakRPM(in: model.fans) else { return "Fan speed unavailable" }
-        if peakRPM < 100 && !model.anyFanForced {
-            return "Resting"
+        if peakRPM < 100 {
+            if isSpinningUp { return "Spinning up…" }
+            if !model.anyFanForced { return "Resting" }
         }
         return "\(Format.rpm(peakRPM)) rpm"
+    }
+
+    private var isSpinningUp: Bool {
+        if model.controlAvailable {
+            return !model.isRecovering && model.forcedTargets.values.contains { $0 >= 100 }
+        }
+        return model.fans.contains { $0.isForced && ($0.targetRPM ?? 0) >= 100 }
     }
 
     private var tempSummary: (text: String, heat: HeatLevel)? {
