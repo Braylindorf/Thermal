@@ -562,7 +562,7 @@ public final class AppModel {
         if isApplying(fan.index) { return .applying(custom: mode.isCustom) }
         // With no helper to ask, only the hardware knows.
         guard controlAvailable else {
-            if fan.isForced { return fan.targetRPM.flatMap { Int(exactly: $0.rounded()) }.map { .holding(rpm: $0) } ?? .manual }
+            if fan.isForced { return fan.targetRPM.flatMap { Int(exactly: $0.rounded()) }.map { targetStatus(for: fan, target: $0) } ?? .manual }
             return mode.isCustom ? .notApplied : idleStatus(for: fan)
         }
         let applied = appliedRPM(for: fan.index)
@@ -570,18 +570,27 @@ public final class AppModel {
         switch mode {
         case .auto:
             // A hand-back that failed: the fan stays held until one succeeds.
-            return applied.map { .holding(rpm: $0) } ?? idleStatus(for: fan)
+            return applied.map { targetStatus(for: fan, target: $0) } ?? idleStatus(for: fan)
         case .custom:
-            return applied.map { .holding(rpm: $0) } ?? .notApplied
+            return applied.map { targetStatus(for: fan, target: $0) } ?? .notApplied
         case .sensorBased(let curve):
             let sensor = curve.sensor.displayName
             if let applied {
                 // It may not have set this speed yet, or no longer do so.
-                return isInEffect(mode, for: fan) ? .curve(sensor: sensor, rpm: applied) : .holding(rpm: applied)
+                return isInEffect(mode, for: fan) ? .curve(sensor: sensor, rpm: applied) : targetStatus(for: fan, target: applied)
             }
             if failedFans.contains(fan.index) { return .notApplied }
             return curvesWithoutReading.contains(fan.index) ? .curveWithoutReading : .curveStarting(sensor: sensor)
         }
+    }
+
+    private func targetStatus(for fan: FanReading, target: Int) -> FanStatus {
+        guard Format.isPlausibleRPM(fan.currentRPM) else { return .holding(rpm: target) }
+        let delta = Double(target) - fan.currentRPM
+        if abs(delta) >= FanStatus.rampToleranceRPM {
+            return .ramping(rpm: target, up: delta > 0)
+        }
+        return .holding(rpm: target)
     }
 
     private func idleStatus(for fan: FanReading) -> FanStatus {

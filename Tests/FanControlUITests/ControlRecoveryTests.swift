@@ -152,7 +152,7 @@ final class FailedWriteTests: XCTestCase {
         h.control.targetError = nil
         h.model.setCustomSpeed(3000, for: 0, isFinal: true)
         await h.settle()
-        XCTAssertEqual(h.status(), .holding(rpm: 3000))
+        XCTAssertEqual(h.status(), .ramping(rpm: 3000, up: true))
     }
 
     func testACurveTheHelperNeverAnsweredForResumesWhenTheHelperIsBack() async {
@@ -340,7 +340,7 @@ final class FailedWriteTests: XCTestCase {
         for _ in 0..<4 { await h.model.refresh(); await h.settle() }
         XCTAssertGreaterThan(h.autoCalls, before, "a fan the user wants back is never given up on")
         XCTAssertEqual(h.model.mode(for: 0), .auto)
-        XCTAssertEqual(h.status(), .holding(rpm: 3000), "the card says who has the fan, not who should")
+        XCTAssertEqual(h.status(), .ramping(rpm: 3000, up: true), "the card says who has the fan, not who should")
         XCTAssertLessThanOrEqual(h.autoCalls, before + 4)
         h.control.autoError = nil
         await h.poll(2)
