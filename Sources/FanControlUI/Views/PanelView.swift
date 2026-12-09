@@ -212,10 +212,23 @@ struct DetailsTogglePill: View {
         guard !model.fans.isEmpty || (model.fanReadError != nil && !model.isFanless) else { return nil }
         guard let peakRPM = Format.peakRPM(in: model.fans) else { return "Fan speed unavailable" }
         if peakRPM < 100 {
+            if let startWait { return startWait }
             if isSpinningUp { return "Spinning up…" }
             if !model.anyFanForced { return "Resting" }
         }
         return "\(Format.rpm(peakRPM)) rpm"
+    }
+
+    /// When every held fan that macOS is still stopping can start, if any is.
+    private var startWait: String? {
+        var waits: [Int?] = []
+        for fan in model.fans {
+            if case .waitingToStart(_, let seconds) = model.status(for: fan) { waits.append(seconds) }
+        }
+        guard !waits.isEmpty else { return nil }
+        let known = waits.compactMap { $0 }
+        guard known.count == waits.count, let last = known.max() else { return "Starting shortly" }
+        return "Starts in \(last) s"
     }
 
     private var isSpinningUp: Bool {

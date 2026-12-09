@@ -176,6 +176,15 @@ public final class AppModel {
     @ObservationIgnored public private(set) var latestFans: [FanReading] = []
     /// The write generation when the newest successful fan read began.
     @ObservationIgnored private var latestFanReadGeneration: Int?
+    /// When the last successful fan read came in, and the phase it gave each fan.
+    @ObservationIgnored private var lastFanPhases: (at: ContinuousClock.Instant, phases: [Int: FanPhase])?
+    /// When macOS's stop ends for each fan in one whose start the readings caught.
+    @ObservationIgnored private var stopEnds: [Int: ContinuousClock.Instant] = [:]
+    /// Whole seconds until each fan in a stop with a known end may start (see `FanPhase.stopping`).
+    /// Published with `fans`, so it counts down with the panel's readings.
+    private(set) var secondsUntilStart: [Int: Int] = [:]
+    /// Readings at most this far apart pin down when a stop began closely enough for a countdown.
+    private static let stopBeginPrecision: Duration = .milliseconds(2500)
     /// The newest temperatures. While the panel is closed these are only the well-known
     /// sensors (see `latestTemperaturesAreComplete`), which is all the menu bar and the
     /// spoken status need: `hottest(in:)` gives the same answer for either.
@@ -588,9 +597,40 @@ public final class AppModel {
         guard Format.isPlausibleRPM(fan.currentRPM) else { return .holding(rpm: target) }
         let delta = Double(target) - fan.currentRPM
         if abs(delta) >= FanStatus.rampToleranceRPM {
+            // The Mac's fan controller won't start a fan that macOS is stopping, whatever its target.
+            if delta > 0, fan.phase == .stopping {
+                return .waitingToStart(rpm: target, secondsLeft: secondsUntilStart[fan.index])
+            }
             return .ramping(rpm: target, up: delta > 0)
         }
         return .holding(rpm: target)
+    }
+
+    /// Notes when each fan began a stop, if the reading before showed it doing anything else and
+    /// came recently enough to say when. A stop seen only once under way has no known end.
+    private func trackStops(in readings: [FanReading]) {
+        let now = config.now()
+        let previous = lastFanPhases.flatMap { now - $0.at <= Self.stopBeginPrecision ? $0.phases : nil }
+        var ends: [Int: ContinuousClock.Instant] = [:]
+        for fan in readings where fan.phase == .stopping {
+            if let known = stopEnds[fan.index] {
+                ends[fan.index] = known
+            } else if let before = previous?[fan.index], before != .stopping {
+                ends[fan.index] = now + .seconds(FanPhase.stopDuration)
+            }
+        }
+        stopEnds = ends
+        lastFanPhases = (now, readings.reduce(into: [:]) { phases, fan in phases[fan.index] = fan.phase })
+    }
+
+    private func publishStartCountdown() {
+        let now = config.now()
+        let seconds = stopEnds.compactMapValues { end -> Int? in
+            let left = Int(((end - now) / .seconds(1)).rounded(.up))
+            // A stop that runs over says "shortly" rather than counting past zero.
+            return left > 0 ? left : nil
+        }
+        if seconds != secondsUntilStart { secondsUntilStart = seconds }
     }
 
     private func idleStatus(for fan: FanReading) -> FanStatus {
@@ -1048,6 +1088,7 @@ public final class AppModel {
         switch fanResult {
         case .success(let readings):
             latestFans = readings
+            trackStops(in: readings)
             latestFanReadGeneration = generation
             for fan in readings {
                 if let maximum = fan.ratedUpperRPM { ratedMaximums[fan.index] = maximum }
@@ -1057,6 +1098,9 @@ public final class AppModel {
             if fanReadError != nil { fanReadError = nil }
         case .failure(let error):
             latestFans = []
+            // Whatever a stop was doing, it may have ended unseen.
+            lastFanPhases = nil
+            stopEnds = [:]
             latestFanReadGeneration = nil
             let text = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             if fanReadError != text { fanReadError = text }
@@ -1163,7 +1207,10 @@ public final class AppModel {
             || latestFans.map(\.isForced) != fans.map(\.isForced)
             || latestFans.map(\.minRPM) != fans.map(\.minRPM)
             || latestFans.map(\.maxRPM) != fans.map(\.maxRPM)
-        if force || isPanelOpen || structural { fans = latestFans }
+        if force || isPanelOpen || structural {
+            fans = latestFans
+            publishStartCountdown()
+        }
         if latestTemperaturesAreComplete {
             if force || isPanelOpen || (temperatures.isEmpty && !latestTemperatures.isEmpty)
                 || latestTemperatures.count != temperatures.count {

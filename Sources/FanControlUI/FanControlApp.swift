@@ -81,6 +81,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                     MainActor.assumeIsolated {
                         self?.statusItem?.open()
+                        // FANCONTROL_DEMO_RESTART=1 presses Full Blast just after macOS stops the right fan.
+                        if ProcessInfo.processInfo.environment["FANCONTROL_DEMO_RESTART"] == "1" {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+                                MainActor.assumeIsolated { self?.model.applyPreset(.fullBlast) }
+                            }
+                        }
                         if ProcessInfo.processInfo.environment["FANCONTROL_DEMO_PRINT_FRAME"] == "1" {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                                 MainActor.assumeIsolated {
