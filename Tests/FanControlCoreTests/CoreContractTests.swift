@@ -51,6 +51,27 @@ final class CoreContractTests: XCTestCase {
         XCTAssertNil(fan.clampedRPM(.nan))
     }
 
+    func testFanPhaseReadsOnlyTheMotorStatesSeenOnAppleSilicon() {
+        func phase(_ value: UInt8, type: String = "ui8 ", size: Int = 1) -> FanPhase? {
+            FanPhase(smcState: SMCValue(key: "F0St", dataType: type, bytes: Array(repeating: value, count: size)))
+        }
+        XCTAssertEqual(phase(1), .starting)
+        XCTAssertEqual(phase(2), .stopping)
+        XCTAssertEqual(phase(3), .stopped)
+        XCTAssertEqual(phase(5), .running)
+        for unknown: UInt8 in [0, 4, 6, 255] { XCTAssertNil(phase(unknown)) }
+        XCTAssertNil(phase(2, type: "ui16", size: 2))
+        XCTAssertNil(phase(2, type: "flt ", size: 4))
+    }
+
+    func testAFanReadingWithoutAPhaseStillDecodes() throws {
+        let old = #"{"index":0,"name":"Fan","currentRPM":0,"minRPM":1200,"maxRPM":5779,"isForced":false}"#
+        XCTAssertNil(try JSONDecoder().decode(FanReading.self, from: Data(old.utf8)).phase)
+        let fan = FanReading(index: 0, name: "Fan", currentRPM: 0, minRPM: 1200, maxRPM: 5779,
+                             targetRPM: nil, isForced: true, phase: .stopping)
+        XCTAssertEqual(try JSONDecoder().decode(FanReading.self, from: JSONEncoder().encode(fan)), fan)
+    }
+
     func testClampRefusesUnusableRanges() {
         func fan(_ lo: Double, _ hi: Double) -> FanReading {
             FanReading(index: 0, name: "Fan", currentRPM: 0, minRPM: lo, maxRPM: hi, targetRPM: nil, isForced: false)
