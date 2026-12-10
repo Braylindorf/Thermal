@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="Support/Logo/lockup-on-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="Support/Logo/lockup-on-light.svg">
-    <img alt="Thermal" src="Support/Logo/lockup-on-light.svg" height="60">
+    <source media="(prefers-color-scheme: dark)" srcset="Support/Logo/lockup-on-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="Support/Logo/lockup-on-light.png">
+    <img alt="Thermal" src="Support/Logo/lockup-on-light.png" height="60">
   </picture>
 </p>
 
