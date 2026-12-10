@@ -5,16 +5,18 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-// Regenerate the app icon, its pre-Liquid Glass fallback, and the standalone logos.
+// Regenerate the app icon fallback (AppIcon.icns), Icon Composer manifest (AppIcon.icon),
+// and standalone logos (Support/Logo/*) from Support/AppIcon.icon/Assets/AppIcon.png.
 // swift scripts/make-icon.swift [--keep-pngs <directory>] [--output <fallback.icns>]
 
 private let grid: CGFloat = 1024
 private let plate: CGFloat = 824
 private let inset = (grid - plate) / 2
 private let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
-private let plateColors: [UInt32] = [0x397F6C, 0x153D35]
-private let fanColors: [UInt32] = [0xF0FBF6, 0xAFDBC9]
+private let plateColors: [UInt32] = [0xDC1828, 0x7A0614]
 private let posix = Locale(identifier: "en_US_POSIX")
+private let appName = "Thermal"
+private let masterAssetName = "AppIcon.png"
 
 private struct Options {
     let support: URL
@@ -67,48 +69,23 @@ private func composerColor(_ hex: UInt32) -> String {
     return "extended-srgb:" + components.joined(separator: ",")
 }
 
-private func gradient(_ context: CGContext, _ colors: [UInt32], from start: CGPoint, to end: CGPoint) {
-    let fill = CGGradient(colorsSpace: sRGB, colors: colors.map { color($0) } as CFArray, locations: nil)!
-    context.drawLinearGradient(fill, start: start, end: end,
-                               options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+private func loadArtwork(in support: URL) throws -> CGImage {
+    let url = support
+        .appendingPathComponent("AppIcon.icon", isDirectory: true)
+        .appendingPathComponent("Assets", isDirectory: true)
+        .appendingPathComponent(masterAssetName)
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        throw GeneratorError("missing or unreadable master icon artwork at \(url.path)")
+    }
+    guard image.width == image.height, image.width >= Int(grid) else {
+        throw GeneratorError("expected square master artwork >= \(Int(grid))px, got \(image.width)x\(image.height)")
+    }
+    return image
 }
 
-// One continuous outline. Each swept blade leads into the next through the same
-// rounded valley, leaving three open channels visible at menu-sized scales.
-private func fanOutline() -> CGPath {
-    let outline = CGMutablePath()
-    let bladeRoot = point(-53, -66)
-    let center = point(512, 520)
-    func rotation(_ blade: Int) -> CGAffineTransform {
-        CGAffineTransform(translationX: center.x, y: center.y)
-            .rotated(by: (.pi / 18) + CGFloat(blade) * (2 * .pi / 3))
-    }
-
-    outline.move(to: bladeRoot.applying(rotation(0)))
-    for blade in 0..<3 {
-        let transform = rotation(blade)
-        func curve(_ end: CGPoint, _ first: CGPoint, _ second: CGPoint) {
-            outline.addCurve(to: end.applying(transform),
-                             control1: first.applying(transform), control2: second.applying(transform))
-        }
-
-        curve(point(-135, -187), point(-57, -102), point(-106, -140))
-        curve(point(-71, -306), point(-172, -247), point(-134, -289))
-        curve(point(120, -278), point(-8, -326), point(85, -317))
-        curve(point(79, -132), point(158, -235), point(109, -174))
-        let next = rotation((blade + 1) % 3)
-        outline.addCurve(to: bladeRoot.applying(next),
-                         control1: point(46, -86).applying(transform),
-                         control2: point(-49, -30).applying(next))
-    }
-    outline.closeSubpath()
-    return outline
-}
-
-private let fan = fanOutline()
-
-// Match the inset and continuous shoulders of the sibling ICNS. Icon Composer
-// applies the native mask to its own full-bleed background at render time.
+// Match the inset and continuous shoulders of the standard macOS app icon plate.
+// Icon Composer applies the native mask to its own full-bleed artwork at render time.
 private func fallbackPlate() -> CGPath {
     let path = CGMutablePath()
     let shoulder = point(650, inset)
@@ -125,6 +102,14 @@ private func fallbackPlate() -> CGPath {
     return path
 }
 
+private func fitted(_ path: CGPath, in rect: CGRect) -> CGPath {
+    let bounds = path.boundingBoxOfPath
+    let scale = min(rect.width / bounds.width, rect.height / bounds.height)
+    var transform = CGAffineTransform(translationX: rect.midX, y: rect.midY)
+        .scaledBy(x: scale, y: scale).translatedBy(x: -bounds.midX, y: -bounds.midY)
+    return path.copy(using: &transform)!
+}
+
 private func raster(_ size: CGSize, scale: CGFloat, draw: (CGContext) -> Void) -> CGImage {
     let width = Int((size.width * scale).rounded(.up))
     let height = Int((size.height * scale).rounded(.up))
@@ -138,37 +123,28 @@ private func raster(_ size: CGSize, scale: CGFloat, draw: (CGContext) -> Void) -
     return context.makeImage()!
 }
 
-private func appIcon(at pixels: Int, layered: Bool = false) -> CGImage {
+private func drawImage(_ image: CGImage, in rect: CGRect, context: CGContext) {
+    context.saveGState()
+    context.interpolationQuality = .high
+    context.translateBy(x: rect.minX, y: rect.maxY)
+    context.scaleBy(x: 1, y: -1)
+    context.draw(image, in: CGRect(origin: .zero, size: rect.size))
+    context.restoreGState()
+}
+
+private func drawSquircleIcon(_ artwork: CGImage, in rect: CGRect, context: CGContext) {
+    let mask = fitted(fallbackPlate(), in: rect)
+    context.saveGState()
+    context.addPath(mask)
+    context.clip()
+    drawImage(artwork, in: rect, context: context)
+    context.restoreGState()
+}
+
+private func appIcon(_ artwork: CGImage, at pixels: Int) -> CGImage {
     let scale = CGFloat(pixels) / grid
     return raster(CGSize(width: grid, height: grid), scale: scale) { context in
-        if layered {
-            // Icon Composer maps the square artwork onto the inset macOS plate.
-            context.translateBy(x: grid / 2, y: grid / 2)
-            context.scaleBy(x: grid / plate, y: grid / plate)
-            context.translateBy(x: -grid / 2, y: -grid / 2)
-        } else {
-            context.saveGState()
-            context.addPath(fallbackPlate())
-            context.clip()
-            gradient(context, plateColors, from: point(512, inset), to: point(512, grid - inset))
-
-            if pixels >= 64 {
-                context.saveGState()
-                context.setShadow(offset: CGSize(width: 0, height: -9 * scale),
-                                  blur: 18 * scale, color: color(0x071F18, alpha: 0.32))
-                context.setFillColor(color(fanColors[1]))
-                context.addPath(fan)
-                context.fillPath()
-                context.restoreGState()
-            }
-        }
-
-        context.addPath(fan)
-        context.clip()
-        let bounds = fan.boundingBoxOfPath
-        gradient(context, fanColors, from: point(bounds.midX, bounds.minY),
-                 to: point(bounds.midX, bounds.maxY))
-        if !layered { context.restoreGState() }
+        drawSquircleIcon(artwork, in: CGRect(x: inset, y: inset, width: plate, height: plate), context: context)
     }
 }
 
@@ -216,7 +192,7 @@ private func iconChunk(_ type: String, payload: Data) -> Data {
     return chunk
 }
 
-private func makeFallback(options: Options) throws {
+private func makeFallback(_ artwork: CGImage, options: Options) throws {
     // Five standard point sizes with 1x and 2x renditions. The small 1x
     // renditions use ARGB and the rest use PNG.
     let representations = [
@@ -225,7 +201,7 @@ private func makeFallback(options: Options) throws {
         ("ic09", 512), ("ic10", 1024),
     ]
     let sizes = Set(representations.map { $0.1 }).sorted()
-    let images = Dictionary(uniqueKeysWithValues: sizes.map { ($0, appIcon(at: $0)) })
+    let images = Dictionary(uniqueKeysWithValues: sizes.map { ($0, appIcon(artwork, at: $0)) })
     let pngs = try images.mapValues(pngData)
     var payload = Data()
     for (type, pixels) in representations {
@@ -247,10 +223,6 @@ private func makeFallback(options: Options) throws {
 
 private func makeComposerIcon(in support: URL) throws {
     let composer = support.appendingPathComponent("AppIcon.icon", isDirectory: true)
-    let assets = composer.appendingPathComponent("Assets", isDirectory: true)
-    try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
-    try writePNG(appIcon(at: Int(grid), layered: true), to: assets.appendingPathComponent("Fan.png"))
-
     let definition = """
     {
       "fill": {
@@ -258,11 +230,11 @@ private func makeComposerIcon(in support: URL) throws {
       },
       "groups": [
         {
-          "name": "Fan",
+          "name": "Thermal",
           "layers": [
-            {"name": "Fan", "image-name": "Fan.png", "position": {"scale": 1, "translation-in-points": [0, 0]}}
+            {"name": "Thermal", "image-name": "\(masterAssetName)", "position": {"scale": 1, "translation-in-points": [0, 0]}}
           ],
-          "shadow": {"kind": "neutral", "opacity": 0.30},
+          "shadow": {"kind": "none", "opacity": 0},
           "specular": true,
           "translucency": {"enabled": false, "value": 0}
         }
@@ -273,16 +245,6 @@ private func makeComposerIcon(in support: URL) throws {
     """
     try definition.write(to: composer.appendingPathComponent("icon.json"), atomically: true, encoding: .utf8)
 }
-
-private func fitted(_ path: CGPath, in rect: CGRect) -> CGPath {
-    let bounds = path.boundingBoxOfPath
-    let scale = min(rect.width / bounds.width, rect.height / bounds.height)
-    var transform = CGAffineTransform(translationX: rect.midX, y: rect.midY)
-        .scaledBy(x: scale, y: scale).translatedBy(x: -bounds.midX, y: -bounds.midY)
-    return path.copy(using: &transform)!
-}
-
-private let appName = "Thermal"
 
 private func wordmarkOutline() throws -> CGPath {
     let font = CTFontCreateWithName("HelveticaNeue-Medium" as CFString, 54, nil)
@@ -307,80 +269,43 @@ private func wordmarkOutline() throws -> CGPath {
     return outline
 }
 
-private func svgPath(_ path: CGPath) -> String {
-    var commands: [String] = []
-    func coordinates(_ point: CGPoint) -> String {
-        String(format: "%.2f %.2f", locale: posix, Double(point.x), Double(point.y))
-    }
-    path.applyWithBlock { pointer in
-        let element = pointer.pointee
-        let points = element.points
-        switch element.type {
-        case .moveToPoint: commands.append("M " + coordinates(points[0]))
-        case .addLineToPoint: commands.append("L " + coordinates(points[0]))
-        case .addQuadCurveToPoint: commands.append("Q " + (0..<2).map { coordinates(points[$0]) }.joined(separator: " "))
-        case .addCurveToPoint: commands.append("C " + (0..<3).map { coordinates(points[$0]) }.joined(separator: " "))
-        case .closeSubpath: commands.append("Z")
-        @unknown default: fatalError("Unsupported path element")
-        }
-    }
-    return commands.joined(separator: " ")
-}
-
-private func makeLogos(in support: URL) throws {
+private func makeLogos(_ artwork: CGImage, in support: URL) throws {
     let logos = support.appendingPathComponent("Logo", isDirectory: true)
-    try FileManager.default.createDirectory(at: logos, withIntermediateDirectories: true)
+    let files = FileManager.default
+    try files.createDirectory(at: logos, withIntermediateDirectories: true)
 
-    let standalone = fitted(fan, in: CGRect(x: 22, y: 22, width: 212, height: 212))
-    let lockup = fitted(fan, in: CGRect(x: 16, y: 16, width: 88, height: 88))
+    let standalone = raster(CGSize(width: 256, height: 256), scale: 2) { context in
+        drawSquircleIcon(artwork, in: CGRect(x: 16, y: 16, width: 224, height: 224), context: context)
+    }
+    try writePNG(standalone, to: logos.appendingPathComponent("icon.png"))
+
     let wordmark = try wordmarkOutline()
     let textBounds = wordmark.boundingBoxOfPath
-    let placedText = fitted(wordmark, in: CGRect(x: 128, y: 60 - textBounds.height / 2,
+    let placedText = fitted(wordmark, in: CGRect(x: 124, y: 60 - textBounds.height / 2,
                                                  width: textBounds.width, height: textBounds.height))
-    let designs: [(name: String, width: Int, height: Int, mark: CGPath, text: CGPath?)] = [
-        ("mark", 256, 256, standalone, nil),
-        ("lockup", Int(ceil(128 + textBounds.width + 20)), 120, lockup, placedText),
-    ]
-    let palettes: [(surface: String, mark: UInt32, text: UInt32)] = [
-        ("light", 0x24594C, 0x162D27),
-        ("dark", 0xC3EBDD, 0xF1FAF6),
+    let lockupSize = CGSize(width: ceil(124 + textBounds.width + 20), height: 120)
+    let palettes: [(surface: String, text: UInt32)] = [
+        ("light", 0x1D1A1B),
+        ("dark", 0xF7F5F5),
     ]
 
-    for design in designs {
-        for palette in palettes {
-            let name = "\(design.name)-on-\(palette.surface)"
-            func svgElement(_ path: CGPath, fill: UInt32) -> String {
-                "  <path fill=\"#\(String(format: "%06X", fill))\" d=\"\(svgPath(path))\"/>\n"
-            }
-            let svg = """
-            <svg xmlns="http://www.w3.org/2000/svg" width="\(design.width)" height="\(design.height)" viewBox="0 0 \(design.width) \(design.height)" role="img" aria-labelledby="title">
-              <title id="title">\(appName)</title>
-            \(svgElement(design.mark, fill: palette.mark))\(design.text.map { svgElement($0, fill: palette.text) } ?? "")</svg>
-
-            """
-            try svg.write(to: logos.appendingPathComponent(name + ".svg"), atomically: true, encoding: .utf8)
-
-            let size = CGSize(width: design.width, height: design.height)
-            let png = raster(size, scale: 2) { context in
-                context.setFillColor(color(palette.mark))
-                context.addPath(design.mark)
-                context.fillPath()
-                if let text = design.text {
-                    context.setFillColor(color(palette.text))
-                    context.addPath(text)
-                    context.fillPath()
-                }
-            }
-            try writePNG(png, to: logos.appendingPathComponent(name + ".png"))
+    for palette in palettes {
+        let png = raster(lockupSize, scale: 2) { context in
+            drawSquircleIcon(artwork, in: CGRect(x: 16, y: 16, width: 88, height: 88), context: context)
+            context.setFillColor(color(palette.text))
+            context.addPath(placedText)
+            context.fillPath()
         }
+        try writePNG(png, to: logos.appendingPathComponent("lockup-on-\(palette.surface).png"))
     }
 }
 
 do {
     let options = try Options()
-    try makeFallback(options: options)
+    let artwork = try loadArtwork(in: options.support)
+    try makeFallback(artwork, options: options)
     try makeComposerIcon(in: options.support)
-    try makeLogos(in: options.support)
+    try makeLogos(artwork, in: options.support)
     print("Wrote \(options.fallback.path), Support/AppIcon.icon, and Support/Logo")
 } catch {
     let message = "make-icon: \(error.localizedDescription)\n"
