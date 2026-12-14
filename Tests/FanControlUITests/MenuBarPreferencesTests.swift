@@ -53,29 +53,20 @@ final class MenuBarReadoutRegressionTests: XCTestCase {
         XCTAssertEqual(h.model.menuBarSensorChoices, [.hottest, .group(.cpu)])
     }
 
-    func testTemperaturePlaceholderDrawsInTheUsualReadoutWidth() throws {
+    func testPlaceholderDrawsInTheUsualReadoutWidth() throws {
         for (readout, normalText, missingText) in [
-            (MenuBarReadout.temperature, "72°", "—"), (.both, "72° 1.6k", "— 1.6k")
+            (MenuBarReadout.temperature, "72°", "—"), (.both, "72° 1.6k", "— 1.6k"),
+            (.fanSpeed, "1.6k", "—"), (.both, "72° 1.6k", "— —")
         ] {
-            var slot = ReadoutSlot()
-            let now = ContinuousClock.now
-            let normal = MenuBarImage.Key(manual: false, text: normalText, readout: readout, unit: .celsius)
-            let normalMetrics = MenuBarImage.textMetrics(for: normal)
-            let normalWidth = slot.width(actual: normalMetrics.actual, reserved: normalMetrics.reserved, now: now)
-            let missing = MenuBarImage.Key(manual: false, text: missingText, readout: readout, unit: .celsius)
-            let missingMetrics = MenuBarImage.textMetrics(for: missing)
-            let missingWidth = slot.width(actual: missingMetrics.actual, reserved: missingMetrics.reserved, now: now)
-            XCTAssertEqual(missingWidth, normalWidth)
-            XCTAssertNil(slot.timeUntilShrink(now: now))
-
-            let image = MenuBarImage.make(missing, textWidth: missingWidth, thickness: 22)
-            XCTAssertEqual(image.size.width, MenuBarImage.itemWidth(textWidth: normalWidth))
+            let normal = MenuBarImage.Key(manual: false, text: normalText, readout: readout)
+            let missing = MenuBarImage.Key(manual: false, text: missingText, readout: readout)
+            let image = MenuBarImage.make(missing, thickness: 22)
+            XCTAssertEqual(image.size.width, MenuBarImage.make(normal, thickness: 22).size.width)
             let tiff = try XCTUnwrap(image.tiffRepresentation)
             let bitmap = try XCTUnwrap(NSBitmapImageRep(data: tiff))
             let scale = CGFloat(bitmap.pixelsWide) / image.size.width
             let start = Int((MenuBarImage.glyphWidth + MenuBarImage.spacing) * scale)
-            let dash = MenuBarImage.Key(manual: false, text: "—", readout: .temperature, unit: .celsius)
-            let end = start + Int(MenuBarImage.textMetrics(for: dash).actual * scale)
+            let end = start + Int(MenuBarImage.width(of: "—") * scale)
             XCTAssertTrue((start..<end).contains { x in
                 (0..<bitmap.pixelsHigh).contains { y in
                     (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0
