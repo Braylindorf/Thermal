@@ -831,6 +831,106 @@ final class TemperaturePresentationTests: XCTestCase {
 }
 
 @MainActor
+final class GlassPillTests: XCTestCase {
+    func testNativePickerUsesGlassTabsAndKeepsDisabledModesUnavailable() {
+        _ = NSApplication.shared
+        var value = 1
+        var changes: [Int] = []
+        let picker = PillSegmentedControl(
+            label: "Fan mode",
+            options: [
+                .init(title: "Auto", value: 0),
+                .init(title: "Fixed", value: 1),
+                .init(title: "Curve", value: 2, isEnabled: false),
+            ],
+            selection: Binding(get: { value }, set: { value = $0; changes.append($0) })
+        )
+        let coordinator = PillSegmentedControl.Coordinator(picker)
+        let control = coordinator.makeControl()
+        coordinator.update(control, from: picker, enabled: true)
+        XCTAssertEqual(control.trackingMode, .selectOne)
+        #if compiler(>=6.2) && canImport(AppKit, _version: 2600)
+        if #available(macOS 26.0, *) { XCTAssertEqual(control.borderShape, .capsule) }
+        #endif
+        #if compiler(>=6.4) && canImport(AppKit, _version: 2700)
+        if #available(macOS 27.0, *) { XCTAssertEqual(control.role, .tabs) }
+        #endif
+        XCTAssertEqual(control.selectedSegment, 1)
+        XCTAssertFalse(control.isEnabled(forSegment: 2))
+
+        func choose(_ index: Int) {
+            control.selectedSegment = index
+            control.sendAction(control.action, to: control.target)
+        }
+        choose(2)
+        XCTAssertEqual(control.selectedSegment, 1)
+        XCTAssertTrue(changes.isEmpty)
+        choose(0)
+        choose(0)
+        XCTAssertEqual(changes, [0])
+
+        value = 1 // A preset or a helper update can also change the selection.
+        coordinator.update(control, from: picker, enabled: false)
+        XCTAssertFalse(control.isEnabled)
+        XCTAssertEqual(control.selectedSegment, 1)
+        choose(0)
+        XCTAssertEqual(changes, [0])
+    }
+
+    func testFullWidthPickerRefreshesOptionsAndBindingWithoutSendingAnAction() {
+        _ = NSApplication.shared
+        var value = 0
+        let initial = PillSegmentedControl(
+            label: "Readout",
+            options: [.init(title: "Icon", value: 0), .init(title: "Temp", value: 1, isEnabled: false)],
+            selection: .constant(0),
+            expandsToFill: true
+        )
+        let coordinator = PillSegmentedControl.Coordinator(initial)
+        let control = coordinator.makeControl()
+        coordinator.update(control, from: initial, enabled: true)
+        let refreshed = PillSegmentedControl(
+            label: "Menu bar readout",
+            options: [
+                .init(title: "Icon", value: 0),
+                .init(title: "Temp", value: 1, accessibilityLabel: "Temperature"),
+                .init(title: "Speed", value: 2),
+                .init(title: "Both", value: 3),
+            ],
+            selection: Binding(get: { value }, set: { value = $0 }),
+            expandsToFill: true
+        )
+        coordinator.update(control, from: refreshed, enabled: true)
+        XCTAssertEqual(control.segmentDistribution, .fillEqually)
+        XCTAssertEqual(control.segmentCount, 4)
+        XCTAssertEqual(control.accessibilityLabel(), "Menu bar readout")
+        XCTAssertEqual(control.toolTip(forSegment: 1), "Temperature")
+        XCTAssertTrue(control.isEnabled(forSegment: 1))
+        XCTAssertEqual(value, 0)
+        control.selectedSegment = 1
+        control.sendAction(control.action, to: control.target)
+        XCTAssertEqual(value, 1)
+    }
+
+    func testSelectionAndDisabledStateKeepTheSamePillSize() {
+        for size: ControlSize in [.small, .regular, .large] {
+            func measure(tint: Color?, disabled: Bool) -> CGSize {
+                NSHostingView(rootView: Button("Save Preset") {}
+                    .buttonStyle(GlassPillButtonStyle(tint: tint))
+                    .controlSize(size)
+                    .disabled(disabled)).fittingSize
+            }
+            let idle = measure(tint: nil, disabled: false)
+            XCTAssertEqual(idle, measure(tint: .accentColor, disabled: false))
+            XCTAssertEqual(idle, measure(tint: .accentColor, disabled: true))
+            if size == .large {
+                XCTAssertEqual(idle.height, Theme.actionPillHeight, "Must fit the preset naming row")
+            }
+        }
+    }
+}
+
+@MainActor
 final class MenuBarItemTests: XCTestCase {
     private func key(_ text: String?, manual: Bool = false) -> MenuBarImage.Key {
         MenuBarImage.Key(manual: manual, text: text, readout: text == nil ? .iconOnly : .temperature, unit: .celsius)

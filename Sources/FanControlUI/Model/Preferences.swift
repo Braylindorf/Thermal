@@ -76,16 +76,17 @@ struct CurveSensorChoices: Equatable {
 
     init(readings: [TemperatureReading], selected: CurveSensor) {
         // With nothing read yet there is no telling which groups this Mac has.
-        groups = Self.availableGroups(CurveSensor.defaultGroupChoices, present: readings.isEmpty ? nil : Set(readings.map(\.group)),
+        groups = Self.availableGroups(CurveSensor.defaultGroupChoices, present: readings.isEmpty ? nil : Set(readings.lazy.map(\.group)),
                                       selected: selected) { choice in
             if case .group(let group) = choice { return group }
             return nil
         }
-        sensors = readings.filter(\.isWellKnown).map { .sensor(id: $0.id, name: $0.name) }
+        let named = readings.filter(\.isWellKnown)
+        sensors = named.map { .sensor(id: $0.id, name: $0.name) }
 
         // A menu without its own selection in it shows blank.
         if case .sensor(let id, _) = selected {
-            if let index = readings.filter(\.isWellKnown).firstIndex(where: { $0.id == id }) {
+            if let index = named.firstIndex(where: { $0.id == id }) {
                 sensors[index] = selected // possibly saved under an earlier name
             } else {
                 sensors.append(selected)

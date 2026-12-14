@@ -75,46 +75,36 @@ struct FansSection: View {
 /// Fixed-height toolbar above multi-fan cards: links all fans and offers inline preset saving
 /// in the same 36 pt row so switching modes never shifts the fan cards vertically.
 ///
-/// The row is one liquid. Save Preset's glass always sits at the row's trailing end, hidden inside
-/// the full-width Link pill while there is nothing to save. When there is, only the Link pill's
-/// trailing edge pulls back, so the glass necks and parts right where the two buttons divide;
-/// neither button travels. Naming a preset grows Save Preset's glass back over the Link pill.
+/// Link and Save share one glass container. Only visible controls draw glass, so a
+/// departing button cannot leave a second rim over the full-width Link pill.
 private struct FansActionBar: View {
     @Bindable var model: AppModel
     @Binding var isNaming: Bool
     @Namespace private var glassSpace
-    /// Save Preset's width, so the Link pill knows where the divide is.
-    @State private var saveWidth: CGFloat = 112
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let offersSave = model.canSaveCurrentAsPreset
-        let divided = offersSave || isNaming
         LiquidGlassGroup {
-            ZStack(alignment: .trailing) {
-                LinkFansPill(
-                    model: model,
-                    compact: divided,
-                    isRevealed: !isNaming,
-                    morph: GlassMorph(id: "link", namespace: glassSpace)
-                )
-                .padding(.trailing, divided ? saveWidth + 8 : 0)
-
-                SavePresetInlineBar(
-                    model: model,
-                    isNaming: $isNaming,
-                    morph: GlassMorph(id: "save", namespace: glassSpace),
-                    keepsGlassWhenIdle: true,
-                    // Hidden inside the Link pill, it takes the pill's tint so the two read as one.
-                    idleTint: model.settings.linkFans ? Color.accentColor : nil
-                )
-                .fixedSize(horizontal: !isNaming, vertical: false)
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-                    if !isNaming { saveWidth = width }
+            HStack(spacing: 8) {
+                if !isNaming {
+                    LinkFansPill(
+                        model: model,
+                        compact: offersSave,
+                        morph: GlassMorph(id: "link", namespace: glassSpace)
+                    )
+                }
+                if offersSave || isNaming {
+                    SavePresetInlineBar(
+                        model: model,
+                        isNaming: $isNaming,
+                        morph: GlassMorph(id: "save", namespace: glassSpace)
+                    )
+                    .fixedSize(horizontal: !isNaming, vertical: false)
                 }
             }
         }
-        .frame(height: 36)
+        .frame(height: Theme.actionPillHeight)
         .animation(reduceMotion ? nil : Motion.liquid, value: isNaming)
         .animation(reduceMotion ? nil : Motion.liquid, value: offersSave)
     }
@@ -125,8 +115,6 @@ private struct LinkFansPill: View {
     @Bindable var model: AppModel
     /// Sharing the row with Save Preset: the `Independent` note steps aside.
     var compact: Bool = false
-    /// False while the preset name field covers it: its glass stays, its content and tint go.
-    var isRevealed: Bool = true
     var morph: GlassMorph? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -140,13 +128,12 @@ private struct LinkFansPill: View {
             HStack(spacing: 7) {
                 Image(systemName: "link")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(linked ? Color.white : Color.secondary)
+                    .foregroundStyle(linked ? AnyShapeStyle(Color.white) : AnyShapeStyle(.supporting))
                 // The title stays put while Save Preset splits off. Linking blurs one title into
                 // the other instead of crossfading two strings over each other.
                 ZStack(alignment: .leading) {
                     Text(linked ? "Fans linked" : "Link all fans")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(linked ? Color.white : Color.primary)
                         .lineLimit(1)
                         .id(linked)
                         .transition(reduceMotion ? .opacity : AnyTransition(.blurReplace))
@@ -156,7 +143,7 @@ private struct LinkFansPill: View {
                     // Sits where Save Preset's label appears, so the two take turns.
                     Text("Independent")
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(Color.secondary)
+                        .foregroundStyle(.supporting)
                         .lineLimit(1)
                         .transition(reduceMotion ? .opacity : .asymmetric(
                             insertion: .opacity.animation(Motion.labelIn),
@@ -164,15 +151,10 @@ private struct LinkFansPill: View {
                         ))
                 }
             }
-            .opacity(isRevealed ? 1 : 0)
-            .animation(reduceMotion ? nil : (isRevealed ? Motion.labelIn : Motion.labelOut), value: isRevealed)
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity, minHeight: 36)
-            .contentShape(Capsule())
+            .frame(maxWidth: .infinity)
         }
-        .buttonStyle(LinkFansButtonStyle(tint: linked && isRevealed ? Color.accentColor : nil, morph: morph))
-        .allowsHitTesting(isRevealed)
-        .accessibilityHidden(!isRevealed)
+        .buttonStyle(GlassPillButtonStyle(tint: linked ? Color.accentColor : nil, morph: morph))
+        .controlSize(.large)
         .accessibilityLabel(linked ? "Unlink fans" : "Link all fans")
         .accessibilityHint("When linked, changing one fan's mode, speed, or curve adjusts every fan together.")
     }
@@ -181,11 +163,7 @@ private struct LinkFansPill: View {
 private struct SavePresetTriggerPill: View {
     var fullWidth: Bool = false
     var morph: GlassMorph? = nil
-    var tint: Color? = nil
-    /// False while its glass waits, hidden, inside the Link pill.
-    var isRevealed: Bool = true
     let action: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
@@ -201,15 +179,10 @@ private struct SavePresetTriggerPill: View {
                     Spacer(minLength: 0)
                 }
             }
-            .opacity(isRevealed ? 1 : 0)
-            .animation(reduceMotion ? nil : (isRevealed ? Motion.labelIn : Motion.labelOut), value: isRevealed)
-            .padding(.horizontal, 13)
-            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 36)
-            .contentShape(Capsule())
+            .frame(maxWidth: fullWidth ? .infinity : nil)
         }
-        .buttonStyle(LinkFansButtonStyle(tint: tint, morph: morph))
-        .allowsHitTesting(isRevealed)
-        .accessibilityHidden(!isRevealed)
+        .buttonStyle(GlassPillButtonStyle(morph: morph))
+        .controlSize(.large)
         .accessibilityHint("Saves the current fan speeds and curves as a one-click preset.")
     }
 }
@@ -221,9 +194,6 @@ private struct SavePresetInlineBar: View {
     var fullWidthTrigger: Bool = false
     /// The trigger and the naming capsule share it, so one grows into the other.
     var morph: GlassMorph? = nil
-    /// Keeps the trigger's glass, hidden, while there is nothing to save.
-    var keepsGlassWhenIdle: Bool = false
-    var idleTint: Color? = nil
     @State private var draftName = ""
     @FocusState private var nameFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -242,7 +212,7 @@ private struct SavePresetInlineBar: View {
                     .onSubmit(commitSave)
                     .onExitCommand(perform: cancelSave)
                 Button("Save", action: commitSave)
-                    .nativeGlassButton(prominent: true)
+                    .buttonStyle(GlassPillButtonStyle(tint: .accentColor))
                     .controlSize(.small)
                     .disabled(nameToSave == nil)
                 Button(action: cancelSave) {
@@ -256,17 +226,15 @@ private struct SavePresetInlineBar: View {
                 .accessibilityLabel("Cancel")
             }
             .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, minHeight: 36)
+            .frame(maxWidth: .infinity, minHeight: Theme.actionPillHeight)
             .controlCenterCapsuleGlass(morph: morph)
-            .onAppear { nameFocused = true }
-        } else if model.canSaveCurrentAsPreset || keepsGlassWhenIdle {
-            let offered = model.canSaveCurrentAsPreset
-            SavePresetTriggerPill(
-                fullWidth: fullWidthTrigger,
-                morph: morph,
-                tint: offered ? nil : idleTint,
-                isRevealed: offered
-            ) {
+            .task {
+                // Let AppKit attach the field before requesting keyboard focus.
+                await Task.yield()
+                if !Task.isCancelled { nameFocused = true }
+            }
+        } else {
+            SavePresetTriggerPill(fullWidth: fullWidthTrigger, morph: morph) {
                 draftName = ""
                 withAnimation(reduceMotion ? nil : Motion.liquid) {
                     isNaming = true
@@ -294,37 +262,6 @@ private struct SavePresetInlineBar: View {
         draftName = ""
         withAnimation(reduceMotion ? nil : Motion.liquid) {
             isNaming = false
-        }
-    }
-}
-
-/// A glass pill button. On macOS 26+ the glass swells a few points under the pointer, whatever
-/// the pill's width, and wobbles back when let go.
-private struct LinkFansButtonStyle: ButtonStyle {
-    let tint: Color?
-    var morph: GlassMorph? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        let base = configuration.label
-            .controlCenterCapsuleGlass(tint: tint, interactive: true, morph: morph)
-        if #available(macOS 26.0, *) {
-            let swell = configuration.isPressed && !reduceMotion
-            base
-                .visualEffect { content, proxy in
-                    content.scaleEffect(
-                        x: swell ? 1 + 6 / max(proxy.size.width, 1) : 1,
-                        y: swell ? 1 + 3 / max(proxy.size.height, 1) : 1
-                    )
-                }
-                .animation(
-                    reduceMotion ? nil : (configuration.isPressed ? Motion.glassPress : Motion.glassRelease),
-                    value: configuration.isPressed
-                )
-        } else {
-            base
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
         }
     }
 }
@@ -376,6 +313,7 @@ struct FanCard: View {
     }
 
     var body: some View {
+        let speed = Format.rpm(fan.currentRPM)
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 SpinningFan(rpm: fan.currentRPM, maxRPM: fan.maxRPM, animate: model.isPanelOpen, highlighted: mode.isCustom)
@@ -390,7 +328,7 @@ struct FanCard: View {
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(Format.rpm(fan.currentRPM))
+                Text(speed)
                     .font(.system(.title2, design: .rounded).weight(.semibold))
                     .monospacedDigit()
                 Text("rpm").font(.callout).foregroundStyle(.supporting)
@@ -399,7 +337,7 @@ struct FanCard: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(fan.name) speed")
-            .accessibilityValue("\(Format.rpm(fan.currentRPM)) rpm, \(status.spoken)")
+            .accessibilityValue("\(speed) rpm, \(status.spoken)")
 
             // Top-pinned height-animated container (matching TemperatureSection) so switching
             // between Auto/Fixed and Curve expands or collapses the Liquid Glass card cleanly
@@ -513,7 +451,7 @@ struct FanCard: View {
             selection: Binding(
                 get: { modeKind },
                 set: { kind in
-                    withAnimation(reduceMotion ? nil : Motion.lens) {
+                    withAnimation(reduceMotion ? nil : Motion.control) {
                         switch kind {
                         case .auto: model.setMode(.auto, for: fan.index)
                         case .fixed: model.beginCustom(for: fan.index)
@@ -521,8 +459,7 @@ struct FanCard: View {
                         }
                     }
                 }
-            ),
-            controlSize: .small
+            )
         )
         .fixedSize()
         .disabled(!mode.isCustom && !canCustom)
@@ -574,6 +511,7 @@ struct RangeBar: View {
     }
 
     var body: some View {
+        let ends = ends
         VStack(spacing: 4) {
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
@@ -699,6 +637,7 @@ struct CurveControl: View {
     }
 
     var body: some View {
+        let currentReading = currentReading
         let choices = CurveSensorChoices(readings: model.temperatures, selected: curve.sensor)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {

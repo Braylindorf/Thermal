@@ -53,6 +53,7 @@ struct NoticeBanner: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: c.symbol)
+                    .imageScale(.large)
                     .foregroundStyle(c.tint)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
@@ -68,12 +69,12 @@ struct NoticeBanner: View {
                     Spacer()
                     if !isFailsafe {
                         Button("Dismiss") { model.dismissNotice() }
-                            .nativeGlassButton()
+                            .buttonStyle(GlassPillButtonStyle())
                             .controlSize(.small)
                     }
                     if model.suspendedIntent != nil {
                         Button("Restore My Speeds") { model.restoreSuspendedSettings() }
-                            .nativeGlassButton(prominent: true)
+                            .buttonStyle(GlassPillButtonStyle(tint: .accentColor))
                             .controlSize(.small)
                             .disabled(!model.canRestoreSuspended)
                     }
@@ -82,7 +83,7 @@ struct NoticeBanner: View {
         }
         .padding(Theme.modulePadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .controlCenterGlass(cornerRadius: Theme.moduleRadius, tint: c.tint.opacity(0.28))
+        .controlCenterGlass()
         .accessibilityElement(children: .contain)
     }
 
@@ -117,7 +118,7 @@ struct MessageBanner: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .controlCenterGlass(cornerRadius: 16, tint: message.kind == .error ? Color.red.opacity(0.3) : nil)
+        .controlCenterGlass(cornerRadius: 16)
         .accessibilityElement(children: .combine)
     }
 }
@@ -196,7 +197,7 @@ struct SetupCard: View {
                             .opacity(model.isInstalling ? 1 : 0)
                         }
                     }
-                    .nativeGlassButton(prominent: true)
+                    .buttonStyle(GlassPillButtonStyle(tint: .accentColor))
                     .controlSize(.large)
                     .disabled(model.isInstalling)
                     .accessibilityLabel(model.isInstalling ? Self.installingTitle : copy.button)
