@@ -25,6 +25,7 @@ struct PresetPicker: View {
                     }
                 }
             }
+            .glassRow()
 
             if !model.settings.savedPresets.isEmpty {
                 SavedPresetsRow(model: model)
@@ -43,10 +44,11 @@ private struct SavedPresetsRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let activeID = model.activeSavedPresetID
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(model.settings.savedPresets) { preset in
-                    let isActive = model.activeSavedPresetID == preset.id
+                    let isActive = activeID == preset.id
                     Button {
                         withAnimation(reduceMotion ? nil : Motion.control) {
                             model.applySavedPreset(preset)
@@ -54,13 +56,9 @@ private struct SavedPresetsRow: View {
                     } label: {
                         Text(preset.name)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(isActive ? Color.white : Color.primary)
                             .lineLimit(1)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 30)
-                            .contentShape(Capsule())
                     }
-                    .buttonStyle(SavedPresetChipStyle(isActive: isActive))
+                    .buttonStyle(GlassPillButtonStyle(tint: isActive ? .accentColor : nil))
                     .contextMenu {
                         Button("Delete \"\(preset.name)\"", role: .destructive) {
                             withAnimation(reduceMotion ? nil : Motion.control) {
@@ -71,25 +69,9 @@ private struct SavedPresetsRow: View {
                     .accessibilityAddTraits(isActive ? .isSelected : [])
                 }
             }
+            .glassRow()
         }
         .scrollClipDisabled()
-    }
-}
-
-private struct SavedPresetChipStyle: ButtonStyle {
-    let isActive: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        let base = configuration.label
-            .controlCenterCapsuleGlass(tint: isActive ? Color.accentColor : nil, interactive: true)
-        if #available(macOS 26.0, *) {
-            base
-        } else {
-            base
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
-        }
     }
 }
 
@@ -159,16 +141,16 @@ struct PresetButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.tileRadius, style: .continuous)
         let increased = contrast == .increased
-        // Each preset is a native interactive Liquid Glass tile: regular glass when idle,
+        // Each preset is a native interactive Liquid Glass tile: clear glass when idle,
         // accent-tinted glass when active, and softly tinted with an accent border while
         // applying so it never claims to be applied before the helper confirms.
-        let base = configuration.label
+        configuration.label
             .foregroundStyle(state == .active ? Color.white : Color.primary)
             .opacity(isEnabled ? 1 : 0.42)
             .controlCenterGlass(
                 cornerRadius: Theme.tileRadius,
                 tint: glassTint,
-                interactive: isEnabled
+                interactive: true
             )
             .overlay {
                 if state == .applying {
@@ -177,14 +159,7 @@ struct PresetButtonStyle: ButtonStyle {
             }
             // The pick itself shows at once; only the settle into the active tile eases.
             .animation(reduceMotion || state == .applying ? nil : Motion.control, value: state)
-
-        if #available(macOS 26.0, *) {
-            base
-        } else {
-            base
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
-        }
+            .glassPress(configuration.isPressed, reduceMotion: reduceMotion, legacyScale: 0.96)
     }
 
     private var glassTint: Color? {

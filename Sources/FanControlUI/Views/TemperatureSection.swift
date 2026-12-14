@@ -42,6 +42,7 @@ struct TemperatureSection: View {
     }
 
     var body: some View {
+        let count = model.visibleSensorCount
         VStack(alignment: .leading, spacing: 8) {
             SectionHeader(title: "Temperatures")
 
@@ -64,7 +65,7 @@ struct TemperatureSection: View {
                                 .font(.caption2.weight(.semibold))
                                 .rotationEffect(.degrees(expanded ? 90 : 0))
                             Text(expanded ? "Hide sensors" : "All sensors")
-                            Text("\(model.visibleTemperatures.count)")
+                            Text("\(count)")
                                 .foregroundStyle(.supporting)
                                 .monospacedDigit()
                             Spacer()
@@ -76,7 +77,7 @@ struct TemperatureSection: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(.primary)
                     .accessibilityLabel(expanded ? "Hide all sensors" : "Show all sensors")
-                    .accessibilityValue("\(model.visibleTemperatures.count) sensors")
+                    .accessibilityValue("\(count) sensors")
 
                     // Animating the container height `0 <-> disclosureHeight` while keeping the
                     // sensor list top-aligned at its natural height inside an overlay reveals and
@@ -105,7 +106,7 @@ struct TemperatureSection: View {
         }
         .padding(Theme.modulePadding)
         .controlCenterGlass(cornerRadius: Theme.moduleRadius)
-        .onChange(of: model.visibleTemperatures.count) { _, _ in
+        .onChange(of: count) { _, _ in
             if !keepingListMounted {
                 measuredListHeight = nil
                 measuredDisclosureHeight = nil
@@ -195,13 +196,9 @@ struct SensorList: View {
         let unit = model.settings.unit
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 3) {
                     ForEach(model.groupedTemperatures, id: \.group) { section in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(section.group.displayName.uppercased())
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.supporting)
-                                .accessibilityAddTraits(.isHeader)
+                        Section {
                             ForEach(section.readings) { reading in
                                 HStack {
                                     Text(reading.name)
@@ -217,6 +214,11 @@ struct SensorList: View {
                                 .accessibilityLabel(reading.name)
                                 .accessibilityValue(Format.temperatureSpoken(reading.celsius, unit: unit))
                             }
+                        } header: {
+                            Text(section.group.displayName.uppercased())
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.supporting)
+                                .accessibilityAddTraits(.isHeader)
                         }
                     }
                 }
@@ -229,7 +231,7 @@ struct SensorList: View {
             }
             .frame(height: scrollHeight)
             .onPreferenceChange(SensorListHeightKey.self) { height in
-                if height > 0 { measuredContentHeight = height }
+                if height > 0 { measuredContentHeight = min(height, Self.maxScrollHeight) }
             }
 
             if model.hiddenSensorCount > 0 {

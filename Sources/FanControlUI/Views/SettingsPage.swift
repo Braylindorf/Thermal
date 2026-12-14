@@ -33,6 +33,7 @@ struct SettingsPage: View {
                 .frame(maxWidth: .infinity, minHeight: Theme.headerHeight)
                 .controlCenterCapsuleGlass()
             }
+            .glassRow()
 
             if let message = model.message {
                 MessageBanner(message: message) { model.dismissMessage() }
@@ -60,8 +61,7 @@ struct SettingsPage: View {
                             .init(title: "°C", value: TemperatureUnit.celsius, accessibilityLabel: "Celsius"),
                             .init(title: "°F", value: TemperatureUnit.fahrenheit, accessibilityLabel: "Fahrenheit"),
                         ],
-                        selection: $model.settings.unit,
-                        controlSize: .small
+                        selection: $model.settings.unit
                     )
                     .fixedSize()
                 }
@@ -118,8 +118,9 @@ struct SettingsPage: View {
                     Label("Quit Thermal", systemImage: "power")
                         .labelStyle(CompactIconLabelStyle())
                 }
-                .nativeGlassButton()
+                .buttonStyle(GlassPillButtonStyle())
             }
+            .glassRow()
         }
         .onExitCommand(perform: back) // Esc returns to the main panel
     }
@@ -234,7 +235,7 @@ struct SettingsPage: View {
         }
         if state == .needsApproval {
             Button("Open Login Items…") { model.openLoginItemsSettings() }
-                .nativeGlassButton()
+                .buttonStyle(GlassPillButtonStyle())
                 .controlSize(.small)
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
@@ -305,7 +306,7 @@ struct SettingsPage: View {
                                 Text("Cancel")
                                     .frame(maxWidth: .infinity)
                             }
-                            .nativeGlassButton()
+                            .buttonStyle(GlassPillButtonStyle())
 
                             Button(role: .destructive) {
                                 withAnimation(reduceMotion ? nil : Motion.control) {
@@ -316,8 +317,7 @@ struct SettingsPage: View {
                                 Text("Remove Helper")
                                     .frame(maxWidth: .infinity)
                             }
-                            .nativeGlassButton(prominent: true)
-                            .tint(.red)
+                            .buttonStyle(GlassPillButtonStyle(tint: .red))
                         }
                     }
                     .padding(11)
@@ -347,8 +347,7 @@ struct SettingsPage: View {
                                 }
                             }
                         }
-                        .nativeGlassButton()
-                        .tint(.red)
+                        .buttonStyle(GlassPillButtonStyle())
                         .controlSize(.large)
                         .disabled(model.isRemovingHelper)
                     }
@@ -403,13 +402,13 @@ struct DemoControls: View {
             Button { demo.simulateOverheat() } label: {
                 Text("Overheat").frame(maxWidth: .infinity)
             }
-            .nativeGlassButton()
+            .buttonStyle(GlassPillButtonStyle())
             .accessibilityLabel("Simulate Overheating")
 
             Button { demo.simulateHelperRestart() } label: {
                 Text("Restart Helper").frame(maxWidth: .infinity)
             }
-            .nativeGlassButton()
+            .buttonStyle(GlassPillButtonStyle())
         }
         VStack(alignment: .leading, spacing: 6) {
             Text("Next setup")
