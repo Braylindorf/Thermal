@@ -7,7 +7,7 @@ import FanControlCore
 ///
 /// AppKit directly rather than SwiftUI's `MenuBarExtra`, so the panel can use the system's
 /// Liquid Glass material, keep its top edge pinned under the menu bar as its content changes
-/// height, and so the menu bar item can hold a fixed width while its readout changes.
+/// height, and size the menu bar item to its readout.
 @MainActor
 final class StatusItemController: NSObject {
     private let model: AppModel
@@ -21,12 +21,7 @@ final class StatusItemController: NSObject {
     private var lastAutoClose: TimeInterval = 0
 
     private var renderedLabel: MenuBarImage.Key?
-    private var renderedTextWidth: CGFloat?
     private var renderedSpoken: String?
-    /// How much room the readout's text gets: steady through ordinary changes, wider while
-    /// a reading needs it, and back to normal once it no longer does.
-    private var readoutSlot = ReadoutSlot()
-    private var pendingShrink: Task<Void, Never>?
 
     init(model: AppModel) {
         self.model = model
@@ -66,42 +61,17 @@ final class StatusItemController: NSObject {
         }
     }
 
-    /// `force` re-measures even when what's shown hasn't changed, to give back extra width.
-    /// The image and the item's length are only replaced when they actually change.
-    private func renderLabel(force: Bool = false) {
+    private func renderLabel() {
         let status = model.menuBarStatus
-        let settings = model.settings
         guard let button = statusItem.button else { return }
         if status.spoken != renderedSpoken {
             renderedSpoken = status.spoken
             button.setAccessibilityValue(status.spoken)
         }
-        let key = MenuBarImage.Key(manual: status.manual, text: status.text, readout: settings.readout, unit: settings.unit)
-        guard force || key != renderedLabel else { return }
-        if key.readout != renderedLabel?.readout || key.unit != renderedLabel?.unit { readoutSlot.reset() }
-        let metrics = MenuBarImage.textMetrics(for: key)
-        let textWidth = readoutSlot.width(actual: metrics.actual, reserved: metrics.reserved, now: .now)
-        if key != renderedLabel || textWidth != renderedTextWidth {
-            let image = MenuBarImage.make(key, textWidth: textWidth, thickness: NSStatusBar.system.thickness)
-            button.image = image
-        }
+        let key = MenuBarImage.Key(manual: status.manual, text: status.text, readout: model.settings.readout)
+        guard key != renderedLabel else { return }
+        button.image = MenuBarImage.make(key, thickness: NSStatusBar.system.thickness)
         renderedLabel = key
-        renderedTextWidth = textWidth
-
-        // The readout may not change again for a while, so come back when the extra width
-        // is due to be given up rather than waiting for the next change. Only armed once the
-        // text fits again: while it is still too wide, the next change re-renders anyway.
-        pendingShrink?.cancel()
-        pendingShrink = nil
-        if let wait = readoutSlot.timeUntilShrink(now: .now) {
-            // The hold runs on while the Mac sleeps, so the wait for its end has to as well.
-            let due = ContinuousClock.now + .seconds(wait + 0.1)
-            pendingShrink = Task { [weak self] in
-                try? await Task.sleep(until: due, clock: .continuous)
-                guard !Task.isCancelled else { return }
-                self?.renderLabel(force: true)
-            }
-        }
     }
 
     // MARK: Panel
@@ -182,10 +152,9 @@ final class StatusItemController: NSObject {
 
     /// The screen rect of the status item's visual highlight pill.
     ///
-    /// `NSStatusBarWindow` already includes AppKit's 8 pt horizontal margin around the image,
-    /// and on macOS 26+ the menu bar's capsule highlight pill extends to 10 pt on each side of
-    /// the image (2 pt past the window frame). Aligning the panel's left edge to this rect keeps
-    /// the dropdown glass flush with the highlight pill.
+    /// AppKit adds 8 pt on either side of the image's alignment rect. On macOS 26+
+    /// the highlight extends another 2 pt beyond the window. Use the same alignment
+    /// rect to keep the dropdown flush with that highlight.
     static func anchorFrame(for button: NSStatusBarButton, in buttonWindow: NSWindow) -> NSRect {
         let buttonFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
         let isLiquidGlassMenuBar: Bool
@@ -193,7 +162,7 @@ final class StatusItemController: NSObject {
         return pillAlignedFrame(
             windowFrame: buttonWindow.frame,
             buttonFrame: buttonFrame,
-            imageWidth: button.image?.size.width,
+            imageWidth: button.image?.alignmentRect.width,
             isLiquidGlassMenuBar: isLiquidGlassMenuBar
         )
     }
@@ -218,8 +187,7 @@ final class StatusItemController: NSObject {
         return frame
     }
 
-    /// Horizontal padding from the drawn template image to each edge of the macOS 26+ menu bar
-    /// highlight pill.
+    /// Horizontal padding from the alignment rect to the macOS 26+ highlight.
     static let menuBarPillSidePadding: CGFloat = 10
 }
 
@@ -432,62 +400,16 @@ private struct GlassPanelCanvas<Content: View>: View {
     }
 }
 
-/// The width given to the menu bar readout's text.
-///
-/// Ordinary readings fit the reserved width, so the item never resizes as digits change.
-/// A reading that needs more (100 °C and up) widens it at once. That extra width is held
-/// for a short while after the last reading that needed it, so a value hovering around the
-/// boundary doesn't make the menu bar jiggle, and is then given back. It must be given
-/// back: holding it forever left a permanent gap beside the item after one hot spell.
-struct ReadoutSlot {
-    /// How long extra width outlives the last reading that needed it.
-    static let hold: TimeInterval = 30
-
-    private var extraWidth: CGFloat = 0
-    private var lastNeeded: ContinuousClock.Instant?
-    /// The latest text needed more than the reserved width.
-    private var oversized = false
-
-    mutating func reset() {
-        extraWidth = 0
-        lastNeeded = nil
-        oversized = false
-    }
-
-    /// The width to draw with: never less than `reserved` or what the text needs right now.
-    mutating func width(actual: CGFloat, reserved: CGFloat, now: ContinuousClock.Instant) -> CGFloat {
-        if actual > reserved {
-            extraWidth = max(extraWidth, actual)
-            lastNeeded = now
-            oversized = true
-        } else {
-            oversized = false
-            if let last = lastNeeded, now - last >= .seconds(Self.hold) { reset() }
-        }
-        return max(actual, reserved, extraWidth)
-    }
-
-    /// Seconds until held extra width is due to be given back, or nil if there is nothing to
-    /// give back yet: none is held, or the latest text still needs it (re-measuring that text
-    /// would only push the deadline out again).
-    func timeUntilShrink(now: ContinuousClock.Instant) -> TimeInterval? {
-        guard let last = lastNeeded, !oversized else { return nil }
-        return max(0, Self.hold - (now - last) / .seconds(1))
-    }
-}
-
-/// Draws the menu bar item as one template image, so neither the glyph nor the digits move
-/// as the readout changes, and the menu bar tints it like any system item.
+/// A single template image lets the menu bar tint the fan and readout together.
 enum MenuBarImage {
     struct Key: Equatable {
         var manual: Bool
         var text: String?
         var readout: MenuBarReadout
-        var unit: TemperatureUnit
     }
 
     /// The gap between the fan glyph and the readout.
-    static let spacing: CGFloat = 4
+    static let spacing: CGFloat = 3
 
     private static let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
     private static let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
@@ -501,29 +423,35 @@ enum MenuBarImage {
     private static let fanGlyph = symbol("fan")
     private static let fanFillGlyph = symbol("fan.fill")
 
-    /// Both glyphs share one box, so filling the fan in doesn't shift anything.
-    static let glyphWidth: CGFloat = ceil(max(fanGlyph?.size.width ?? 16, fanFillGlyph?.size.width ?? 16))
+    /// Both symbols include clear space on each side. Inset their shared box by a point
+    /// per side so the menu bar's own margins set the gap to neighboring items.
+    static let glyphWidth: CGFloat = ceil(max(fanGlyph?.size.width ?? 16, fanFillGlyph?.size.width ?? 16)) - 2
 
-    /// What the text needs right now, and the width reserved for this readout's usual text.
-    /// Both are zero when the item shows the icon only.
-    static func textMetrics(for key: Key) -> (actual: CGFloat, reserved: CGFloat) {
-        guard let text = key.text else { return (0, 0) }
+    static func width(of text: String) -> CGFloat {
         let actual = ceil(NSAttributedString(string: text, attributes: attributes).size().width)
-        return (actual, reservedWidth(for: key.readout, unit: key.unit))
+        // The degree sign has a trailing side bearing that adds to AppKit's margin.
+        return text.hasSuffix("°") ? actual - 1 : actual
     }
 
-    /// The whole item's width for a given text width. The image has no margin of its own:
-    /// the menu bar already puts the same 8 pt on each side of every item, so the glyph and
-    /// the readout end exactly where a plain icon would and the gaps to the neighbouring
-    /// items match everyone else's. Anything added here shows up as a wider gap.
-    static func itemWidth(textWidth: CGFloat) -> CGFloat {
-        ceil(glyphWidth + (textWidth > 0 ? spacing + textWidth : 0))
+    /// Monospaced digits keep ordinary readings steady. Only reserve space for a missing
+    /// reading, so the first two-digit temperature after 100° immediately fits again.
+    private static func textWidth(for key: Key) -> CGFloat {
+        guard let text = key.text else { return 0 }
+        var sample = text
+        if key.readout.showsTemperature, sample.hasPrefix("—") {
+            sample = "00°" + sample.dropFirst()
+        }
+        if key.readout.showsFanSpeed, sample.hasSuffix("—") {
+            sample = sample.dropLast() + "0.0k"
+        }
+        return width(of: sample)
     }
 
-    static func make(_ key: Key, textWidth: CGFloat, thickness: CGFloat) -> NSImage {
+    static func make(_ key: Key, thickness: CGFloat) -> NSImage {
         let glyph = key.manual ? fanFillGlyph : fanGlyph
         let glyphWidth = glyphWidth
-        let size = NSSize(width: itemWidth(textWidth: key.text == nil ? 0 : textWidth), height: thickness)
+        let textWidth = textWidth(for: key)
+        let size = NSSize(width: glyphWidth + (textWidth > 0 ? spacing + textWidth : 0), height: thickness)
 
         let image = NSImage(size: size, flipped: false) { rect in
             if let glyph {
@@ -545,17 +473,12 @@ enum MenuBarImage {
             return true
         }
         image.isTemplate = true
+        // AppKit sizes a variable-length item from the alignment rect while drawing
+        // the full image. Let the round fan extend farther into the system margin
+        // than the readout, and keep the fan centered when shown alone.
+        let left: CGFloat = key.text == nil ? 1.5 : 2
+        let right: CGFloat = key.text == nil ? 1.5 : 1
+        image.alignmentRect = NSRect(x: left, y: 0, width: size.width - left - right, height: size.height)
         return image
-    }
-
-    /// The usual widest text for this readout, so ordinary changes never resize the item:
-    /// two-digit temperatures in Celsius, three in Fahrenheit, and the wider of "850" and
-    /// "2.1k" for fan speed. Anything wider (100 °C and up) is handled by `ReadoutSlot`.
-    private static func reservedWidth(for readout: MenuBarReadout, unit: TemperatureUnit) -> CGFloat {
-        func width(_ s: String) -> CGFloat { NSAttributedString(string: s, attributes: attributes).size().width }
-        var parts: [String] = []
-        if readout.showsTemperature { parts.append(unit == .celsius ? "00°" : "000°") }
-        if readout.showsFanSpeed { parts.append(width("000") > width("0.0k") ? "000" : "0.0k") }
-        return ceil(width(parts.joined(separator: " ")))
     }
 }

@@ -1,5 +1,11 @@
 # Thermal release notes
 
+## 1.1.1 · December 13, 2026
+
+### Fixed
+
+- **Menu bar spacing.** When the temperature drops from 100° to 99°, Thermal gives back the extra space immediately in both Celsius and Fahrenheit. The fan and readout also sit closer together, with more even spacing between Thermal and neighboring icons.
+
 ## 1.1.0 · December 13, 2026
 
 You can now shape how your fans respond to heat directly on a graph. Keep a gentle slope through everyday temperatures, then make the fans speed up more quickly under sustained load. A live dot shows where the current temperature falls on your curve.

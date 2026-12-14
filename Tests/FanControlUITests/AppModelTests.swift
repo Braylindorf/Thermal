@@ -933,57 +933,66 @@ final class GlassPillTests: XCTestCase {
 @MainActor
 final class MenuBarItemTests: XCTestCase {
     private func key(_ text: String?, manual: Bool = false) -> MenuBarImage.Key {
-        MenuBarImage.Key(manual: manual, text: text, readout: text == nil ? .iconOnly : .temperature, unit: .celsius)
+        MenuBarImage.Key(manual: manual, text: text, readout: text == nil ? .iconOnly : .temperature)
     }
 
     /// The menu bar adds its own margin around every item. Any margin inside the image makes
     /// the gaps beside this item wider than the gaps between everyone else's.
     func testTheImageIsExactlyAsWideAsItsGlyphAndReadout() {
-        let iconOnly = MenuBarImage.make(key(nil), textWidth: 0, thickness: 22)
+        let iconOnly = MenuBarImage.make(key(nil), thickness: 22)
         XCTAssertEqual(iconOnly.size.width, MenuBarImage.glyphWidth)
 
-        let metrics = MenuBarImage.textMetrics(for: key("72°"))
-        XCTAssertEqual(metrics.actual, metrics.reserved, "two digits fit the reserved width exactly")
-        let withReadout = MenuBarImage.make(key("72°"), textWidth: metrics.reserved, thickness: 22)
-        XCTAssertEqual(withReadout.size.width, ceil(MenuBarImage.glyphWidth + MenuBarImage.spacing + metrics.actual))
+        let reading = key("72°")
+        let withReadout = MenuBarImage.make(reading, thickness: 22)
+        XCTAssertEqual(withReadout.size.width, MenuBarImage.glyphWidth + MenuBarImage.spacing + MenuBarImage.width(of: "72°"))
+    }
+
+    func testMenuBarUsesCompactOuterMarginsWithoutScalingTheImage() {
+        for label in [key(nil), key("82°"), key("100°", manual: true),
+                      .init(manual: false, text: "1.6k", readout: .fanSpeed),
+                      .init(manual: true, text: "99° 1.6k", readout: .both)] {
+            let image = MenuBarImage.make(label, thickness: 22)
+            let alignment = image.alignmentRect
+            XCTAssertEqual(alignment.minX, label.text == nil ? 1.5 : 2, accuracy: 0.001)
+            XCTAssertEqual(image.size.width - alignment.maxX, label.text == nil ? 1.5 : 1, accuracy: 0.001)
+            XCTAssertEqual(alignment.height, image.size.height, accuracy: 0.001)
+        }
     }
 
     func testOrdinaryReadingsNeverResizeTheItem() {
-        var slot = ReadoutSlot()
-        let now = ContinuousClock.now
         var widths = Set<CGFloat>()
-        for (offset, text) in ["38°", "72°", "99°", "41°"].enumerated() {
+        for text in ["38°", "72°", "99°", "41°"] {
             for manual in [false, true] {
-                let metrics = MenuBarImage.textMetrics(for: key(text, manual: manual))
-                let width = slot.width(actual: metrics.actual, reserved: metrics.reserved, now: now + .seconds(Double(offset)))
-                widths.insert(MenuBarImage.make(key(text, manual: manual), textWidth: width, thickness: 22).size.width)
+                widths.insert(MenuBarImage.make(key(text, manual: manual), thickness: 22).size.width)
             }
         }
         XCTAssertEqual(widths.count, 1)
     }
 
-    func testAHotSpellWidensTheItemAndTheWidthComesBack() {
-        var slot = ReadoutSlot()
-        let start = ContinuousClock.now
-        let normal = MenuBarImage.textMetrics(for: key("72°"))
-        let hot = MenuBarImage.textMetrics(for: key("100°"))
-        XCTAssertGreaterThan(hot.actual, hot.reserved)
-
-        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: start), normal.reserved)
-        XCTAssertNil(slot.timeUntilShrink(now: start))
-
-        // Three digits: wider at once.
-        XCTAssertEqual(slot.width(actual: hot.actual, reserved: hot.reserved, now: start + .seconds(1)), hot.actual)
-
-        // Hovering around the boundary doesn't make the menu bar jiggle...
-        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: start + .seconds(5)), hot.actual)
-        XCTAssertEqual(slot.timeUntilShrink(now: start + .seconds(5)) ?? -1, ReadoutSlot.hold - 4, accuracy: 0.001)
-
-        // ...but once it has cooled for a while the extra width is given back, for good.
-        let later = start + .seconds(1 + ReadoutSlot.hold)
-        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: later), normal.reserved)
-        XCTAssertNil(slot.timeUntilShrink(now: later))
-        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: later + .seconds(600)), normal.reserved)
+    func testFirstTwoDigitReadingReleasesTheThirdDigit() async {
+        for unit in [TemperatureUnit.celsius, .fahrenheit] {
+            for readout in [MenuBarReadout.temperature, .both] {
+                let h = Harness()
+                await h.start()
+                h.model.settings.unit = unit
+                h.model.settings.readout = readout
+                h.model.settings.menuBarSensor = .group(.battery)
+                var widths: [CGFloat] = []
+                for degrees in [82, 100, 99, 101, 88] {
+                    let celsius = unit == .celsius ? Double(degrees) : Double(degrees - 32) / 1.8
+                    h.temperatures.set("TB1T", celsius)
+                    await h.poll()
+                    let status = h.model.menuBarStatus
+                    XCTAssertTrue(status.text?.hasPrefix("\(degrees)°") == true)
+                    let key = MenuBarImage.Key(manual: status.manual, text: status.text, readout: readout)
+                    widths.append(MenuBarImage.make(key, thickness: 22).alignmentRect.width)
+                }
+                XCTAssertGreaterThan(widths[1], widths[0], "\(unit) \(readout)")
+                XCTAssertEqual(widths[2], widths[0], "\(unit) \(readout)")
+                XCTAssertEqual(widths[3], widths[1])
+                XCTAssertEqual(widths[4], widths[0], "\(unit) \(readout)")
+            }
+        }
     }
 
     func testAnchorFrameAlignsFlushWithHighlightPill() {

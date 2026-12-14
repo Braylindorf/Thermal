@@ -603,42 +603,13 @@ final class QuitSequenceTests: XCTestCase {
 }
 
 @MainActor
-final class ReadoutSlotTests: XCTestCase {
-    private func metrics(_ text: String) -> (actual: CGFloat, reserved: CGFloat) {
-        MenuBarImage.textMetrics(for: MenuBarImage.Key(manual: false, text: text, readout: .temperature, unit: .celsius))
-    }
-
-    func testAReadingThatStillNeedsTheExtraWidthNeverArmsTheShrink() {
-        var slot = ReadoutSlot()
-        let start = ContinuousClock.now
-        let hot = metrics("100°")
-        let normal = metrics("72°")
-
-        XCTAssertEqual(slot.width(actual: hot.actual, reserved: hot.reserved, now: start), hot.actual)
-        XCTAssertNil(slot.timeUntilShrink(now: start), "nothing to give back while the text needs it")
-
-        // Re-measuring the same hot reading (what the shrink timer used to do) doesn't arm it.
-        let later = start + .seconds(ReadoutSlot.hold + 0.1)
-        XCTAssertEqual(slot.width(actual: hot.actual, reserved: hot.reserved, now: later), hot.actual)
-        XCTAssertNil(slot.timeUntilShrink(now: later))
-
-        // Once the text fits, the hold counts from the last reading that needed the width...
-        let cooled = later + .seconds(5)
-        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: cooled), hot.actual)
-        XCTAssertEqual(slot.timeUntilShrink(now: cooled) ?? -1, ReadoutSlot.hold - 5, accuracy: 0.001)
-
-        // ...and the width is given back when it runs out.
-        let due = later + .seconds(ReadoutSlot.hold)
-        XCTAssertEqual(slot.width(actual: normal.actual, reserved: normal.reserved, now: due), normal.reserved)
-        XCTAssertNil(slot.timeUntilShrink(now: due))
-    }
-
+final class MenuBarGlyphTests: XCTestCase {
     func testGlyphWidthIsStable() {
         let first = MenuBarImage.glyphWidth
         XCTAssertGreaterThan(first, 0)
         XCTAssertEqual(MenuBarImage.glyphWidth, first)
-        let manual = MenuBarImage.make(.init(manual: true, text: nil, readout: .iconOnly, unit: .celsius), textWidth: 0, thickness: 22)
-        let automatic = MenuBarImage.make(.init(manual: false, text: nil, readout: .iconOnly, unit: .celsius), textWidth: 0, thickness: 22)
+        let manual = MenuBarImage.make(.init(manual: true, text: nil, readout: .iconOnly), thickness: 22)
+        let automatic = MenuBarImage.make(.init(manual: false, text: nil, readout: .iconOnly), thickness: 22)
         XCTAssertEqual(manual.size.width, automatic.size.width, "filling the fan in doesn't shift anything")
     }
 }
