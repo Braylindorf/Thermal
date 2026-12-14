@@ -1,6 +1,6 @@
 # Thermal release notes
 
-## 1.1.0 · Unreleased
+## 1.1.0 · December 13, 2026
 
 You can now shape how your fans respond to heat directly on a graph. Keep a gentle slope through everyday temperatures, then make the fans speed up more quickly under sustained load. A live dot shows where the current temperature falls on your curve.
 
