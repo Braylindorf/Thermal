@@ -4,10 +4,12 @@ set -euo pipefail
 # Builds release binaries (unless prebuilt binaries are provided) and assembles
 # and ad-hoc signs `build/Thermal.app`.
 #
-# Only writes inside the output directory and the SwiftPM scratch path.
+# Local source builds also refresh an existing installation after verification.
+# CI, custom output directories and prebuilt binaries only produce artifacts.
 #
 # Usage:
 #   scripts/build-app.sh
+#   scripts/build-app.sh --no-install
 #   scripts/build-app.sh --output-dir build/icon-test
 #   SCRATCH_PATH=.build-custom scripts/build-app.sh
 #   scripts/build-app.sh --from-binaries /path/to/bin/dir
@@ -18,6 +20,7 @@ set -euo pipefail
 #   BINARIES_DIR   Directory containing prebuilt Thermal and FanControlHelper
 #   APP_BINARY     Path to prebuilt Thermal executable
 #   HELPER_BINARY  Path to prebuilt FanControlHelper executable
+#   THERMAL_INSTALL_DIR  Directory of the installed copy (default: /Applications)
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
@@ -33,6 +36,7 @@ BINARIES_DIR="${BINARIES_DIR:-}"
 APP_BINARY="${APP_BINARY:-}"
 HELPER_BINARY="${HELPER_BINARY:-}"
 BUILD_DIR="${PROJECT_ROOT}/build"
+UPDATE_INSTALLED=1
 
 die() {
     printf 'error: %s\n' "$*" >&2
@@ -43,7 +47,11 @@ usage() {
     cat <<'EOF'
 Usage: build-app.sh [options]
 
+Local source builds update an existing Thermal.app in /Applications and reopen
+it if running. CI, --output-dir and prebuilt binaries skip installation.
+
 Options:
+  --no-install             Build and verify without updating the installed app
   --output-dir <dir>       Destination for the app bundle (default: <project>/build)
   --scratch-path <dir>     SwiftPM scratch path (default: <project>/.build-release)
   --from-binaries <dir>    Assemble from already-built binaries in <dir>
@@ -55,9 +63,14 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --no-install)
+            UPDATE_INSTALLED=0
+            shift
+            ;;
         --output-dir)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "--output-dir requires a directory"
             BUILD_DIR="$2"
+            UPDATE_INSTALLED=0
             shift 2
             ;;
         --scratch-path)
@@ -90,6 +103,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "${CI:-false}" != false ]]; then UPDATE_INSTALLED=0; fi
+
 INFO_PLIST_SRC="${PROJECT_ROOT}/Support/Info.plist"
 ICON_SRC="${PROJECT_ROOT}/Support/AppIcon.icns"
 COMPOSER_SRC="${PROJECT_ROOT}/Support/AppIcon.icon"
@@ -119,6 +134,7 @@ if [[ -n "${BINARIES_DIR}" ]]; then
 fi
 
 if [[ -n "${APP_BINARY}" || -n "${HELPER_BINARY}" ]]; then
+    UPDATE_INSTALLED=0
     [[ -n "${APP_BINARY}" ]] || die "both --app-binary and --helper-binary are required when assembling from prebuilt binaries"
     [[ -n "${HELPER_BINARY}" ]] || die "both --app-binary and --helper-binary are required when assembling from prebuilt binaries"
     printf 'Assembling from prebuilt binaries...\n'
@@ -145,6 +161,8 @@ HELPER_ARCHS="$(binary_archs "${HELPER_BINARY}")" || die "could not read helper 
 
 mkdir -p -- "${BUILD_DIR}"
 BUILD_DIR="$(cd -- "${BUILD_DIR}" && pwd -P)"
+[[ "${BUILD_DIR}" != /Applications && ! "${BUILD_DIR}" -ef "${THERMAL_INSTALL_DIR:-/Applications}" ]] || \
+    die "build into a separate directory and use scripts/install-app.sh to update an installation"
 APP_BUNDLE="${BUILD_DIR}/${APP_DISPLAY_NAME}.app"
 STAGING_BUNDLE="${BUILD_DIR}/.${APP_DISPLAY_NAME}.app.staging.$$"
 STAGING_DSYMS="${BUILD_DIR}/.${APP_DISPLAY_NAME}.dSYMs.staging.$$"
@@ -165,21 +183,45 @@ chmod 755 "${STAGING_BUNDLE}/Contents/MacOS/${APP_EXECUTABLE}" "${STAGING_BUNDLE
 STAGED_INFO_PLIST="${STAGING_BUNDLE}/Contents/Info.plist"
 cp -p "${INFO_PLIST_SRC}" "${STAGED_INFO_PLIST}"
 
-MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${INFO_PLIST_SRC}")"
-if (( SDK_MAJOR >= 26 )); then
-    [[ -f "${COMPOSER_SRC}/icon.json" ]] || die "missing ${COMPOSER_SRC} (run scripts/make-icon.swift to generate it)"
-    ICON_PLIST="${STAGING_BUNDLE}/Contents/icon-partial.plist"
+compile_icon() {
+    local icon_plist="${STAGING_BUNDLE}/Contents/icon-partial.plist"
+    local icon_key compiled_value bundle_value
     xcrun actool --compile "${STAGING_BUNDLE}/Contents/Resources" \
         --platform macosx --minimum-deployment-target "${MIN_OS}" --app-icon AppIcon \
-        --output-partial-info-plist "${ICON_PLIST}" --output-format human-readable-text \
+        --output-partial-info-plist "${icon_plist}" --output-format human-readable-text \
         "${COMPOSER_SRC}"
     [[ -s "${STAGING_BUNDLE}/Contents/Resources/Assets.car" ]] || die "actool did not produce Assets.car"
     for icon_key in CFBundleIconName CFBundleIconFile; do
-        compiled_value="$(/usr/libexec/PlistBuddy -c "Print :${icon_key}" "${ICON_PLIST}")"
+        compiled_value="$(/usr/libexec/PlistBuddy -c "Print :${icon_key}" "${icon_plist}")"
         bundle_value="$(/usr/libexec/PlistBuddy -c "Print :${icon_key}" "${STAGED_INFO_PLIST}")"
         [[ "${compiled_value}" == "${bundle_value}" ]] || die "actool and Info.plist disagree on ${icon_key}"
     done
-    rm "${ICON_PLIST}"
+    rm "${icon_plist}"
+}
+
+MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${INFO_PLIST_SRC}")"
+if (( SDK_MAJOR >= 26 )); then
+    [[ -f "${COMPOSER_SRC}/icon.json" ]] || die "missing ${COMPOSER_SRC} (run scripts/make-icon.swift to generate it)"
+    if [[ "${UPDATE_INSTALLED}" == 1 ]]; then
+        # actool generates fresh IDs even for identical artwork. Reuse only the
+        # exact catalog we verified for these inputs, so a rebuild can skip quit.
+        ICON_STAMP="${BUILD_DIR}/.Thermal.icon.sha256"
+        CATALOG="${APP_BUNDLE}/Contents/Resources/Assets.car"
+        ICON_INPUTS="$({
+            xcodebuild -version
+            printf '%s\n' "${SDK_VERSION}"
+            shasum -a 256 "${SCRIPT_DIR}/build-app.sh" "${INFO_PLIST_SRC}"
+            find "${COMPOSER_SRC}" -type f -exec shasum -a 256 {} + | LC_ALL=C sort
+        } | shasum -a 256)"
+        if [[ -s "${CATALOG}" && -f "${ICON_STAMP}" &&
+              "$(cat "${ICON_STAMP}")" == "${ICON_INPUTS} $(shasum -a 256 < "${CATALOG}")" ]]; then
+            cp -p "${CATALOG}" "${STAGING_BUNDLE}/Contents/Resources/Assets.car"
+        else
+            compile_icon
+        fi
+    else
+        compile_icon
+    fi
 else
     printf 'Using the standalone app icon (SDK %s).\n' "${SDK_VERSION}"
     plutil -remove CFBundleIconName "${STAGED_INFO_PLIST}"
@@ -230,3 +272,11 @@ for executable in "${APP_EXECUTABLE}" "${HELPER_EXECUTABLE}"; do
 done
 
 printf 'Built and verified: %s\n' "${APP_BUNDLE}"
+
+if [[ "${UPDATE_INSTALLED}" == 1 ]]; then
+    if (( SDK_MAJOR >= 26 )); then
+        printf '%s %s\n' "${ICON_INPUTS}" "$(shasum -a 256 < "${CATALOG}")" > "${STAGING_DSYMS}/icon.sha256"
+        mv "${STAGING_DSYMS}/icon.sha256" "${ICON_STAMP}"
+    fi
+    "${SCRIPT_DIR}/install-app.sh" --update-existing
+fi

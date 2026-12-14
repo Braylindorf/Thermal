@@ -1,4 +1,5 @@
 import XCTest
+import Observation
 import FanControlCore
 @testable import FanControlUI
 
@@ -11,6 +12,144 @@ func waitUntil(timeout: TimeInterval = 2, until condition: () -> Bool) async {
 
 @MainActor
 final class TemperatureReadPathTests: XCTestCase {
+    func testSummaryUpdatesWithoutReplacingTheFullListAndExpandsDuringAPoll() async {
+        let h = Harness()
+        await h.start()
+        h.model.setSummaryOnly(true)
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertEqual(h.temperatures.reads, [false])
+        let full = h.model.temperatures
+        h.temperatures.set("Tp02", 82)
+        await h.poll()
+        XCTAssertEqual(h.temperatures.reads.last, true)
+        XCTAssertEqual(h.model.headlineTemperatures.first?.celsius, 82)
+        XCTAssertEqual(h.model.temperatures, full)
+
+        h.temperatures.readings.removeAll { $0.id == "Tp02" }
+        await h.poll()
+        XCTAssertEqual(h.model.headlineTemperatures.first?.celsius, 61, "don't keep a stale peak")
+        h.temperatures.clearReads()
+        let gate = HardwareReadGate()
+        h.temperatures.readGate = gate
+        let poll = Task { await h.model.refresh() }
+        await waitUntil { gate.waiting }
+        XCTAssertTrue(gate.waiting)
+        h.model.setSummaryOnly(false)
+        h.temperatures.set("Tx9Z", 75)
+        h.temperatures.readGate = nil
+        gate.open()
+        await poll.value
+        await h.settle()
+        XCTAssertEqual(h.temperatures.reads, [true, false])
+        XCTAssertEqual(h.model.temperatures, h.temperatures.readings)
+        XCTAssertEqual(h.model.visibleSensorCount, 3)
+        h.model.settings.showAllSensors = true
+        XCTAssertEqual(h.model.visibleSensorCount, 4)
+    }
+
+    func testCompactPanelFallsBackToUnnamedReadingsAndReopensWithAFullRead() async {
+        let h = Harness()
+        await h.start()
+        h.model.setSummaryOnly(true)
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        let original = h.temperatures.readings
+        h.temperatures.readings = original.filter { !$0.isWellKnown }
+        await h.poll()
+        XCTAssertEqual(h.model.headlineTemperatures.map(\.celsius), [70])
+        h.temperatures.readings = []
+        await h.poll()
+        XCTAssertTrue(h.model.headlineTemperatures.isEmpty)
+        h.model.setPanelOpen(false)
+        h.temperatures.readings = original
+        h.temperatures.set("Tx9Z", 80)
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        XCTAssertEqual(h.temperatures.reads, [false, true, true, false])
+        XCTAssertEqual(h.model.temperatures, h.temperatures.readings)
+    }
+
+    func testSummaryKeepsFullReadsForFanlessMacsCurvesAndSelectedGroups() async {
+        let h = Harness()
+        await h.start()
+        h.model.setPanelOpen(true)
+        h.model.stopPolling()
+        await h.settle()
+        h.model.setSummaryOnly(true)
+        h.model.settings.menuBarSensor = .group(.cpu)
+        h.model.settings.readout = .temperature
+        await h.settle()
+        XCTAssertEqual(h.temperatures.reads.last, false)
+        h.model.settings.readout = .iconOnly
+        h.model.setSensorCurve(.recommended(), for: 0, isFinal: true)
+        await h.settle()
+        XCTAssertNotNil(h.control.forced[0])
+        h.temperatures.readings.removeAll()
+        await h.poll()
+        XCTAssertEqual(h.temperatures.reads.last, false)
+        XCTAssertNil(h.control.forced[0])
+        XCTAssertTrue(h.model.headlineTemperatures.isEmpty)
+
+        let air = Harness()
+        air.fans.fans = []
+        await air.start()
+        air.model.setPanelOpen(true)
+        air.model.stopPolling()
+        await air.settle()
+        air.model.setSummaryOnly(true)
+        air.temperatures.set("Tx9Z", 76)
+        await air.poll()
+        XCTAssertEqual(air.temperatures.reads.last, false)
+        XCTAssertEqual(air.model.temperatures, air.temperatures.readings)
+    }
+
+    func testTemperaturePriorityTiesAndUnnamedFallback() async {
+        let h = Harness()
+        let groups: [SensorGroup] = [.memory, .cpu, .battery, .gpu, .storage, .cpu, .power]
+        h.temperatures.readings = groups.enumerated().map { i, group in
+            TemperatureReading(id: "\(i)", name: "Sensor \(i)", group: group,
+                               celsius: group == .power ? 87 : 60, isWellKnown: group != .power)
+        }
+        h.model.setPanelOpen(true)
+        await h.poll()
+        XCTAssertEqual(h.model.headlineTemperatures.map(\.group), [.cpu, .gpu, .storage, .battery])
+        XCTAssertEqual(h.model.headlineTemperatures.first?.sensorCount, 2)
+        XCTAssertEqual(h.model.headlineTemperatures.first?.sensorName, "Sensor 1")
+        XCTAssertEqual(h.model.temperature(for: .group(.cpu))?.id, "1")
+        XCTAssertEqual(h.model.temperature(for: .group(.power))?.celsius, 87)
+        XCTAssertEqual(h.model.hottest?.id, "0")
+        XCTAssertEqual(h.model.groupedTemperatures.map(\.group), [.cpu, .gpu, .memory, .storage, .battery])
+        XCTAssertEqual(h.model.groupedTemperatures.first?.readings.map(\.id), ["1", "5"])
+        h.temperatures.readings.removeAll(where: \.isWellKnown)
+        await h.poll()
+        XCTAssertEqual(h.model.headlineTemperatures.first?.group, .power)
+        XCTAssertEqual(h.model.hottest?.celsius, 87)
+    }
+
+    func testHelperPeakAloneDoesNotInvalidateControlState() async {
+        let h = Harness()
+        await h.start()
+        let invalidated = expectation(description: "control changed")
+        invalidated.isInverted = true
+        withObservationTracking {
+            _ = h.model.failsafeActive
+            _ = h.model.isRecovering
+        } onChange: { invalidated.fulfill() }
+        h.control.hottestCelsius = 77
+        await h.poll()
+        XCTAssertEqual(h.model.helperState?.hottestCelsius, 77)
+        await fulfillment(of: [invalidated], timeout: 0.01)
+        h.control.recovering = true
+        h.control.failsafe = true
+        await h.poll()
+        XCTAssertTrue(h.model.failsafeActive)
+        XCTAssertTrue(h.model.isRecovering)
+    }
+
     func testIconOnlyReadsNoTemperaturesUntilSomethingShowsThem() async {
         let h = Harness()
         await h.start()

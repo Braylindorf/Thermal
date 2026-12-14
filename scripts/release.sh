@@ -17,7 +17,7 @@ APP_BUNDLE="${BUILD_DIR}/Thermal.app"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${INFO_PLIST}")"
 
-"${SCRIPT_DIR}/build-app.sh" --output-dir "${BUILD_DIR}"
+"${SCRIPT_DIR}/build-app.sh" --no-install --output-dir "${BUILD_DIR}"
 
 ARCH="$(xcrun lipo -archs "${APP_BUNDLE}/Contents/MacOS/Thermal" | tr ' ' '\n' | LC_ALL=C sort | paste -sd '-' -)"
 ARCHIVE_NAME="Thermal-${VERSION}-${ARCH}.zip"

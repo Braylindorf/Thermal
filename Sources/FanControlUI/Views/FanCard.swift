@@ -4,6 +4,10 @@ import FanControlCore
 
 struct FansSection: View {
     let model: AppModel
+    /// Kept here so an in-progress preset name survives if `canSaveCurrentAsPreset` flickers off.
+    @State private var isNamingPreset = false
+    @Namespace private var glassSpace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if let error = model.fanReadError {
@@ -39,7 +43,7 @@ struct FansSection: View {
         } else {
             VStack(alignment: .leading, spacing: Theme.moduleSpacing) {
                 if model.fans.count > 1 && model.controlAvailable {
-                    LinkFansPill(model: model)
+                    FansActionBar(model: model, isNaming: $isNamingPreset)
                         .detailsStage(0)
                 }
                 let stageOffset = (model.fans.count > 1 && model.controlAvailable) ? 1 : 0
@@ -47,14 +51,71 @@ struct FansSection: View {
                     FanCard(model: model, fan: fan)
                         .detailsStage(idx + stageOffset)
                 }
+                // On single-fan Macs there is no Link bar above the fan card, so Save Preset sits
+                // cleanly below the fan card to avoid shifting the card under the pointer.
+                if model.fans.count == 1 && model.controlAvailable && (model.canSaveCurrentAsPreset || isNamingPreset) {
+                    LiquidGlassGroup {
+                        SavePresetInlineBar(
+                            model: model,
+                            isNaming: $isNamingPreset,
+                            fullWidthTrigger: true,
+                            morph: GlassMorph(id: "save", namespace: glassSpace)
+                        )
+                    }
+                    .detailsStage(1)
+                    .transition(reduceMotion ? .identity : .opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : Motion.control, value: model.canSaveCurrentAsPreset)
+            .animation(reduceMotion ? nil : Motion.control, value: isNamingPreset)
+        }
+    }
+}
+
+/// Fixed-height toolbar above multi-fan cards: links all fans and offers inline preset saving
+/// in the same 36 pt row so switching modes never shifts the fan cards vertically.
+///
+/// Link and Save share one glass container. Only visible controls draw glass, so a
+/// departing button cannot leave a second rim over the full-width Link pill.
+private struct FansActionBar: View {
+    @Bindable var model: AppModel
+    @Binding var isNaming: Bool
+    @Namespace private var glassSpace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let offersSave = model.canSaveCurrentAsPreset
+        LiquidGlassGroup {
+            HStack(spacing: 8) {
+                if !isNaming {
+                    LinkFansPill(
+                        model: model,
+                        compact: offersSave,
+                        morph: GlassMorph(id: "link", namespace: glassSpace)
+                    )
+                }
+                if offersSave || isNaming {
+                    SavePresetInlineBar(
+                        model: model,
+                        isNaming: $isNaming,
+                        morph: GlassMorph(id: "save", namespace: glassSpace)
+                    )
+                    .fixedSize(horizontal: !isNaming, vertical: false)
+                }
             }
         }
+        .frame(height: Theme.actionPillHeight)
+        .animation(reduceMotion ? nil : Motion.liquid, value: isNaming)
+        .animation(reduceMotion ? nil : Motion.liquid, value: offersSave)
     }
 }
 
 /// Compact toggle pill shown when a Mac has 2+ fans, linking speed sliders and sensor curves.
 private struct LinkFansPill: View {
     @Bindable var model: AppModel
+    /// Sharing the row with Save Preset: the `Independent` note steps aside.
+    var compact: Bool = false
+    var morph: GlassMorph? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -67,55 +128,192 @@ private struct LinkFansPill: View {
             HStack(spacing: 7) {
                 Image(systemName: "link")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(linked ? Color.white : Color.secondary)
-                Text(linked ? "Fans linked" : "Link all fans")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(linked ? Color.white : Color.primary)
+                    .foregroundStyle(linked ? AnyShapeStyle(Color.white) : AnyShapeStyle(.supporting))
+                // The title stays put while Save Preset splits off. Linking blurs one title into
+                // the other instead of crossfading two strings over each other.
+                ZStack(alignment: .leading) {
+                    Text(linked ? "Fans linked" : "Link all fans")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .id(linked)
+                        .transition(reduceMotion ? .opacity : AnyTransition(.blurReplace))
+                }
                 Spacer(minLength: 4)
-                if !linked {
+                if !linked && !compact {
+                    // Sits where Save Preset's label appears, so the two take turns.
                     Text("Independent")
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(Color.secondary)
+                        .foregroundStyle(.supporting)
+                        .lineLimit(1)
+                        .transition(reduceMotion ? .opacity : .asymmetric(
+                            insertion: .opacity.animation(Motion.labelIn),
+                            removal: .opacity.animation(Motion.labelOut)
+                        ))
                 }
             }
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity, minHeight: 32)
-            .contentShape(Capsule())
+            .frame(maxWidth: .infinity)
         }
-        .buttonStyle(LinkFansButtonStyle(linked: linked))
+        .buttonStyle(GlassPillButtonStyle(tint: linked ? Color.accentColor : nil, morph: morph))
+        .controlSize(.large)
         .accessibilityLabel(linked ? "Unlink fans" : "Link all fans")
         .accessibilityHint("When linked, changing one fan's mode, speed, or curve adjusts every fan together.")
     }
 }
 
-private struct LinkFansButtonStyle: ButtonStyle {
-    let linked: Bool
+private struct SavePresetTriggerPill: View {
+    var fullWidth: Bool = false
+    var morph: GlassMorph? = nil
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "bookmark.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("Save Preset")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(1)
+                if fullWidth {
+                    Spacer(minLength: 0)
+                }
+            }
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+        }
+        .buttonStyle(GlassPillButtonStyle(morph: morph))
+        .controlSize(.large)
+        .accessibilityHint("Saves the current fan speeds and curves as a one-click preset.")
+    }
+}
+
+/// Inline preset naming capsule (and single-fan trigger) sharing the exact 36 pt toolbar height.
+private struct SavePresetInlineBar: View {
+    let model: AppModel
+    @Binding var isNaming: Bool
+    var fullWidthTrigger: Bool = false
+    /// The trigger and the naming capsule share it, so one grows into the other.
+    var morph: GlassMorph? = nil
+    @State private var draftName = ""
+    @FocusState private var nameFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    func makeBody(configuration: Configuration) -> some View {
-        let base = configuration.label
-            .controlCenterCapsuleGlass(tint: linked ? Color.accentColor : nil, interactive: true)
-        if #available(macOS 26.0, *) {
-            base
+    var body: some View {
+        if isNaming {
+            HStack(spacing: 6) {
+                Image(systemName: "bookmark.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+                TextField("Preset name", text: $draftName)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .focused($nameFocused)
+                    .onSubmit(commitSave)
+                    .onExitCommand(perform: cancelSave)
+                Button("Save", action: commitSave)
+                    .buttonStyle(GlassPillButtonStyle(tint: .accentColor))
+                    .controlSize(.small)
+                    .disabled(nameToSave == nil)
+                Button(action: cancelSave) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.supporting)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Cancel")
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: Theme.actionPillHeight)
+            .controlCenterCapsuleGlass(morph: morph)
+            .task {
+                // Let AppKit attach the field before requesting keyboard focus.
+                await Task.yield()
+                if !Task.isCancelled { nameFocused = true }
+            }
         } else {
-            base
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
+            SavePresetTriggerPill(fullWidth: fullWidthTrigger, morph: morph) {
+                draftName = ""
+                withAnimation(reduceMotion ? nil : Motion.liquid) {
+                    isNaming = true
+                }
+            }
+        }
+    }
+
+    /// Nil while there is nothing to save, as when the fans can't be read for a moment: the draft stays.
+    private var nameToSave: String? {
+        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || !model.canSaveCurrentAsPreset ? nil : trimmed
+    }
+
+    private func commitSave() {
+        guard let nameToSave else { return }
+        withAnimation(reduceMotion ? nil : Motion.liquid) {
+            model.saveCurrentAsPreset(named: nameToSave)
+            draftName = ""
+            isNaming = false
+        }
+    }
+
+    private func cancelSave() {
+        draftName = ""
+        withAnimation(reduceMotion ? nil : Motion.liquid) {
+            isNaming = false
         }
     }
 }
 
 /// One fan in its own floating Control Center-style Liquid Glass module (mirroring Display and
-/// Sound): name and mode, measured speed, and either the range bar or the speed slider.
+/// Sound): name and mode, measured speed, and either the range bar, fixed speed slider, or
+/// interactive fan curve.
 struct FanCard: View {
     let model: AppModel
     let fan: FanReading
+
+    @State private var expandedToCurve: Bool
+    @State private var keepingCurveMounted: Bool
+    @State private var lastCurve: SensorCurve
+    @State private var measuredCompactHeight: CGFloat?
+    @State private var measuredCurveHeight: CGFloat?
+    @State private var transitionGeneration = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(model: AppModel, fan: FanReading) {
+        self.model = model
+        self.fan = fan
+        let initialCurve = model.mode(for: fan.index).sensorCurve
+        let startsInCurve = initialCurve != nil && model.controlAvailable && fan.hasValidRange
+        _expandedToCurve = State(initialValue: startsInCurve)
+        _keepingCurveMounted = State(initialValue: startsInCurve)
+        _lastCurve = State(initialValue: initialCurve ?? SensorCurve.recommended())
+    }
 
     private var mode: FanMode { model.mode(for: fan.index) }
     private var status: FanStatus { model.status(for: fan) }
 
+    private var showingCurve: Bool {
+        mode.isSensorBased && model.controlAvailable && fan.hasValidRange
+    }
+
+    private var compactHeight: CGFloat {
+        if let measuredCompactHeight, measuredCompactHeight > 0 {
+            return measuredCompactHeight
+        }
+        return 38
+    }
+
+    private var curveHeight: CGFloat {
+        if let measuredCurveHeight, measuredCurveHeight > 0 {
+            return measuredCurveHeight
+        }
+        return 146
+    }
+
     var body: some View {
+        let speed = Format.rpm(fan.currentRPM)
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 SpinningFan(rpm: fan.currentRPM, maxRPM: fan.maxRPM, animate: model.isPanelOpen, highlighted: mode.isCustom)
@@ -130,7 +328,7 @@ struct FanCard: View {
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(Format.rpm(fan.currentRPM))
+                Text(speed)
                     .font(.system(.title2, design: .rounded).weight(.semibold))
                     .monospacedDigit()
                 Text("rpm").font(.callout).foregroundStyle(.supporting)
@@ -139,21 +337,44 @@ struct FanCard: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(fan.name) speed")
-            .accessibilityValue("\(Format.rpm(fan.currentRPM)) rpm, \(status.spoken)")
+            .accessibilityValue("\(speed) rpm, \(status.spoken)")
 
-            ZStack {
-                if case .sensorBased(let curve) = mode, model.controlAvailable, fan.hasValidRange {
-                    CurveControl(model: model, fan: fan, curve: curve)
-                        .transition(.opacity)
-                } else if mode.isFixed && model.controlAvailable && fan.hasValidRange {
-                    SpeedControl(model: model, fan: fan)
-                        .transition(.opacity)
-                } else {
-                    RangeBar(fan: fan)
-                        .transition(.opacity)
+            // Top-pinned height-animated container (matching TemperatureSection) so switching
+            // between Auto/Fixed and Curve expands or collapses the Liquid Glass card cleanly
+            // without teleporting sibling cards or clipping content mid-flight.
+            Color.clear
+                .frame(height: expandedToCurve ? curveHeight : compactHeight)
+                .overlay(alignment: .top) {
+                    ZStack(alignment: .top) {
+                        compactControl
+                            .fixedSize(horizontal: false, vertical: true)
+                            .background {
+                                GeometryReader { proxy in
+                                    Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
+                                        if height > 0 { measuredCompactHeight = height }
+                                    }
+                                }
+                            }
+                            .opacity(expandedToCurve ? 0 : 1)
+                            .allowsHitTesting(!expandedToCurve)
+
+                        if keepingCurveMounted {
+                            CurveControl(model: model, fan: fan, curve: mode.sensorCurve ?? lastCurve)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .background {
+                                    GeometryReader { proxy in
+                                        Color.clear.onChange(of: proxy.size.height, initial: true) { _, height in
+                                            if height > 0 { measuredCurveHeight = height }
+                                        }
+                                    }
+                                }
+                                .opacity(expandedToCurve ? 1 : 0)
+                                .offset(y: (expandedToCurve || reduceMotion) ? 0 : -6)
+                                .allowsHitTesting(expandedToCurve)
+                        }
+                    }
                 }
-            }
-            .animation(reduceMotion ? nil : Motion.control, value: modeKind)
+                .clipped()
 
             if model.controlAvailable && !fan.hasValidRange {
                 Text("This fan's speed range can't be read, so its speed can't be changed. Auto still works.")
@@ -162,6 +383,50 @@ struct FanCard: View {
         }
         .padding(Theme.modulePadding)
         .controlCenterGlass(cornerRadius: Theme.moduleRadius)
+        .onChange(of: mode.sensorCurve) { _, curve in
+            if let curve { lastCurve = curve }
+        }
+        .onChange(of: showingCurve) { _, isCurve in
+            animateCurveDisclosure(isCurve)
+        }
+    }
+
+    @ViewBuilder
+    private var compactControl: some View {
+        ZStack {
+            if mode.isFixed && model.controlAvailable && fan.hasValidRange {
+                SpeedControl(model: model, fan: fan)
+                    .transition(.opacity)
+            } else {
+                RangeBar(fan: fan)
+                    .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : Motion.control, value: mode.isFixed)
+    }
+
+    private func animateCurveDisclosure(_ show: Bool) {
+        transitionGeneration += 1
+        let generation = transitionGeneration
+
+        if show {
+            if let curve = mode.sensorCurve { lastCurve = curve }
+            keepingCurveMounted = true
+            withAnimation(reduceMotion ? nil : Motion.expand) {
+                expandedToCurve = true
+            }
+        } else if reduceMotion {
+            expandedToCurve = false
+            keepingCurveMounted = false
+        } else {
+            withAnimation(Motion.collapse) {
+                expandedToCurve = false
+            } completion: {
+                if transitionGeneration == generation && !expandedToCurve {
+                    keepingCurveMounted = false
+                }
+            }
+        }
     }
 
     private enum ModeKind: Hashable { case auto, fixed, curve }
@@ -175,26 +440,29 @@ struct FanCard: View {
     }
 
     private var modePicker: some View {
-        Picker("\(fan.name) mode", selection: Binding(
-            get: { modeKind },
-            set: { kind in
-                switch kind {
-                case .auto: model.setMode(.auto, for: fan.index)
-                case .fixed: model.beginCustom(for: fan.index)
-                case .curve: model.beginSensorCurve(for: fan.index)
+        let canCustom = model.canUseCustom(fan)
+        return PillSegmentedControl(
+            label: "\(fan.name) mode",
+            options: [
+                .init(title: "Auto", value: ModeKind.auto, isEnabled: true),
+                .init(title: "Fixed", value: ModeKind.fixed, isEnabled: canCustom || mode.isFixed),
+                .init(title: "Curve", value: ModeKind.curve, isEnabled: canCustom),
+            ],
+            selection: Binding(
+                get: { modeKind },
+                set: { kind in
+                    withAnimation(reduceMotion ? nil : Motion.control) {
+                        switch kind {
+                        case .auto: model.setMode(.auto, for: fan.index)
+                        case .fixed: model.beginCustom(for: fan.index)
+                        case .curve: model.beginSensorCurve(for: fan.index)
+                        }
+                    }
                 }
-            }
-        )) {
-            Text("Auto").tag(ModeKind.auto)
-            Text("Fixed").tag(ModeKind.fixed)
-            Text("Curve").tag(ModeKind.curve)
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .controlSize(.small)
+            )
+        )
         .fixedSize()
-        .disabled(!mode.isCustom && !model.canUseCustom(fan))
-        .accessibilityLabel("\(fan.name) mode")
+        .disabled(!mode.isCustom && !canCustom)
         .accessibilityHint(customHelp)
     }
 
@@ -243,6 +511,7 @@ struct RangeBar: View {
     }
 
     var body: some View {
+        let ends = ends
         VStack(spacing: 4) {
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
@@ -293,30 +562,6 @@ struct CardSlider {
             ),
             commit: { model.editCustomSpeed(for: fan.index, isFinal: true) },
             step: { up in model.editCustomSpeed(for: fan.index, isFinal: true) { $0 + (up ? 100 : -100) } }
-        )
-    }
-
-    static func rampStart(model: AppModel, fan: FanReading, curve: SensorCurve) -> CardSlider {
-        CardSlider(
-            range: SensorCurve.minAllowedTempC...(SensorCurve.maxAllowedTempC - SensorCurve.minimumSpanC),
-            value: Binding(
-                get: { curve.minTempC },
-                set: { value in model.editSensorCurve(for: fan.index, isFinal: false) { $0.setStart(value) } }
-            ),
-            commit: { model.editSensorCurve(for: fan.index, isFinal: true) },
-            step: { up in model.editSensorCurve(for: fan.index, isFinal: true) { $0.setStart($0.minTempC + (up ? 1 : -1)) } }
-        )
-    }
-
-    static func fullSpeed(model: AppModel, fan: FanReading, curve: SensorCurve) -> CardSlider {
-        CardSlider(
-            range: (SensorCurve.minAllowedTempC + SensorCurve.minimumSpanC)...SensorCurve.maxAllowedTempC,
-            value: Binding(
-                get: { curve.maxTempC },
-                set: { value in model.editSensorCurve(for: fan.index, isFinal: false) { $0.setFull(value) } }
-            ),
-            commit: { model.editSensorCurve(for: fan.index, isFinal: true) },
-            step: { up in model.editSensorCurve(for: fan.index, isFinal: true) { $0.setFull($0.maxTempC + (up ? 1 : -1)) } }
         )
     }
 
@@ -376,11 +621,14 @@ struct SpeedControl: View {
     }
 }
 
-/// Sensor-based curve control: pick a temperature source and ramp start/full thresholds.
+/// Sensor-based curve control: pick a temperature source and shape the fan speed curve directly
+/// on the interactive graph.
 struct CurveControl: View {
     let model: AppModel
     let fan: FanReading
     let curve: SensorCurve
+
+    @State private var activePointIndex: Int?
 
     private var unit: TemperatureUnit { model.settings.unit }
 
@@ -389,9 +637,8 @@ struct CurveControl: View {
     }
 
     var body: some View {
+        let currentReading = currentReading
         let choices = CurveSensorChoices(readings: model.temperatures, selected: curve.sensor)
-        let rampStart = CardSlider.rampStart(model: model, fan: fan, curve: curve)
-        let fullSpeed = CardSlider.fullSpeed(model: model, fan: fan, curve: curve)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Picker("Sensor", selection: Binding(
@@ -415,9 +662,28 @@ struct CurveControl: View {
                 .disabled(model.failsafeActive)
                 .accessibilityLabel("\(fan.name) curve sensor")
 
+                if curve.points != SensorCurve.recommended(sensor: curve.sensor).points && !model.failsafeActive {
+                    Button("Reset") {
+                        model.editSensorCurve(for: fan.index, isFinal: true) {
+                            $0 = SensorCurve.recommended(sensor: $0.sensor)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.supporting)
+                    .accessibilityLabel("Reset fan curve to default")
+                }
+
                 Spacer(minLength: 6)
 
-                if let reading = currentReading {
+                if let idx = activePointIndex, curve.points.indices.contains(idx) {
+                    let pt = curve.points[idx]
+                    let rpm = curve.rpm(forFraction: pt.speedFraction, fan: fan)
+                    Text("\(Format.temperature(pt.tempC, unit: unit)) → \(rpm.map { "\(Format.rpm($0)) rpm" } ?? "\(Int((pt.speedFraction * 100).rounded()))%")")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.accentColor)
+                } else if let reading = currentReading {
                     Text(Format.temperature(reading.celsius, unit: unit))
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()
@@ -429,43 +695,13 @@ struct CurveControl: View {
                 }
             }
 
-            VStack(spacing: 4) {
-                HStack {
-                    Text("Start ramp")
-                        .foregroundStyle(.supporting)
-                    Spacer()
-                    Text(Format.temperature(curve.minTempC, unit: unit))
-                        .fontWeight(.medium)
-                        .monospacedDigit()
-                }
-                .font(.caption)
-
-                Slider(rampStart)
-                    .controlSize(.small)
-                    .disabled(model.failsafeActive)
-                    .accessibilityLabel("Start ramp temperature")
-                    .accessibilityValue(Format.temperatureSpoken(curve.minTempC, unit: unit))
-                    .accessibilityAdjustableAction { rampStart.adjust($0) }
-            }
-
-            VStack(spacing: 4) {
-                HStack {
-                    Text("Full speed")
-                        .foregroundStyle(.supporting)
-                    Spacer()
-                    Text(Format.temperature(curve.maxTempC, unit: unit))
-                        .fontWeight(.medium)
-                        .monospacedDigit()
-                }
-                .font(.caption)
-
-                Slider(fullSpeed)
-                    .controlSize(.small)
-                    .disabled(model.failsafeActive)
-                    .accessibilityLabel("Full speed temperature")
-                    .accessibilityValue(Format.temperatureSpoken(curve.maxTempC, unit: unit))
-                    .accessibilityAdjustableAction { fullSpeed.adjust($0) }
-            }
+            FanCurveGraph(
+                model: model,
+                fan: fan,
+                curve: curve,
+                currentReading: currentReading,
+                activePointIndex: $activePointIndex
+            )
         }
     }
 }

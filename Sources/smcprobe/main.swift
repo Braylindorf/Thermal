@@ -58,8 +58,8 @@ func printHardwareReport(_ connection: SMCConnection) {
         } else {
             for fan in fans {
                 let target = fan.targetRPM.map { String(format: "%.1f", $0) } ?? "—"
-                print("- Fan \(fan.index) (\(fan.name)): actual=\(String(format: "%.1f", fan.currentRPM)) min=\(String(format: "%.1f", fan.minRPM)) max=\(String(format: "%.1f", fan.maxRPM)) target=\(target) forced=\(fan.isForced)")
-                for key in ["F\(fan.index)ID", "F\(fan.index)Md", "F\(fan.index)md", "F\(fan.index)Tg", "f\(fan.index)md"] {
+                print("- Fan \(fan.index) (\(fan.name)): actual=\(String(format: "%.1f", fan.currentRPM)) min=\(String(format: "%.1f", fan.minRPM)) max=\(String(format: "%.1f", fan.maxRPM)) target=\(target) forced=\(fan.isForced) phase=\(fan.phase?.rawValue ?? "—")")
+                for key in ["F\(fan.index)ID", "F\(fan.index)Md", "F\(fan.index)md", "F\(fan.index)Tg", "F\(fan.index)St", "f\(fan.index)md"] {
                     register(key, indent: "  ", showsAbsent: false)
                 }
             }
@@ -112,7 +112,7 @@ func run(_ arguments: [String]) throws -> Int32 {
             print("Fans: \(fans.count)")
             for fan in fans {
                 let target = fan.targetRPM.map { String($0) } ?? "—"
-                print("\(fan.index) \(fan.name): actual=\(fan.currentRPM) min=\(fan.minRPM) max=\(fan.maxRPM) target=\(target) forced=\(fan.isForced)")
+                print("\(fan.index) \(fan.name): actual=\(fan.currentRPM) min=\(fan.minRPM) max=\(fan.maxRPM) target=\(target) forced=\(fan.isForced) phase=\(fan.phase?.rawValue ?? "—")")
             }
         } catch {
             print("Fan readings unavailable: \(error.localizedDescription)")

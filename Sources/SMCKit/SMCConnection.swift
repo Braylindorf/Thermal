@@ -19,7 +19,7 @@ public final class SMCConnection: SMCReading, @unchecked Sendable {
         ["F\(index)Ac", "F\(index)Mn", "F\(index)Mx"]
     })
     private static let optionalFanKeys = Set(["FS! "] + (0..<maximumFanCount).flatMap { index in
-        ["F\(index)Md", "F\(index)md", "f\(index)md", "F\(index)Tg", "F\(index)ID"]
+        ["F\(index)Md", "F\(index)md", "f\(index)md", "F\(index)Tg", "F\(index)ID", "F\(index)St"]
     })
     private static let optionalKeyRetryDelay: TimeInterval = 60
 

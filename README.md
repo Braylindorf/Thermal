@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="Support/Logo/lockup-on-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="Support/Logo/lockup-on-light.svg">
-    <img alt="Thermal" src="Support/Logo/lockup-on-light.svg" height="60">
+    <source media="(prefers-color-scheme: dark)" srcset="Support/Logo/lockup-on-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="Support/Logo/lockup-on-light.png">
+    <img alt="Thermal" src="Support/Logo/lockup-on-light.png" height="60">
   </picture>
 </p>
 
@@ -23,10 +23,11 @@
 </p>
 
 <p align="center">
-  <sub>macOS 14 or later · Apple Silicon · about 4 MB</sub>
+  <sub>macOS 14 or later · Apple Silicon</sub>
 </p>
 
 <p align="center">
+  <a href="CHANGELOG.md">Release notes</a> ·
   <a href="#install">Install</a> ·
   <a href="#will-it-work-on-my-mac">Compatibility</a> ·
   <a href="#is-it-safe">Safety</a> ·
@@ -53,7 +54,7 @@
   </tr>
   <tr>
     <td width="30%"><strong>A fixed speed or a curve</strong></td>
-    <td>Hold a fan at the speed you choose, or let it follow a temperature: the CPU, GPU, storage, battery, the hottest reading or any named sensor.</td>
+    <td>Set a fixed speed or drag up to five points on a graph to shape the fan's response to heat. Follow the CPU, GPU, storage, battery, the hottest reading or any named sensor.</td>
   </tr>
   <tr>
     <td width="30%"><strong>Linked fans</strong></td>
@@ -78,14 +79,8 @@ On a Mac without fans, such as a MacBook Air, Thermal works as a temperature mon
 ## Install
 
 1. **[Download the latest release](https://github.com/Braylindorf/Thermal/releases/latest)**, unzip it and drag **Thermal** into your **Applications** folder.
-2. **Allow it to open.** Thermal isn't notarized by Apple yet, so macOS blocks it the first time. Open **Terminal**, paste this and press Return:
-
-   ```sh
-   xattr -cr /Applications/Thermal.app
-   ```
-
-   This removes the mark macOS puts on downloads, from Thermal only.
-3. **Open Thermal** and click the fan icon in your menu bar.
+2. **Open Thermal.** Thermal isn't notarized by Apple yet. If macOS says it can't verify the developer, review [Apple's guidance on opening downloaded apps](https://support.apple.com/en-us/102445). If you trust the download, go to **System Settings → Privacy & Security** and choose **Open Anyway** for Thermal.
+3. **Click the fan icon** in your menu bar.
 4. **Click Enable Fan Control…** and enter your Mac password once. This installs the small helper that changes fan speeds. Temperatures work without it.
 
 To start Thermal with your Mac, open its settings and turn on **Launch at login**.
@@ -162,14 +157,18 @@ Thermal is written in Swift 6 and uses only Apple's frameworks.
 
 ### Build from source
 
-You need Xcode 16 or later, or Xcode 26 or later for Liquid Glass. An app you build yourself opens without the Terminal step.
+You need Xcode 16 or later to build Thermal. Use Xcode 26 or later for Liquid Glass, or Xcode 27 or later for the native glass selector that follows your drag on macOS 27.
 
 ```sh
 git clone https://github.com/Braylindorf/Thermal.git
 cd Thermal
-scripts/build-app.sh      # builds build/Thermal.app
-scripts/install-app.sh    # copies it to /Applications
+scripts/build-app.sh      # builds build/Thermal.app and updates an existing installation
+scripts/install-app.sh    # first install only
 ```
+
+After the first install, run `scripts/build-app.sh` to refresh `/Applications/Thermal.app`. If the bundle changed and Thermal is running, it quits cleanly and reopens from Applications. This hands fan control back to macOS on quit. Your normal launch preferences apply when Thermal reopens.
+
+Use `scripts/build-app.sh --no-install` to build without updating Applications. CI, releases, custom output directories, prebuilt binaries and demo builds also skip installation. Set `THERMAL_INSTALL_DIR` for both scripts if you keep Thermal elsewhere.
 
 ### Try it without touching your fans
 

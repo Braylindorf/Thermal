@@ -13,6 +13,7 @@ make_bundle() {
     local bundle="$1"
     mkdir -p "${bundle}/Contents/"{MacOS,Resources}
     cp /usr/bin/true "${bundle}/Contents/MacOS/Thermal"
+    cp /usr/bin/true "${bundle}/Contents/MacOS/FanControlHelper"
     printf '%s\n' "$2" > "${bundle}/Contents/Resources/version"
     cat > "${bundle}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -68,7 +69,22 @@ if [[ "$1" == -l ]]; then
     fi
     exec /usr/bin/osascript "$@"
 fi
+if [[ -e "${TEST_DEST%/*}/running" ]]; then
+    if [[ "$2" == *"to quit" ]]; then
+        mv "${TEST_DEST%/*}/running" "${TEST_DEST%/*}/quit"
+    else
+        echo true
+    fi
+    exit 0
+fi
 echo false
+SH
+
+cat > "${temp}/bin/open" <<'SH'
+#!/bin/bash
+touch "${TEST_DEST%/*}/opened"
+[[ "$1" == -g && "$2" == "${TEST_DEST}" && -f "${TEST_DEST%/*}/quit" ]] || exit 1
+cat "${TEST_DEST}/Contents/Resources/version" > "${TEST_DEST%/*}/opened"
 SH
 chmod +x "${temp}"/bin/*
 
@@ -80,23 +96,44 @@ fail() {
 }
 
 shopt -s nullglob
-for TEST_CASE in success argument bad-signature collision swapped signal-during signal-after signal-group; do
+for TEST_CASE in success argument update-running update-closed unchanged missing bad-signature collision swapped signal-during signal-after signal-group; do
     export TEST_CASE
     rm -rf "${THERMAL_INSTALL_DIR}"
     mkdir "${THERMAL_INSTALL_DIR}"
-    make_bundle "${TEST_DEST}" previous
     status=0
     arguments=()
-    [[ "${TEST_CASE}" != argument ]] || arguments=(--help)
+    case "${TEST_CASE}" in
+        missing) ;;
+        unchanged) ditto "${temp}/build/Thermal.app" "${TEST_DEST}" ;;
+        *) make_bundle "${TEST_DEST}" previous ;;
+    esac
+    case "${TEST_CASE}" in
+        argument) arguments=(--help) ;;
+        update-* | unchanged | missing) arguments=(--update-existing) ;;
+    esac
+    if [[ "${TEST_CASE}" == update-running || "${TEST_CASE}" == unchanged ]]; then
+        touch "${THERMAL_INSTALL_DIR}/running"
+    fi
     /bin/bash "${temp}/scripts/install-app.sh" ${arguments[@]+"${arguments[@]}"} > "${temp}/output" 2>&1 || status=$?
     staging=("${THERMAL_INSTALL_DIR}"/.Thermal.installing.*)
     case "${TEST_CASE}" in
-        success | signal-*)
+        success | update-* | signal-*)
             [[ "${status}" == 0 && "$(cat "${TEST_DEST}/Contents/Resources/version")" == new ]] ||
                 fail "expected status 0 and the new bundle at the destination, got status ${status}"
             [[ "$(/usr/bin/grep -c "^Installed successfully: ${TEST_DEST}$" "${temp}/output")" == 1 ]] ||
                 fail "expected one line saying that the new app was installed"
             [[ "${#staging[@]}" == 0 ]] || fail "staging should be cleaned up"
+            if [[ "${TEST_CASE}" == update-running ]]; then
+                [[ "$(cat "${THERMAL_INSTALL_DIR}/opened")" == new ]] || fail "reopen the updated copy after quitting"
+            else
+                [[ ! -e "${THERMAL_INSTALL_DIR}/opened" ]] || fail "a closed app should stay closed"
+            fi
+            ;;
+        unchanged)
+            [[ "${status}" == 0 && -f "${THERMAL_INSTALL_DIR}/running" ]] || fail "an identical build should not interrupt Thermal"
+            ;;
+        missing)
+            [[ "${status}" == 0 && ! -e "${TEST_DEST}" ]] || fail "an update should not create a new installation"
             ;;
         argument)
             [[ "${status}" != 0 && "$(cat "${TEST_DEST}/Contents/Resources/version")" == previous ]] ||

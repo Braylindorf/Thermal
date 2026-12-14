@@ -14,6 +14,41 @@ for arch in arm64 x86_64; do
     xcrun clang -arch "${arch}" -mmacosx-version-min=14.0 "${temp}/main.c" -o "${temp}/${arch}"
 done
 
+# Exercise the normal build entry point without building the full Swift package
+# or ever running the real installer. Only a verified local build should call it.
+mkdir "${temp}/bin"
+export FIXTURE="${temp}"
+export PATH="${temp}/bin:${PATH}"
+export THERMAL_INSTALL_DIR="${temp}/Applications"
+unset CI BINARIES_DIR APP_BINARY HELPER_BINARY
+cat > "${temp}/bin/swift" <<'SH'
+#!/bin/bash
+if [[ "${*: -1}" == --show-bin-path ]]; then printf '%s\n' "${FIXTURE}/prebuilt"; fi
+SH
+cat > "${temp}/scripts/install-app.sh" <<'SH'
+#!/bin/bash
+set -eu
+[[ "$*" == --update-existing ]]
+codesign --verify --deep --strict "${FIXTURE}/build/Thermal.app"
+echo update >> "${FIXTURE}/updates"
+SH
+chmod +x "${temp}/bin/swift" "${temp}/scripts/install-app.sh"
+cp "${temp}/arm64" "${temp}/prebuilt/Thermal"
+cp "${temp}/arm64" "${temp}/prebuilt/FanControlHelper"
+builder="${temp}/scripts/build-app.sh"
+"${builder}" > "${temp}/output" 2>&1 || { cat "${temp}/output"; exit 1; }
+[[ "$(cat "${temp}/updates")" == update ]] || { echo 'FAIL local build did not request an update'; exit 1; }
+printf 'PASS verified local build requests an update\n'
+ditto "${temp}/build/Thermal.app" "${temp}/first.app"
+"${builder}" >> "${temp}/output" 2>&1 || { cat "${temp}/output"; exit 1; }
+diff -qr "${temp}/first.app" "${temp}/build/Thermal.app" || { echo 'FAIL unchanged rebuild differs'; exit 1; }
+printf 'PASS unchanged builds produce identical bundles\n'
+: > "${temp}/updates"
+"${builder}" --no-install >> "${temp}/output" 2>&1
+CI=true "${builder}" >> "${temp}/output" 2>&1
+"${builder}" --output-dir "${temp}/custom" >> "${temp}/output" 2>&1
+"${builder}" --from-binaries "${temp}/prebuilt" >> "${temp}/output" 2>&1
+
 failures=0
 fail() {
     cat "${temp}/output" >&2
@@ -65,4 +100,9 @@ else
     fail 'matching universal architecture sets must be accepted regardless of order'
 fi
 
+if [[ -s "${temp}/updates" ]]; then
+    fail 'only the normal local build may update the installed app'
+else
+    printf 'PASS build-only, CI, custom output, prebuilt and release builds skip installation\n'
+fi
 [[ "${failures}" == 0 ]]

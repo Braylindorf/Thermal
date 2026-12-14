@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Installs `build/Thermal.app` into `/Applications/Thermal.app` by default.
 # Set THERMAL_INSTALL_DIR to use another existing directory.
-# Intended to be run directly by the Mac's owner after `scripts/build-app.sh`.
+# Run directly for a first install. Local builds use --update-existing to
+# refresh an installed copy and reopen it only if it was already running.
 #
 # Safety guarantees:
 # - Validates the built bundle's Info.plist, CFBundleIdentifier, and signature first.
@@ -32,7 +33,12 @@ die() {
     exit 1
 }
 
-[[ $# -eq 0 ]] || die "this script takes no arguments (set THERMAL_INSTALL_DIR to install elsewhere)"
+UPDATE_EXISTING=0
+if [[ $# -eq 1 && "$1" == --update-existing ]]; then
+    UPDATE_EXISTING=1
+elif [[ $# -ne 0 ]]; then
+    die "usage: install-app.sh [--update-existing] (set THERMAL_INSTALL_DIR to install elsewhere)"
+fi
 
 read_bundle_id() {
     local plist_path="$1/Contents/Info.plist"
@@ -70,6 +76,7 @@ STAGING_DIR=""
 STAGED_BUNDLE=""
 PREVIOUS_BUNDLE=""
 PUBLISHING=0
+REOPEN=0
 
 # The rename that publishes the new app is also what consumes the staged copy.
 is_published() {
@@ -84,6 +91,9 @@ cleanup_install() {
     if is_published; then
         printf 'Installed successfully: %s\n' "${DEST_BUNDLE}"
         rm -rf "${STAGING_DIR}" || printf 'warning: could not remove %s\n' "${STAGING_DIR}" >&2
+        if [[ "${REOPEN}" == 1 ]]; then
+            open -g "${DEST_BUNDLE}" || printf 'warning: could not reopen %s\n' "${DEST_BUNDLE}" >&2
+        fi
         exit 0
     fi
     if [[ -e "${PREVIOUS_BUNDLE}" || -L "${PREVIOUS_BUNDLE}" ]]; then
@@ -109,6 +119,21 @@ codesign --verify --deep --strict "${SRC_BUNDLE}" >/dev/null 2>&1 || \
 
 # 2. If a target already exists, verify it is genuinely this app before touching it.
 check_bundle_to_replace "${DEST_BUNDLE}"
+
+if [[ "${UPDATE_EXISTING}" == 1 ]]; then
+    if [[ ! -e "${DEST_BUNDLE}" ]]; then
+        printf 'No existing installation at %s. Run scripts/install-app.sh to install.\n' "${DEST_BUNDLE}"
+        exit 0
+    fi
+    # An unchanged rebuild should not interrupt manual fan control. Development
+    # builds can differ even when they have the same short version.
+    if [[ -x "${DEST_BUNDLE}/Contents/MacOS/Thermal" && -x "${DEST_BUNDLE}/Contents/MacOS/FanControlHelper" ]] &&
+        codesign --verify --deep --strict "${DEST_BUNDLE}" >/dev/null 2>&1 &&
+        diff -qr "${SRC_BUNDLE}" "${DEST_BUNDLE}" >/dev/null; then
+        printf 'Already up to date: %s\n' "${DEST_BUNDLE}"
+        exit 0
+    fi
+fi
 
 [[ -w "${DEST_DIR}" ]] || \
     die "${DEST_DIR} is not writable by $(id -un); cannot install without write access to ${DEST_DIR}"
@@ -141,6 +166,7 @@ is_app_running() {
 }
 
 if is_app_running; then
+    REOPEN="${UPDATE_EXISTING}"
     printf 'Quitting running %s...\n' "${APP_DISPLAY_NAME}"
     osascript -e "tell application id \"${EXPECTED_BUNDLE_ID}\" to quit" >/dev/null 2>&1 || true
 

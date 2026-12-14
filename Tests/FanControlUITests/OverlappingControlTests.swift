@@ -92,7 +92,7 @@ final class OverlappingControlTests: XCTestCase {
         h.control.autoError = .rejected("No.")
         await h.poll()
         XCTAssertEqual(h.control.forced[0], held)
-        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .holding(rpm: held))
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .ramping(rpm: held, up: true))
     }
 
     func testACurveIsNotNamedWhileTheHelperReturnsItsFanToAuto() async {
@@ -106,7 +106,7 @@ final class OverlappingControlTests: XCTestCase {
         h.control.recovering = true
         await h.poll()
         XCTAssertEqual(h.model.forcedTargets[0], held)
-        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .holding(rpm: held))
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .ramping(rpm: held, up: true))
     }
 
     func testAnOlderRefusalDoesNotClearTheNewerPendingPreset() async {

@@ -16,12 +16,14 @@ public struct FanReading: Sendable, Equatable, Identifiable, Codable {
     public let targetRPM: Double?
     /// True when the fan is under manual (forced) control, false when macOS controls it.
     public let isForced: Bool
+    /// What the Mac's fan controller says the motor is doing, if it says.
+    public let phase: FanPhase?
 
     public var id: Int { index }
 
     public init(
         index: Int, name: String, currentRPM: Double, minRPM: Double, maxRPM: Double,
-        targetRPM: Double?, isForced: Bool
+        targetRPM: Double?, isForced: Bool, phase: FanPhase? = nil
     ) {
         self.index = index
         self.name = name
@@ -30,6 +32,7 @@ public struct FanReading: Sendable, Equatable, Identifiable, Codable {
         self.maxRPM = maxRPM
         self.targetRPM = targetRPM
         self.isForced = isForced
+        self.phase = phase
     }
 
     /// The lowest and highest whole RPM inside the rated range, or nil when the range is
@@ -47,6 +50,33 @@ public struct FanReading: Sendable, Equatable, Identifiable, Codable {
         guard let range = FanSafetyLimits.wholeRPMRange(min: minRPM, max: maxRPM), requested.isFinite else { return nil }
         // Clamp before converting: a huge finite request would trap in Int(_:).
         return Int(min(max(requested, Double(range.lowerBound)), Double(range.upperBound)).rounded())
+    }
+}
+
+/// The motor state the SMC reports for a fan (`F<n>St`), as read on Apple silicon. Only shown to
+/// the user: nothing decides fan control from it.
+public enum FanPhase: String, Sendable, Codable {
+    /// Being started from a standstill. It reads 0 RPM for about a second and a half.
+    case starting
+    /// macOS has stopped the fan. The fan controller won't start it again until this ends, whatever
+    /// target it is given.
+    case stopping
+    /// At rest and free to start.
+    case stopped
+    case running
+
+    /// How long a stop lasts once macOS begins it, measured on an M1 Pro (11.0 s on each fan).
+    public static let stopDuration: TimeInterval = 11
+
+    public init?(smcState: SMCValue) {
+        guard ["ui8 ", "flag"].contains(smcState.dataType), smcState.bytes.count == 1 else { return nil }
+        switch smcState.bytes[0] {
+        case 1: self = .starting
+        case 2: self = .stopping
+        case 3: self = .stopped
+        case 5: self = .running
+        default: return nil
+        }
     }
 }
 

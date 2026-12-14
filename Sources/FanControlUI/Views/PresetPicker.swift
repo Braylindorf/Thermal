@@ -6,8 +6,7 @@ import FanControlCore
 /// picked shows as applying until the helper has answered.
 struct PresetPicker: View {
     let model: AppModel
-    /// Kept here because the row it belongs to can have nothing else to show.
-    @State private var isNaming = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let active = model.activePreset
@@ -20,135 +19,59 @@ struct PresetPicker: View {
                         state: PresetTileState(preset: preset, active: active, pending: pending),
                         disabledReason: model.unavailableReason(for: preset)
                     ) {
-                        model.applyPreset(preset)
+                        withAnimation(reduceMotion ? nil : Motion.control) {
+                            model.applyPreset(preset)
+                        }
                     }
                 }
             }
+            .glassRow()
 
-            if !model.settings.savedPresets.isEmpty || model.canSaveCurrentAsPreset || isNaming {
-                SavedPresetsRow(model: model, isNaming: $isNaming)
+            if !model.settings.savedPresets.isEmpty {
+                SavedPresetsRow(model: model)
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
             }
         }
+        .animation(reduceMotion ? nil : Motion.control, value: model.settings.savedPresets.isEmpty)
     }
 }
 
-/// Compact floating Liquid Glass capsules for user-saved presets and inline saving.
+/// Compact floating Liquid Glass capsules for user-saved presets.
+/// Only rendered when the user has saved presets, so switching individual fan modes never
+/// inserts a row above `Fans & Sensors` or shifts fan cards beneath the pointer.
 private struct SavedPresetsRow: View {
     let model: AppModel
-    @Binding var isNaming: Bool
-    @State private var draftName = ""
-    @FocusState private var nameFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if isNaming {
+        let activeID = model.activeSavedPresetID
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                TextField("Preset name", text: $draftName)
-                    .textFieldStyle(.plain)
-                    .font(.callout)
-                    .focused($nameFocused)
-                    .onSubmit(commitSave)
-                    .onExitCommand(perform: cancelSave)
-                Button("Save", action: commitSave)
-                    .nativeGlassButton(prominent: true)
-                    .controlSize(.small)
-                    .disabled(nameToSave == nil)
-                Button(action: cancelSave) {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Cancel")
-            }
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, minHeight: 36)
-            .controlCenterCapsuleGlass()
-            .onAppear { nameFocused = true }
-        } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(model.settings.savedPresets) { preset in
-                        let isActive = model.activeSavedPresetID == preset.id
-                        Button {
+                ForEach(model.settings.savedPresets) { preset in
+                    let isActive = activeID == preset.id
+                    Button {
+                        withAnimation(reduceMotion ? nil : Motion.control) {
                             model.applySavedPreset(preset)
-                        } label: {
-                            Text(preset.name)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(isActive ? Color.white : Color.primary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 30)
-                                .contentShape(Capsule())
                         }
-                        .buttonStyle(SavedPresetChipStyle(isActive: isActive))
-                        .contextMenu {
-                            Button("Delete \"\(preset.name)\"", role: .destructive) {
+                    } label: {
+                        Text(preset.name)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(GlassPillButtonStyle(tint: isActive ? .accentColor : nil))
+                    .contextMenu {
+                        Button("Delete \"\(preset.name)\"", role: .destructive) {
+                            withAnimation(reduceMotion ? nil : Motion.control) {
                                 model.deleteSavedPreset(id: preset.id)
                             }
                         }
-                        .accessibilityAddTraits(isActive ? .isSelected : [])
                     }
-
-                    if model.canSaveCurrentAsPreset {
-                        Button {
-                            draftName = ""
-                            withAnimation(reduceMotion ? nil : Motion.control) {
-                                isNaming = true
-                            }
-                        } label: {
-                            Label("Save Preset", systemImage: "plus")
-                                .labelStyle(TightLabel())
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.supporting)
-                                .padding(.horizontal, 11)
-                                .frame(minHeight: 30)
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(SavedPresetChipStyle(isActive: false))
-                    }
+                    .accessibilityAddTraits(isActive ? .isSelected : [])
                 }
             }
-            .scrollClipDisabled()
+            .glassRow()
         }
-    }
-
-    /// Nil while there is nothing to save, as when the fans can't be read for a moment: the draft stays.
-    private var nameToSave: String? {
-        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || !model.canSaveCurrentAsPreset ? nil : trimmed
-    }
-
-    private func commitSave() {
-        guard let nameToSave else { return }
-        model.saveCurrentAsPreset(named: nameToSave)
-        draftName = ""
-        withAnimation(reduceMotion ? nil : Motion.control) {
-            isNaming = false
-        }
-    }
-
-    private func cancelSave() {
-        draftName = ""
-        withAnimation(reduceMotion ? nil : Motion.control) {
-            isNaming = false
-        }
-    }
-}
-
-private struct SavedPresetChipStyle: ButtonStyle {
-    let isActive: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        let base = configuration.label
-            .controlCenterCapsuleGlass(tint: isActive ? Color.accentColor : nil, interactive: true)
-        if #available(macOS 26.0, *) {
-            base
-        } else {
-            base
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
-        }
+        .scrollClipDisabled()
     }
 }
 
@@ -218,11 +141,12 @@ struct PresetButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: Theme.tileRadius, style: .continuous)
         let increased = contrast == .increased
-        // Each preset is a native interactive Liquid Glass tile: regular glass when idle,
+        // Each preset is a native interactive Liquid Glass tile: clear glass when idle,
         // accent-tinted glass when active, and softly tinted with an accent border while
         // applying so it never claims to be applied before the helper confirms.
-        let base = configuration.label
+        configuration.label
             .foregroundStyle(state == .active ? Color.white : Color.primary)
+            .opacity(isEnabled ? 1 : 0.42)
             .controlCenterGlass(
                 cornerRadius: Theme.tileRadius,
                 tint: glassTint,
@@ -235,15 +159,7 @@ struct PresetButtonStyle: ButtonStyle {
             }
             // The pick itself shows at once; only the settle into the active tile eases.
             .animation(reduceMotion || state == .applying ? nil : Motion.control, value: state)
-            .opacity(isEnabled ? 1 : 0.45)
-
-        if #available(macOS 26.0, *) {
-            base
-        } else {
-            base
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
-        }
+            .glassPress(configuration.isPressed, reduceMotion: reduceMotion, legacyScale: 0.96)
     }
 
     private var glassTint: Color? {

@@ -106,6 +106,10 @@ struct MainPage: View {
         }
         .animation(reduceMotion ? nil : Motion.control, value: model.notice != nil)
         .animation(reduceMotion ? nil : Motion.control, value: model.message != nil)
+        .onChange(of: showingDetails, initial: true) { _, expanded in
+            model.setSummaryOnly(!expanded)
+        }
+        .onDisappear { model.setSummaryOnly(false) }
         .onChange(of: model.isPanelOpen) { _, isOpen in
             if !isOpen {
                 detailsGeneration += 1
@@ -148,8 +152,7 @@ struct MainPage: View {
                     revealProgress = 1
                 }
             } else {
-                // Mount invisible at progress 0 on this tick so NSGlassEffectView initializes
-                // in its steady clear-glass shader, then drive 0 -> 1 smoothly on the next tick.
+                // Mount the glass at rest before animating the reveal on the next tick.
                 revealProgress = 0
                 keepingDetailsMounted = true
                 DispatchQueue.main.async {
@@ -164,7 +167,7 @@ struct MainPage: View {
 }
 
 /// Publishes the reveal's progress frame by frame. Each module reads it through
-/// `detailsStage(_:)` and fades its own glass (`NSGlassEffectView.alphaValue`), content and
+/// `detailsStage(_:)` and fades its own glass, content and
 /// glide in lockstep, a beat after the module above it.
 private struct DetailsRevealModifier: ViewModifier, Animatable {
     var progress: CGFloat
@@ -211,10 +214,31 @@ struct DetailsTogglePill: View {
     var fanSummary: String? {
         guard !model.fans.isEmpty || (model.fanReadError != nil && !model.isFanless) else { return nil }
         guard let peakRPM = Format.peakRPM(in: model.fans) else { return "Fan speed unavailable" }
-        if peakRPM < 100 && !model.anyFanForced {
-            return "Resting"
+        if peakRPM < 100 {
+            if let startWait { return startWait }
+            if isSpinningUp { return "Spinning up…" }
+            if !model.anyFanForced { return "Resting" }
         }
         return "\(Format.rpm(peakRPM)) rpm"
+    }
+
+    /// When every held fan that macOS is still stopping can start, if any is.
+    private var startWait: String? {
+        var waits: [Int?] = []
+        for fan in model.fans {
+            if case .waitingToStart(_, let seconds) = model.status(for: fan) { waits.append(seconds) }
+        }
+        guard !waits.isEmpty else { return nil }
+        let known = waits.compactMap { $0 }
+        guard known.count == waits.count, let last = known.max() else { return "Starting shortly" }
+        return "Starts in \(last) s"
+    }
+
+    private var isSpinningUp: Bool {
+        if model.controlAvailable {
+            return !model.isRecovering && model.forcedTargets.values.contains { $0 >= 100 }
+        }
+        return model.fans.contains { $0.isForced && ($0.targetRPM ?? 0) >= 100 }
     }
 
     private var tempSummary: (text: String, heat: HeatLevel)? {
@@ -226,6 +250,8 @@ struct DetailsTogglePill: View {
     }
 
     var body: some View {
+        let fanSummary = fanSummary
+        let tempSummary = tempSummary
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: "chevron.right")
@@ -257,29 +283,12 @@ struct DetailsTogglePill: View {
                 .opacity(expanded ? 0 : 1)
                 .animation(reduceMotion ? nil : Motion.control, value: expanded)
             }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: 38)
-            .contentShape(Capsule())
+            .frame(maxWidth: .infinity)
         }
-        .buttonStyle(DetailsToggleButtonStyle())
+        .buttonStyle(GlassPillButtonStyle())
+        .controlSize(.large)
         .accessibilityLabel(expanded ? "Hide fans and sensors" : "Show fans and sensors")
         .accessibilityValue([fanSummary, tempSummary?.text].compactMap { $0 }.joined(separator: ", "))
-    }
-}
-
-private struct DetailsToggleButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        let base = configuration.label
-            .controlCenterCapsuleGlass(interactive: true)
-        if #available(macOS 26.0, *) {
-            base
-        } else {
-            base
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-                .animation(reduceMotion ? nil : Motion.control, value: configuration.isPressed)
-        }
     }
 }
 
@@ -314,5 +323,6 @@ struct PanelHeader: View {
             .buttonStyle(ControlCenterIconButtonStyle())
             .accessibilityLabel("Settings")
         }
+        .glassRow()
     }
 }

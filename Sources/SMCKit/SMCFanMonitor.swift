@@ -38,7 +38,7 @@ public struct SMCFanMonitor: FanMonitoring {
                 ?? Self.defaultFanName(index: index, count: count)
             return FanReading(index: index, name: name, currentRPM: current, minRPM: range.min, maxRPM: range.max,
                               targetRPM: readsTarget ? reader.readValue(prefix + "Tg")?.doubleValue : nil,
-                              isForced: isForced)
+                              isForced: isForced, phase: reader.readValue(prefix + "St").flatMap(FanPhase.init(smcState:)))
         }
     }
 

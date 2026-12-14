@@ -14,6 +14,8 @@ enum Theme {
     static let tileRadius: CGFloat = 20
     /// Height of the floating title capsule and circular icon buttons in the header row.
     static let headerHeight: CGFloat = 40
+    /// The Link and Save row keeps the same height through editing and disclosure.
+    static let actionPillHeight: CGFloat = 36
     /// Inner padding of a floating glass module.
     static let modulePadding: CGFloat = 14
     static let cardRadius: CGFloat = 12
@@ -24,9 +26,19 @@ enum Theme {
     /// The band that holds either the range bar or the speed slider, so a fan card keeps its
     /// height when a preset switches it between Auto and Custom.
     static let speedBandHeight: CGFloat = 20
-    /// One option of a capsule segmented control, and the track's inset around the lens.
-    static let pillSegmentHeight: CGFloat = 22
-    static let pillInset: CGFloat = 2
+
+    #if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
+    /// All floating surfaces share one material. Shape and interaction only affect
+    /// geometry and feedback. Tint the glass itself so overlapping pills share one rim.
+    @available(macOS 26.0, *)
+    static func glass(scheme: ColorScheme, contrast: ColorSchemeContrast, tint: Color? = nil) -> Glass {
+        if contrast == .increased { return .regular.tint(tint) }
+        // Leave headroom for the native rim on light desktops and for white labels
+        // when a dark panel sits over a bright window.
+        let neutral = scheme == .dark ? Color(white: 0.18).opacity(0.80) : Color(white: 0.82).opacity(0.64)
+        return .clear.tint(tint ?? neutral)
+    }
+    #endif
 }
 
 /// Unified native macOS motion timings shared across the panel.
@@ -39,10 +51,15 @@ enum Motion {
     static let page: Animation = .spring(duration: 0.36, bounce: 0.08)
     /// Inline control state transitions (chevrons, mode swaps, presets).
     static let control: Animation = .spring(duration: 0.26, bounce: 0.1)
-}
-
-private struct GlassRevealAlphaKey: EnvironmentKey {
-    static let defaultValue: CGFloat = 1
+    /// Glass pills budding out of, or melting back into, a neighbor in the same `LiquidGlassGroup`.
+    static let liquid: Animation = .spring(duration: 0.5, bounce: 0.2)
+    /// A glass button swelling under the pointer, and wobbling back when let go.
+    static let glassPress: Animation = .spring(duration: 0.2, bounce: 0.1)
+    static let glassRelease: Animation = .spring(duration: 0.45, bounce: 0.45)
+    /// Two labels taking turns in one spot: the leaving one goes at once, the arriving one waits
+    /// for it, so they never show over each other.
+    static let labelOut: Animation = .easeOut(duration: 0.1)
+    static let labelIn: Animation = .easeOut(duration: 0.18).delay(0.1)
 }
 
 private struct DetailsRevealProgressKey: EnvironmentKey {
@@ -50,15 +67,6 @@ private struct DetailsRevealProgressKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// Live 0...1 reveal alpha fed directly to `NSGlassEffectView.alphaValue` during smooth
-    /// expand/collapse animations so the glass, specular rim, scrim, and content fade in lockstep.
-    /// Nested reveals multiply into it, so a card fading in inside a page that is fading in
-    /// never shows brighter glass than its page.
-    var glassRevealAlpha: CGFloat {
-        get { self[GlassRevealAlphaKey.self] }
-        set { self[GlassRevealAlphaKey.self] = newValue }
-    }
-
     /// Raw 0...1 progress of the `Fans & Sensors` reveal, read by each module so they can
     /// cascade in one after another rather than appearing as one rigid block.
     var detailsRevealProgress: CGFloat {
@@ -67,7 +75,7 @@ extension EnvironmentValues {
     }
 }
 
-/// Fades a group of glass modules in or out together: glass, rim, scrim and content share one
+/// Fades a group of glass modules in or out together: glass and content share one
 /// alpha, and the group glides a few points along `slide`. Used as an animatable transition
 /// (`progress` 0 = gone, 1 = in place) for page pushes and section reveals.
 struct GlassRevealModifier: ViewModifier, Animatable {
@@ -82,7 +90,6 @@ struct GlassRevealModifier: ViewModifier, Animatable {
     func body(content: Content) -> some View {
         let clamped = min(max(progress, 0), 1)
         content
-            .transformEnvironment(\.glassRevealAlpha) { $0 *= clamped }
             .opacity(clamped)
             .offset(x: (1 - progress) * slide.width, y: (1 - progress) * slide.height)
     }
@@ -124,59 +131,64 @@ extension View {
     }
 }
 
-/// Native Apple Liquid Glass surface.
-///
-/// - Interactive controls (presets, circular icon buttons, pills) use SwiftUI's native
-///   `.glassEffect(.regular.interactive(), in: shape)`.
-/// - Non-interactive floating cards (fan cards, temperatures, notices, settings groups) use
-///   AppKit's native `NSGlassEffectView(style: .regular)` so `alphaValue` animates smoothly
-///   at 120 Hz during expand/collapse and page transitions without any custom scrims.
+/// Shared surface for the header, controls, fan and temperature cards, notices and settings.
 struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
-    var fixedCornerRadius: CGFloat? = nil
     var tint: Color? = nil
     var interactive: Bool = false
+    var morph: GlassMorph? = nil
 
+    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.glassRevealAlpha) private var glassRevealAlpha
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        // SwiftUI's framework version 7 starts with the macOS 26 SDK.
-        #if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
-        if #available(macOS 26.0, *) {
-            if interactive {
-                let glass: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
-                content
-                    .clipShape(shape)
-                    .glassEffect(glass.interactive(), in: shape)
-                    .overlay {
-                        if contrast == .increased {
-                            shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)
-                        }
-                    }
-            } else {
-                content
-                    .clipShape(shape)
-                    .background {
-                        NativeGlassBackdrop(
-                            cornerRadius: fixedCornerRadius,
-                            tintColor: tint.map { NSColor($0) },
-                            alpha: glassRevealAlpha
-                        )
-                    }
-                    .overlay {
-                        if contrast == .increased {
-                            shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)
-                        }
-                    }
-            }
+        if reduceTransparency {
+            reducedTransparencySurface(content: content)
         } else {
+            // SwiftUI's framework version 7 starts with the macOS 26 SDK.
+            #if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
+            if #available(macOS 26.0, *) {
+                let baseGlass = Theme.glass(scheme: colorScheme, contrast: contrast, tint: tint)
+                let glass = content.glassEffect(baseGlass.interactive(interactive && isEnabled), in: shape)
+                Group {
+                    if let morph {
+                        glass
+                            .glassEffectID(morph.id, in: morph.namespace)
+                            .glassEffectTransition(.matchedGeometry)
+                    } else {
+                        glass.glassEffectTransition(.identity)
+                    }
+                }
+                .overlay {
+                    if contrast == .increased {
+                        shape.strokeBorder(Color.primary.opacity(0.5), lineWidth: 1)
+                    }
+                }
+            } else {
+                legacySurface(content: content)
+            }
+            #else
             legacySurface(content: content)
+            #endif
         }
-        #else
-        legacySurface(content: content)
-        #endif
+    }
+
+    private func reducedTransparencySurface(content: Content) -> some View {
+        content
+            .background {
+                shape.fill(colorScheme == .dark ? Color(white: 0.14) : Color(white: 0.94))
+                if let tint { shape.fill(tint) }
+            }
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(
+                    Color.primary.opacity(contrast == .increased ? 0.55 : 0.18),
+                    lineWidth: contrast == .increased ? 1 : 0.5
+                )
+            }
+            .shadow(color: .black.opacity(0.22), radius: 12, y: 5)
     }
 
     private func legacySurface(content: Content) -> some View {
@@ -200,58 +212,32 @@ struct ControlCenterGlassModifier<S: InsettableShape>: ViewModifier {
     }
 }
 
-#if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
-@available(macOS 26.0, *)
-private struct NativeGlassBackdrop: NSViewRepresentable {
-    let cornerRadius: CGFloat?
-    let tintColor: NSColor?
-    let alpha: CGFloat
-
-    func makeNSView(context: Context) -> AutoRadiusGlassEffectView {
-        let view = AutoRadiusGlassEffectView()
-        view.style = .regular
-        view.fixedCornerRadius = cornerRadius
-        view.tintColor = tintColor
-        view.alphaValue = alpha
-        return view
-    }
-
-    func updateNSView(_ nsView: AutoRadiusGlassEffectView, context: Context) {
-        if nsView.style != .regular { nsView.style = .regular }
-        if nsView.fixedCornerRadius != cornerRadius {
-            nsView.fixedCornerRadius = cornerRadius
-            nsView.updateCornerRadius()
-        }
-        if nsView.tintColor != tintColor {
-            nsView.tintColor = tintColor
-        }
-        if abs(nsView.alphaValue - alpha) > 0.0005 {
-            nsView.alphaValue = alpha
-        }
-    }
+/// Names a glass surface inside a `LiquidGlassGroup`, so it buds out of the group's other glass
+/// when it appears, melts back into it when it goes, and morphs into a later surface with the
+/// same `id`.
+struct GlassMorph {
+    let id: String
+    let namespace: Namespace.ID
 }
 
-/// Standalone `NSGlassEffectView` with automatic capsule/fixed corner radius and passthrough
-/// hit-testing so SwiftUI controls above it receive all pointer events directly.
-@available(macOS 26.0, *)
-private final class AutoRadiusGlassEffectView: NSGlassEffectView {
-    var fixedCornerRadius: CGFloat?
+/// Glass surfaces near each other that behave as one liquid: on macOS 26+ a pill inserted or
+/// removed here splits from, or merges into, its neighbor. Earlier systems show the content as is.
+struct LiquidGlassGroup<Content: View>: View {
+    @ViewBuilder var content: Content
 
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func layout() {
-        super.layout()
-        updateCornerRadius()
-    }
-
-    func updateCornerRadius() {
-        let radius = fixedCornerRadius ?? (min(bounds.width, bounds.height) / 2)
-        if abs(cornerRadius - radius) > 0.25 {
-            cornerRadius = radius
+    var body: some View {
+        #if compiler(>=6.2) && canImport(SwiftUI, _version: 7)
+        if #available(macOS 26.0, *) {
+            // Below the smallest resting gap (6 pt), so only moving pills merge.
+            GlassEffectContainer(spacing: 3) { content }
+        } else {
+            content
         }
+        #else
+        content
+        #endif
     }
 }
-#endif
 
 private struct LegacyGlassSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
@@ -293,14 +279,10 @@ struct CardBackground: ViewModifier {
     }
 }
 
-/// Supporting text: section headers, units, captions. Uses native `.secondary` vibrancy
-/// on Apple's adaptive Liquid Glass and steps up under Increase Contrast.
+/// Retain contrast for small readings, units and captions against changing desktop colors.
 struct SupportingStyle: ShapeStyle {
     func resolve(in environment: EnvironmentValues) -> some ShapeStyle {
-        if environment.colorSchemeContrast == .increased {
-            return AnyShapeStyle(Color.primary.opacity(0.92))
-        }
-        return AnyShapeStyle(Color.secondary)
+        Color.primary.opacity(environment.colorSchemeContrast == .increased ? 1 : 0.84)
     }
 }
 
@@ -309,6 +291,11 @@ extension ShapeStyle where Self == SupportingStyle {
 }
 
 extension View {
+    /// Share a rendering pass without joining resting controls across their 6–10 pt gaps.
+    func glassRow() -> some View {
+        LiquidGlassGroup { self }
+    }
+
     func controlCenterGlass(
         cornerRadius: CGFloat = Theme.moduleRadius,
         tint: Color? = nil,
@@ -316,7 +303,6 @@ extension View {
     ) -> some View {
         modifier(ControlCenterGlassModifier(
             shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
-            fixedCornerRadius: cornerRadius,
             tint: tint,
             interactive: interactive
         ))
@@ -324,13 +310,14 @@ extension View {
 
     func controlCenterCapsuleGlass(
         tint: Color? = nil,
-        interactive: Bool = false
+        interactive: Bool = false,
+        morph: GlassMorph? = nil
     ) -> some View {
         modifier(ControlCenterGlassModifier(
-            shape: Capsule(),
-            fixedCornerRadius: nil,
+            shape: Capsule(style: .circular),
             tint: tint,
-            interactive: interactive
+            interactive: interactive,
+            morph: morph
         ))
     }
 
@@ -340,7 +327,6 @@ extension View {
     ) -> some View {
         modifier(ControlCenterGlassModifier(
             shape: Circle(),
-            fixedCornerRadius: nil,
             tint: tint,
             interactive: interactive
         ))

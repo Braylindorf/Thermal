@@ -24,6 +24,10 @@ final class DemoMachine: @unchecked Sendable {
         let maxRPM: Double
         var currentRPM: Double
         var forcedTarget: Int?
+        /// Like the real fan controller: once macOS stops a fan, nothing starts it again until the
+        /// stop is over, and a start takes a moment before the blades turn.
+        var phase: FanPhase = .running
+        var phaseEnds = Date.distantPast
     }
 
     private let lock = NSLock()
@@ -42,6 +46,8 @@ final class DemoMachine: @unchecked Sendable {
     private var outcome: DemoInstallOutcome = .succeed
     /// Base temperature of the hottest sensor, before per-sensor offsets.
     private var coreTemperature: Double = 58
+    /// Until when macOS keeps the right fan turning in the restart scenario, before it stops it.
+    private var rightFanStops: Date?
 
     init() {
         let env = ProcessInfo.processInfo.environment
@@ -56,6 +62,15 @@ final class DemoMachine: @unchecked Sendable {
         }
         if env["FANCONTROL_DEMO_CURVE"] == "1" {
             installed = true
+        }
+        if env["FANCONTROL_DEMO_RESTART"] == "1" {
+            // A cool Mac: the left fan is at rest and macOS is about to stop the right one.
+            installed = true
+            coreTemperature = 40
+            fans[0].currentRPM = 0
+            fans[0].phase = .stopped
+            fans[1].currentRPM = 2600
+            rightFanStops = start + 1.2
         }
         if env["FANCONTROL_DEMO_FAILSAFE"] == "1" {
             installed = true
@@ -134,13 +149,31 @@ final class DemoMachine: @unchecked Sendable {
             let target: Double
             if let forced = fan.forcedTarget {
                 target = Double(forced)
+            } else if let rightFanStops, fan.index == 1, now < rightFanStops {
+                target = 2600
             } else if coreTemperature < 50 {
                 target = 0 // Apple silicon rests its fans when cool
             } else {
                 let fraction = min(1, max(0, (coreTemperature - 52) / 40))
                 target = fan.minRPM + fraction * fraction * (fan.maxRPM - fan.minRPM)
             }
-            fans[i].currentRPM += (target - fan.currentRPM) * min(1, dt / 1.6)
+            switch fan.phase {
+            case .running where target == 0:
+                fans[i].phase = .stopping
+                fans[i].phaseEnds = now + FanPhase.stopDuration
+            case .stopping where now >= fan.phaseEnds:
+                fans[i].phase = .stopped
+            case .stopped where target > 0:
+                fans[i].phase = .starting
+                fans[i].phaseEnds = now + 1.5
+            case .starting where now >= fan.phaseEnds:
+                fans[i].phase = .running
+            default:
+                break
+            }
+            let driven = fans[i].phase == .running ? target : 0
+            fans[i].currentRPM += (driven - fan.currentRPM) * min(1, dt / 1.6)
+            if fans[i].phase != .running, fans[i].currentRPM < 1 { fans[i].currentRPM = 0 }
         }
     }
 
@@ -160,7 +193,8 @@ final class DemoMachine: @unchecked Sendable {
                 return FanReading(
                     index: fan.index, name: fan.name, currentRPM: max(0, fan.currentRPM + jitter),
                     minRPM: fan.minRPM, maxRPM: fan.maxRPM,
-                    targetRPM: fan.forcedTarget.map(Double.init), isForced: fan.forcedTarget != nil
+                    targetRPM: fan.forcedTarget.map(Double.init), isForced: fan.forcedTarget != nil,
+                    phase: fan.phase
                 )
             }
         }

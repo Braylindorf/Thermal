@@ -165,18 +165,31 @@ public final class AppModel {
     /// closed only structural changes (fans appearing, manual/automatic flips) are published, so
     /// a hidden panel never re-renders or animates. `latestFans` always has the newest reading.
     public private(set) var fans: [FanReading] = [] {
-        didSet { if fans.map(\.isForced) != oldValue.map(\.isForced) { pollCadenceMayHaveChanged() } }
+        didSet {
+            if !fans.elementsEqual(oldValue, by: { $0.isForced == $1.isForced }) { pollCadenceMayHaveChanged() }
+        }
     }
     /// True once at least one fan read has succeeded, distinguishing initial load from a fanless Mac.
     public private(set) var hasLoadedFans = false
     public private(set) var fanReadError: String?
-    /// Temperatures as the panel shows them (same publishing rule as `fans`). Always from a
-    /// full read: the closed panel's well-known-only reads never land here.
+    /// The last full list, with fresher values merged in on opening. A subset never replaces it.
     public private(set) var temperatures: [TemperatureReading] = []
+    /// Shared by the summary pill and the temperature tiles. The collapsed pill can update
+    /// independently of the full list, including when a previously readable sensor disappears.
+    public private(set) var headlineTemperatures: [HeadlineTemperature] = []
     @ObservationIgnored public private(set) var latestFans: [FanReading] = []
     /// The write generation when the newest successful fan read began.
     @ObservationIgnored private var latestFanReadGeneration: Int?
-    /// The newest temperatures. While the panel is closed these are only the well-known
+    /// When the last successful fan read came in, and the phase it gave each fan.
+    @ObservationIgnored private var lastFanPhases: (at: ContinuousClock.Instant, phases: [Int: FanPhase])?
+    /// When macOS's stop ends for each fan in one whose start the readings caught.
+    @ObservationIgnored private var stopEnds: [Int: ContinuousClock.Instant] = [:]
+    /// Whole seconds until each fan in a stop with a known end may start (see `FanPhase.stopping`).
+    /// Published with `fans`, so it counts down with the panel's readings.
+    private(set) var secondsUntilStart: [Int: Int] = [:]
+    /// Readings at most this far apart pin down when a stop began closely enough for a countdown.
+    private static let stopBeginPrecision: Duration = .milliseconds(2500)
+    /// The newest temperatures. While the panel is closed or collapsed these may be only the well-known
     /// sensors (see `latestTemperaturesAreComplete`), which is all the menu bar and the
     /// spoken status need: `hottest(in:)` gives the same answer for either.
     @ObservationIgnored public private(set) var latestTemperatures: [TemperatureReading] = []
@@ -201,7 +214,12 @@ public final class AppModel {
     public private(set) var helperState: HelperState? {
         didSet {
             if helperState != nil { awaitingIdleReconnect = false }
-            if helperState?.automaticRecoveryPending != oldValue?.automaticRecoveryPending {
+            // A new peak temperature alone doesn't invalidate every control in the panel.
+            let hot = helperState?.thermalFailsafeActive ?? false
+            if hot != failsafeActive { failsafeActive = hot }
+            let recovering = helperState?.automaticRecoveryPending ?? false
+            if recovering != isRecovering {
+                isRecovering = recovering
                 updateMenuBarStatus()
                 pollCadenceMayHaveChanged()
             }
@@ -290,6 +308,8 @@ public final class AppModel {
     // MARK: Panel
 
     public private(set) var isPanelOpen = false
+    @ObservationIgnored private var summaryOnly = false
+    @ObservationIgnored private var needsFullPanelRead = false
 
     // MARK: Internal bookkeeping
 
@@ -431,7 +451,7 @@ public final class AppModel {
 
     /// True while the helper refuses to hold any fan below its rated maximum because the Mac
     /// is too hot. Auto and full speed stay available: nothing cools harder than full speed.
-    public var failsafeActive: Bool { helperState?.thermalFailsafeActive ?? false }
+    public private(set) var failsafeActive = false
 
     /// True when the failsafe has actually taken the user's speeds away (the notice is showing).
     public var failsafeTookControl: Bool {
@@ -468,7 +488,7 @@ public final class AppModel {
     }
 
     /// True while the helper is still returning every fan to Auto. It takes no speed until then.
-    var isRecovering: Bool { helperState?.automaticRecoveryPending == true }
+    private(set) var isRecovering = false
 
     private func isRecoveringFan(_ fan: FanReading) -> Bool {
         // A fan read may predate a successful hand-back. Use it with a live helper only
@@ -562,7 +582,7 @@ public final class AppModel {
         if isApplying(fan.index) { return .applying(custom: mode.isCustom) }
         // With no helper to ask, only the hardware knows.
         guard controlAvailable else {
-            if fan.isForced { return fan.targetRPM.flatMap { Int(exactly: $0.rounded()) }.map { .holding(rpm: $0) } ?? .manual }
+            if fan.isForced { return fan.targetRPM.flatMap { Int(exactly: $0.rounded()) }.map { targetStatus(for: fan, target: $0) } ?? .manual }
             return mode.isCustom ? .notApplied : idleStatus(for: fan)
         }
         let applied = appliedRPM(for: fan.index)
@@ -570,18 +590,58 @@ public final class AppModel {
         switch mode {
         case .auto:
             // A hand-back that failed: the fan stays held until one succeeds.
-            return applied.map { .holding(rpm: $0) } ?? idleStatus(for: fan)
+            return applied.map { targetStatus(for: fan, target: $0) } ?? idleStatus(for: fan)
         case .custom:
-            return applied.map { .holding(rpm: $0) } ?? .notApplied
+            return applied.map { targetStatus(for: fan, target: $0) } ?? .notApplied
         case .sensorBased(let curve):
             let sensor = curve.sensor.displayName
             if let applied {
                 // It may not have set this speed yet, or no longer do so.
-                return isInEffect(mode, for: fan) ? .curve(sensor: sensor, rpm: applied) : .holding(rpm: applied)
+                return isInEffect(mode, for: fan) ? .curve(sensor: sensor, rpm: applied) : targetStatus(for: fan, target: applied)
             }
             if failedFans.contains(fan.index) { return .notApplied }
             return curvesWithoutReading.contains(fan.index) ? .curveWithoutReading : .curveStarting(sensor: sensor)
         }
+    }
+
+    private func targetStatus(for fan: FanReading, target: Int) -> FanStatus {
+        guard Format.isPlausibleRPM(fan.currentRPM) else { return .holding(rpm: target) }
+        let delta = Double(target) - fan.currentRPM
+        if abs(delta) >= FanStatus.rampToleranceRPM {
+            // The Mac's fan controller won't start a fan that macOS is stopping, whatever its target.
+            if delta > 0, fan.phase == .stopping {
+                return .waitingToStart(rpm: target, secondsLeft: secondsUntilStart[fan.index])
+            }
+            return .ramping(rpm: target, up: delta > 0)
+        }
+        return .holding(rpm: target)
+    }
+
+    /// Notes when each fan began a stop, if the reading before showed it doing anything else and
+    /// came recently enough to say when. A stop seen only once under way has no known end.
+    private func trackStops(in readings: [FanReading]) {
+        let now = config.now()
+        let previous = lastFanPhases.flatMap { now - $0.at <= Self.stopBeginPrecision ? $0.phases : nil }
+        var ends: [Int: ContinuousClock.Instant] = [:]
+        for fan in readings where fan.phase == .stopping {
+            if let known = stopEnds[fan.index] {
+                ends[fan.index] = known
+            } else if let before = previous?[fan.index], before != .stopping {
+                ends[fan.index] = now + .seconds(FanPhase.stopDuration)
+            }
+        }
+        stopEnds = ends
+        lastFanPhases = (now, readings.reduce(into: [:]) { phases, fan in phases[fan.index] = fan.phase })
+    }
+
+    private func publishStartCountdown() {
+        let now = config.now()
+        let seconds = stopEnds.compactMapValues { end -> Int? in
+            let left = Int(((end - now) / .seconds(1)).rounded(.up))
+            // A stop that runs over says "shortly" rather than counting past zero.
+            return left > 0 ? left : nil
+        }
+        if seconds != secondsUntilStart { secondsUntilStart = seconds }
     }
 
     private func idleStatus(for fan: FanReading) -> FanStatus {
@@ -741,17 +801,14 @@ public final class AppModel {
         settings.showAllSensors ? temperatures : temperatures.filter(\.isWellKnown)
     }
 
-    private var headlineSource: [TemperatureReading] {
-        let known = temperatures.filter(\.isWellKnown)
-        return known.isEmpty ? temperatures : known
-    }
-
     public var hottest: TemperatureReading? { Self.hottest(in: temperatures) }
 
     /// Hottest well-known sensor (any sensor if none is well known).
-    static func hottest(in readings: [TemperatureReading]) -> TemperatureReading? {
-        let known = readings.filter(\.isWellKnown)
-        return (known.isEmpty ? readings : known).max { $0.celsius < $1.celsius }
+    static func hottest(in readings: [TemperatureReading], group: SensorGroup? = nil) -> TemperatureReading? {
+        readings.lazy.filter { group == nil || $0.group == group }.max { lhs, rhs in
+            if lhs.isWellKnown != rhs.isWellKnown { return rhs.isWellKnown }
+            return lhs.celsius < rhs.celsius
+        }
     }
 
     /// Resolves a sensor-curve source against a set of temperature readings.
@@ -761,9 +818,7 @@ public final class AppModel {
         case .hottest:
             return Self.hottest(in: pool)
         case .group(let group):
-            let members = pool.filter { $0.group == group }
-            let known = members.filter(\.isWellKnown)
-            return (known.isEmpty ? members : known).max { $0.celsius < $1.celsius }
+            return Self.hottest(in: pool, group: group)
         case .sensor(let id, _):
             return pool.first { $0.id == id }
         }
@@ -788,28 +843,35 @@ public final class AppModel {
         }
     }
 
-    public var headlineTemperatures: [HeadlineTemperature] {
-        let source = headlineSource
-        let priority: [SensorGroup] = [.cpu, .gpu, .storage, .battery, .memory, .power, .airflow, .other]
+    private static let headlineOrder: [SensorGroup] = [.cpu, .gpu, .storage, .battery, .memory, .power, .airflow, .other]
+
+    private static func headlines(in readings: [TemperatureReading]) -> [HeadlineTemperature] {
+        let namedOnly = readings.contains(where: \.isWellKnown)
+        var peaks: [SensorGroup: (top: TemperatureReading, count: Int)] = [:]
+        for reading in readings where !namedOnly || reading.isWellKnown {
+            let previous = peaks[reading.group]
+            let top = previous.map { $0.top.celsius >= reading.celsius ? $0.top : reading } ?? reading
+            peaks[reading.group] = (top, (previous?.count ?? 0) + 1)
+        }
         var result: [HeadlineTemperature] = []
-        for group in priority {
-            let members = source.filter { $0.group == group }
-            guard let top = members.max(by: { $0.celsius < $1.celsius }) else { continue }
-            result.append(HeadlineTemperature(group: group, celsius: top.celsius, sensorName: top.name, sensorCount: members.count))
+        for group in headlineOrder {
+            guard let (top, count) = peaks[group] else { continue }
+            result.append(HeadlineTemperature(group: group, celsius: top.celsius, sensorName: top.name, sensorCount: count))
             if result.count == 4 { break }
         }
         return result
     }
 
     public var groupedTemperatures: [(group: SensorGroup, readings: [TemperatureReading])] {
-        let visible = visibleTemperatures
+        let groups = Dictionary(grouping: visibleTemperatures, by: \.group)
         return SensorGroup.allCases.compactMap { group in
-            let members = visible.filter { $0.group == group }
-            return members.isEmpty ? nil : (group, members)
+            groups[group].map { (group, $0) }
         }
     }
 
-    public var hiddenSensorCount: Int { temperatures.filter { !$0.isWellKnown }.count }
+    public var hiddenSensorCount: Int { temperatures.lazy.filter { !$0.isWellKnown }.count }
+
+    var visibleSensorCount: Int { temperatures.count - (settings.showAllSensors ? 0 : hiddenSensorCount) }
 
     /// Short text shown next to the menu bar icon, or nil for icon only.
     public var menuBarText: String? { menuBarStatus.text }
@@ -940,6 +1002,7 @@ public final class AppModel {
     /// True when the helper has no work to do and nothing in the UI is watching it, so
     /// the app can drop its XPC session and let the root daemon exit to zero overhead.
     var helperCanSleep: Bool {
+        guard !isPanelOpen else { return false }
         switch helperStatus {
         case .ready, .notInstalled:
             guard hasHeardFromHelper || isFanless, !hasSpeedForHelper else { return false }
@@ -949,8 +1012,7 @@ public final class AppModel {
         default:
             return false
         }
-        return !isPanelOpen
-            && !isRemovingHelper
+        return !isRemovingHelper
             && hasLoadedFans
             && forcedTargets.isEmpty
             // Also one that a helper which crashed has left behind: the next one returns it.
@@ -972,16 +1034,27 @@ public final class AppModel {
         }
     }
 
+    /// The compact page only displays the warmest headline. On expansion, queue the full
+    /// read even if an earlier subset is still in flight.
+    func setSummaryOnly(_ compact: Bool) {
+        guard summaryOnly != compact else { return }
+        summaryOnly = compact
+        guard !compact, started, isPanelOpen else { return }
+        if !latestTemperaturesAreComplete { publishTemperatures() }
+        requestRefresh()
+    }
+
     public func setPanelOpen(_ open: Bool) {
         guard open != isPanelOpen else { return }
         isPanelOpen = open
         if open {
-            // Shows what is already known at once; the full read follows straight away.
-            publishReadings(force: true)
+            // Seed every opening with a complete read, even if the last page was compact.
+            needsFullPanelRead = true
+            publishFans()
+            publishTemperatures()
             loginItemState = loginItem.currentState()
             guard started, !isAsleep, !isQuitting else { return }
-            // Owed rather than started here, so a poll already running (a well-known-only one
-            // from while the panel was closed) is followed by a full read instead of skipped.
+            // A poll still running from while the panel was closed mustn't swallow this refresh.
             requestRefresh()
             startPolling() // pick up the faster interval now
         } else {
@@ -1018,11 +1091,19 @@ public final class AppModel {
         // Temperatures only when something shows them or a sensor-based curve needs them.
         // The closed panel's menu bar and most curves need only the well-known sensors.
         let wantTemperatures = isPanelOpen || settings.readout.showsTemperature || hasSensorBasedIntent
-        let needsOtherSensor = intent.values.contains { mode in
-            guard case .sensorBased(let curve) = mode, case .sensor(let id, _) = curve.sensor else { return false }
-            return latestTemperatures.first { $0.id == id }?.isWellKnown != true
+        let wellKnownOnly: Bool
+        if isPanelOpen {
+            // A curve or a selected group may need an unnamed fallback even when some
+            // other group has named readings. Fanless Macs always show the full list.
+            wellKnownOnly = summaryOnly && !needsFullPanelRead && !isFanless && !hasSensorBasedIntent
+                && (!settings.readout.showsTemperature || settings.menuBarSensor == .hottest)
+            needsFullPanelRead = false
+        } else {
+            wellKnownOnly = !intent.values.contains { mode in
+                guard case .sensorBased(let curve) = mode, case .sensor(let id, _) = curve.sensor else { return false }
+                return latestTemperatures.first { $0.id == id }?.isWellKnown != true
+            }
         }
-        let wellKnownOnly = !isPanelOpen && !needsOtherSensor
 
         let fanTask = Task.detached(priority: .utility) { () -> Result<[FanReading], Error> in
             Result { try fanService.readFans() }
@@ -1039,6 +1120,7 @@ public final class AppModel {
         switch fanResult {
         case .success(let readings):
             latestFans = readings
+            trackStops(in: readings)
             latestFanReadGeneration = generation
             for fan in readings {
                 if let maximum = fan.ratedUpperRPM { ratedMaximums[fan.index] = maximum }
@@ -1048,12 +1130,15 @@ public final class AppModel {
             if fanReadError != nil { fanReadError = nil }
         case .failure(let error):
             latestFans = []
+            // Whatever a stop was doing, it may have ended unseen.
+            lastFanPhases = nil
+            stopEnds = [:]
             latestFanReadGeneration = nil
             let text = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             if fanReadError != text { fanReadError = text }
         }
         updateActivity()
-        publishReadings(force: false)
+        publishFans()
 
         // The helper call (also the heartbeat) goes out once the fans are known (the launch
         // restore and re-applying work from them) and runs alongside the temperature read.
@@ -1074,13 +1159,18 @@ public final class AppModel {
                 finishHardwareRefresh()
                 return
             }
+            // The monitor returns sensors in a stable order. Rebuild the picker membership
+            // only when that sequence of groups changes (including a full/subset switch).
+            if !hasReadTemperatures || !readings.elementsEqual(latestTemperatures, by: { $0.group == $1.group }) {
+                let groups = Set(readings.lazy.map(\.group))
+                if groups != sensorGroups { sensorGroups = groups }
+            }
             latestTemperatures = readings
             latestTemperaturesAreComplete = !wellKnownOnly
             hasReadTemperatures = true
-            let groups = Set(readings.map(\.group))
-            if groups != sensorGroups { sensorGroups = groups }
             updateActivity()
-            publishReadings(force: false)
+            updateCurvesWithoutReading()
+            publishTemperatures()
         }
         updateMenuBarStatus()
         finishHardwareRefresh()
@@ -1146,27 +1236,32 @@ public final class AppModel {
         }
     }
 
-    /// Copies the newest readings into the observed properties the panel draws from.
-    private func publishReadings(force: Bool) {
+    /// Publish each half of a poll when it finishes, without re-publishing the other half.
+    private func publishFans() {
         updateCurvesWithoutReading()
-        let structural = latestFans.count != fans.count
-            || latestFans.map(\.index) != fans.map(\.index)
-            || latestFans.map(\.isForced) != fans.map(\.isForced)
-            || latestFans.map(\.minRPM) != fans.map(\.minRPM)
-            || latestFans.map(\.maxRPM) != fans.map(\.maxRPM)
-        if force || isPanelOpen || structural { fans = latestFans }
+        if isPanelOpen || !latestFans.elementsEqual(fans, by: {
+            $0.index == $1.index && $0.isForced == $1.isForced && $0.minRPM == $1.minRPM && $0.maxRPM == $1.maxRPM
+        }) {
+            if fans != latestFans { fans = latestFans }
+            publishStartCountdown()
+        }
+    }
+
+    private func publishTemperatures() {
         if latestTemperaturesAreComplete {
-            if force || isPanelOpen || (temperatures.isEmpty && !latestTemperatures.isEmpty)
-                || latestTemperatures.count != temperatures.count {
-                temperatures = latestTemperatures
-            }
-        } else if (force || isPanelOpen) && !temperatures.isEmpty && !latestTemperatures.isEmpty {
+            guard isPanelOpen || latestTemperatures.count != temperatures.count else { return }
+            if temperatures != latestTemperatures { temperatures = latestTemperatures }
+        } else if isPanelOpen && !summaryOnly && !temperatures.isEmpty && !latestTemperatures.isEmpty {
             // A well-known-only read is never shown as the whole list. Until the full read
             // lands, the panel gets the last full list with these fresher values in it.
             let fresh = Dictionary(latestTemperatures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let merged = temperatures.map { fresh[$0.id] ?? $0 }
             if merged != temperatures { temperatures = merged }
+        } else if !isPanelOpen || !hasReadTemperatures {
+            return
         }
+        let headlines = Self.headlines(in: latestTemperatures)
+        if headlineTemperatures != headlines { headlineTemperatures = headlines }
     }
 
     private func refreshHelper() async {
@@ -1500,12 +1595,12 @@ public final class AppModel {
         setCustomSpeed(start, for: fanIndex, isFinal: true)
     }
 
-    /// Switches a fan to a Sensor-based curve (reusing an existing curve or defaulting to CPU 55–90 °C).
+    /// Switches a fan to a Sensor-based curve (reusing an existing curve or defaulting to the recommended CPU curve).
     public func beginSensorCurve(for fanIndex: Int) {
         guard let fan = fans.first(where: { $0.index == fanIndex }), canUseCustom(fan) else { return }
         let existingCurve = mode(for: fanIndex).sensorCurve
             ?? intent.values.compactMap(\.sensorCurve).first
-            ?? SensorCurve()
+            ?? SensorCurve.recommended()
         setSensorCurve(existingCurve, for: fanIndex, isFinal: true)
     }
 
@@ -1514,7 +1609,7 @@ public final class AppModel {
         guard controlAvailable, !failsafeActive,
               let fan = fans.first(where: { $0.index == fanIndex }),
               fan.hasValidRange else { return endDrag(isFinal) }
-        let curve = SensorCurve(sensor: rawCurve.sensor, minTempC: rawCurve.minTempC, maxTempC: rawCurve.maxTempC)
+        let curve = SensorCurve(sensor: rawCurve.sensor, points: rawCurve.points)
 
         let targetFans = (settings.linkFans && fans.count > 1)
             ? fans.filter(\.hasValidRange)

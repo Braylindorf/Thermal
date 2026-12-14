@@ -57,6 +57,16 @@ final class SMCKitTests: XCTestCase {
         XCTAssertTrue(smc.reads.contains("F1Tg"))
     }
 
+    func testFanMonitorReadsWhatTheMotorIsDoing() throws {
+        let smc = FakeSMC()
+        smc.addFan(0, modeKey: "F0Md", mode: 1)
+        smc.addFan(1, modeKey: "F1Md", mode: 0)
+        XCTAssertEqual(try SMCFanMonitor(reader: smc).readFans().map(\.phase), [nil, nil], "a Mac without F<n>St")
+        smc.values["F0St"] = byte("F0St", 2)
+        smc.values["F1St"] = byte("F1St", 4)
+        XCTAssertEqual(try SMCFanMonitor(reader: smc, readsTarget: false).readFans().map(\.phase), [.stopping, nil])
+    }
+
     func testMissingNonFanKeyInfoIsQueriedOnlyOnce() {
         for response in [(KERN_SUCCESS, UInt8(0x84)), (kIOReturnNotFound, 0)] {
             let smc = FakeSMC()
@@ -174,7 +184,7 @@ final class SMCKitTests: XCTestCase {
         XCTAssertEqual(first.name, "Fan")
         XCTAssertFalse(first.isForced)
         XCTAssertNil(first.targetRPM)
-        XCTAssertEqual(smc.commands.filter { $0 == 9 }.count, 16, "Four present keys and six confirmed misses.")
+        XCTAssertEqual(smc.commands.filter { $0 == 9 }.count, 18, "Four present keys and seven confirmed misses.")
 
         smc.commands.removeAll()
         now = 59
@@ -184,7 +194,7 @@ final class SMCKitTests: XCTestCase {
         smc.commands.removeAll()
         now = 60
         XCTAssertEqual(try monitor.readFans(), [first])
-        XCTAssertEqual(smc.commands.filter { $0 == 9 }.count, 12, "Recheck the six absent keys once the cache expires.")
+        XCTAssertEqual(smc.commands.filter { $0 == 9 }.count, 14, "Recheck the seven absent keys once the cache expires.")
 
         smc.values["F0ID"] = SMCValue(key: "F0ID", dataType: "ch8*", bytes: Array("Exhaust".utf8))
         smc.values["F0Md"] = byte("F0Md", 1)

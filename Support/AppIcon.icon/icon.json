@@ -1,14 +1,14 @@
 {
   "fill": {
-    "linear-gradient": ["extended-srgb:0.22353,0.49804,0.42353,1.00000", "extended-srgb:0.08235,0.23922,0.20784,1.00000"]
+    "linear-gradient": ["extended-srgb:0.86275,0.09412,0.15686,1.00000", "extended-srgb:0.47843,0.02353,0.07843,1.00000"]
   },
   "groups": [
     {
-      "name": "Fan",
+      "name": "Thermal",
       "layers": [
-        {"name": "Fan", "image-name": "Fan.png", "position": {"scale": 1, "translation-in-points": [0, 0]}}
+        {"name": "Thermal", "image-name": "AppIcon.png", "position": {"scale": 1, "translation-in-points": [0, 0]}}
       ],
-      "shadow": {"kind": "neutral", "opacity": 0.30},
+      "shadow": {"kind": "none", "opacity": 0},
       "specular": true,
       "translucency": {"enabled": false, "value": 0}
     }

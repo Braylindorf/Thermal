@@ -45,14 +45,15 @@ final class IdleControlTests: XCTestCase {
         await h.start()
         h.model.setCustomSpeed(3200, for: 0, isFinal: true)
         await h.settle()
-        // The helper has taken the fan, but the read still shows its old Auto mode.
+        // The helper has taken the fan, but the read still shows its old Auto mode and lower RPM.
         XCTAssertFalse(h.model.fans[0].isForced)
-        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .holding(rpm: 3200))
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .ramping(rpm: 3200, up: true))
         XCTAssertTrue(h.model.menuBarStatus.manual)
 
         h.fans.fans = [FanReading(index: 0, name: "Left Fan", currentRPM: 3200, minRPM: 1200,
                                   maxRPM: 5779, targetRPM: 3200, isForced: true), FakeFans.standard[1]]
         await h.poll()
+        XCTAssertEqual(h.model.status(for: h.model.fans[0]), .holding(rpm: 3200))
         h.model.applyPreset(.auto)
         await h.settle()
         // The helper has given the fan back, but the read still shows its old manual mode.

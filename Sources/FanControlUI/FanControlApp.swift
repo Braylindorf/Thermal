@@ -26,7 +26,7 @@ public enum FanControlApp {
                 coder.save([0: .custom(rpm: 3600)])
             }
             if env["FANCONTROL_DEMO_CURVE"] == "1" {
-                let curve = SensorCurve(sensor: .group(.cpu), minTempC: 50, maxTempC: 85)
+                let curve = SensorCurve.recommended(sensor: .group(.cpu))
                 coder.save([0: .sensorBased(curve), 1: .sensorBased(curve)])
                 var settings = coder.loadSettings()
                 settings.linkFans = true
@@ -81,6 +81,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                     MainActor.assumeIsolated {
                         self?.statusItem?.open()
+                        // FANCONTROL_DEMO_RESTART=1 presses Full Blast just after macOS stops the right fan.
+                        if ProcessInfo.processInfo.environment["FANCONTROL_DEMO_RESTART"] == "1" {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+                                MainActor.assumeIsolated { self?.model.applyPreset(.fullBlast) }
+                            }
+                        }
                         if ProcessInfo.processInfo.environment["FANCONTROL_DEMO_PRINT_FRAME"] == "1" {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                                 MainActor.assumeIsolated {
