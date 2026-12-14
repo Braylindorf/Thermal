@@ -1,6 +1,6 @@
 # Thermal release notes
 
-## 1.1.1 · Unreleased
+## 1.1.1 · December 13, 2026
 
 ### Fixed
 
