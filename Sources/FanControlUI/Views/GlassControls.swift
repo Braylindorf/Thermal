@@ -113,7 +113,9 @@ struct PillSegmentedControl<Value: Hashable>: View {
 
         func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
             var size = nsView.intrinsicContentSize
-            if picker.expandsToFill, let width = proposal.width, width.isFinite {
+            if !picker.expandsToFill {
+                size.width = max(size.width, context.coordinator.naturalWidth)
+            } else if let width = proposal.width, width.isFinite {
                 size.width = width
             }
             return size
@@ -123,6 +125,7 @@ struct PillSegmentedControl<Value: Hashable>: View {
     @MainActor
     final class Coordinator: NSObject {
         private var picker: PillSegmentedControl
+        private(set) var naturalWidth: CGFloat = 0
 
         init(_ picker: PillSegmentedControl) {
             self.picker = picker
@@ -130,6 +133,7 @@ struct PillSegmentedControl<Value: Hashable>: View {
 
         func makeControl() -> NSSegmentedControl {
             let control = NSSegmentedControl()
+            if !picker.expandsToFill { control.controlSize = .large }
             control.trackingMode = .selectOne
             control.target = self
             control.action = #selector(choose(_:))
@@ -140,6 +144,9 @@ struct PillSegmentedControl<Value: Hashable>: View {
             if #available(macOS 27.0, *) { control.role = .tabs }
             #endif
             configure(control)
+            // A glass host can temporarily report a narrower intrinsic width.
+            // Measure the large control before SwiftUI mounts it in the card.
+            if !picker.expandsToFill { naturalWidth = control.intrinsicContentSize.width }
             return control
         }
 
@@ -169,6 +176,10 @@ struct PillSegmentedControl<Value: Hashable>: View {
             if previous.label != picker.label || previous.options != picker.options
                 || previous.expandsToFill != picker.expandsToFill {
                 configure(control)
+                if previous.expandsToFill != picker.expandsToFill
+                    || previous.options.map(\.title) != picker.options.map(\.title) {
+                    naturalWidth = picker.expandsToFill ? 0 : control.intrinsicContentSize.width
+                }
             }
             if control.isEnabled != enabled { control.isEnabled = enabled }
             syncSelection(control)

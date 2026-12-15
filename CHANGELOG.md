@@ -1,5 +1,11 @@
 # Thermal release notes
 
+## 1.1.2 · December 14, 2026
+
+### Fixed
+
+- **Fan mode spacing.** Auto, Fixed, and Curve now have room for all three labels as soon as you open fan controls. Switching modes keeps the selector the same width.
+
 ## 1.1.1 · December 13, 2026
 
 ### Fixed
