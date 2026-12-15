@@ -832,6 +832,26 @@ final class TemperaturePresentationTests: XCTestCase {
 
 @MainActor
 final class GlassPillTests: XCTestCase {
+    func testFanModePickerFitsNativeLabelsBeforeFirstInteraction() {
+        _ = NSApplication.shared
+        let picker = PillSegmentedControl(
+            label: "Fan mode",
+            options: [
+                .init(title: "Auto", value: 0),
+                .init(title: "Fixed", value: 1),
+                .init(title: "Curve", value: 2),
+            ],
+            selection: .constant(0)
+        )
+        let coordinator = PillSegmentedControl.Coordinator(picker)
+        let reference = coordinator.makeControl()
+        reference.controlSize = .large
+        coordinator.update(reference, from: picker, enabled: true)
+
+        let host = NSHostingView(rootView: picker.fixedSize().controlCenterGlass(cornerRadius: Theme.moduleRadius))
+        XCTAssertGreaterThanOrEqual(host.fittingSize.width, reference.intrinsicContentSize.width)
+    }
+
     func testNativePickerUsesGlassTabsAndKeepsDisabledModesUnavailable() {
         _ = NSApplication.shared
         var value = 1
